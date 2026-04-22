@@ -19,7 +19,9 @@ configuration instructions.
 
 If you want to use Intel CRC32 offload and have corresponding hardware,
 you should load crc32c-intel module. Then iSCSI-SCST will do all digest
-calculations using this facility.
+calculations using this facility. On arm64 the kernel's crc32-arm64-ce
+module provides hardware CRC32 via the ARMv8 CRC extension and is loaded
+automatically on CPUs that support it.
 
 iscsi-scstd.conf and iscsi-scst-adm are legacy interfaces retained for
 compatibility. Use scstadmin and the sysfs interface for new configurations.
