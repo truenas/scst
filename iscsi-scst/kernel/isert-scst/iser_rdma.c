@@ -39,6 +39,8 @@
 #include <linux/vmalloc.h>
 #include <linux/in.h>
 #include <linux/in6.h>
+#include <linux/delay.h>
+#include <linux/moduleparam.h>
 #ifndef INSIDE_KERNEL_TREE
 #include <linux/version.h>
 #endif
@@ -120,6 +122,105 @@ static int isert_num_send_posted_on_err(const struct ib_send_wr *first_ib_wr,
 }
 
 /*
+ * DEBUG ONLY, never upstream: fault injection for the isert send queue
+ * tests in pr-3-isert-test-plan.md and isert-partial-read-chain-test-plan.md.
+ * All are writable at runtime in /sys/module/isert_scst/parameters/ and are
+ * off when 0.
+ */
+static unsigned int dbg_max_sq;
+module_param(dbg_max_sq, uint, 0644);
+MODULE_PARM_DESC(dbg_max_sq, "DEBUG: cap max_send_wr of QPs created from now on (min 16)");
+
+static unsigned int dbg_fail_post_every;
+module_param(dbg_fail_post_every, uint, 0644);
+MODULE_PARM_DESC(dbg_fail_post_every, "DEBUG: every Nth isert_post_send() fails with nothing posted");
+
+static bool dbg_fail_post_reads_only;
+module_param(dbg_fail_post_reads_only, bool, 0644);
+MODULE_PARM_DESC(dbg_fail_post_reads_only, "DEBUG: dbg_fail_post_every counts RDMA READ chains only");
+
+static unsigned int dbg_partial_post_every;
+module_param(dbg_partial_post_every, uint, 0644);
+MODULE_PARM_DESC(dbg_partial_post_every, "DEBUG: every Nth chain of 2+ WRs is posted in part");
+
+static unsigned int dbg_partial_read_every;
+module_param(dbg_partial_read_every, uint, 0644);
+MODULE_PARM_DESC(dbg_partial_read_every, "DEBUG: every Nth RDMA READ chain of 2+ WRs is posted in part");
+
+static unsigned int dbg_partial_read_delay_ms;
+module_param(dbg_partial_read_delay_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_partial_read_delay_ms, "DEBUG: sleep this long after a partial RDMA READ post");
+
+static bool dbg_fail_send_after_partial;
+module_param(dbg_fail_send_after_partial, bool, 0644);
+MODULE_PARM_DESC(dbg_fail_send_after_partial, "DEBUG: refuse the lone SEND after a partial post");
+
+static bool dbg_fail_read_marker;
+module_param(dbg_fail_read_marker, bool, 0644);
+MODULE_PARM_DESC(dbg_fail_read_marker, "DEBUG: refuse the marker after a partial RDMA READ post");
+
+static atomic_t dbg_fail_post_cnt = ATOMIC_INIT(0);
+static atomic_t dbg_partial_post_cnt = ATOMIC_INIT(0);
+static atomic_t dbg_partial_read_cnt = ATOMIC_INIT(0);
+static atomic_t dbg_cut_cnt = ATOMIC_INIT(0);
+
+static bool isert_dbg_every(unsigned int n, atomic_t *cnt)
+{
+	return n && atomic_inc_return(cnt) % n == 0;
+}
+
+/*
+ * DEBUG ONLY: ib_post_send() for isert_post_send(), with the faults above.
+ * A partial post cuts the chain after WR k (1 <= k < num_wr), posts the
+ * head, restores the chain and fails with bad_wr at WR k, the way a driver
+ * does.
+ */
+static int isert_dbg_post_send(struct isert_conn *isert_conn,
+			       struct isert_wr *first_wr,
+			       struct ib_send_wr *first_ib_wr, int num_wr,
+			       BAD_WR_MODIFIER struct ib_send_wr **bad_wr)
+{
+	bool is_read = first_wr->wr_op == ISER_WR_RDMA_READ;
+	struct ib_send_wr *cut, *rest;
+	int k, i, err;
+
+	if ((is_read || !dbg_fail_post_reads_only) &&
+	    isert_dbg_every(dbg_fail_post_every, &dbg_fail_post_cnt)) {
+		PRINT_WARNING("conn:%p dbg: failing %s post of %d WRs, nothing posted",
+			      isert_conn, is_read ? "RDMA READ" : "send",
+			      num_wr);
+		*bad_wr = first_ib_wr;
+		return -ENOMEM;
+	}
+
+	if (num_wr < 2 ||
+	    !((is_read && isert_dbg_every(dbg_partial_read_every,
+					  &dbg_partial_read_cnt)) ||
+	      isert_dbg_every(dbg_partial_post_every, &dbg_partial_post_cnt)))
+		return ib_post_send(isert_conn->qp, first_ib_wr, bad_wr);
+
+	/* Vary the cut point, deterministically */
+	k = 1 + (unsigned int)atomic_inc_return(&dbg_cut_cnt) % (num_wr - 1);
+	cut = first_ib_wr;
+	for (i = 1; i < k; i++)
+		cut = cut->next;
+	rest = cut->next;
+	cut->next = NULL;
+	PRINT_WARNING("conn:%p dbg: posting %d of %d WRs of a %s chain",
+		      isert_conn, k, num_wr, is_read ? "RDMA READ" : "send");
+	err = ib_post_send(isert_conn->qp, first_ib_wr, bad_wr);
+	cut->next = rest;
+	if (err)
+		return err;
+
+	if (is_read && dbg_partial_read_delay_ms)
+		msleep(dbg_partial_read_delay_ms);
+
+	*bad_wr = rest;
+	return -ENOMEM;
+}
+
+/*
  * Take @num_wr send queue slots, or none if fewer are free, so that a chain
  * is either posted whole or not at all.
  */
@@ -131,8 +232,12 @@ bool isert_sq_reserve(struct isert_conn *isert_conn, int num_wr)
 
 	while (avail >= num_wr) {
 		old = atomic_cmpxchg(&isert_conn->sq_free, avail, avail - num_wr);
-		if (old == avail)
+		if (old == avail) {
+			if (avail - num_wr < READ_ONCE(isert_conn->sq_free_low))
+				WRITE_ONCE(isert_conn->sq_free_low,
+					   avail - num_wr);
 			return true;
+		}
 		avail = old;
 	}
 
@@ -201,7 +306,8 @@ int isert_post_send(struct isert_conn *isert_conn,
 	last_wr = _u64_to_ptr(last_ib_wr->wr_id);
 	last_wr->sq_slots = num_wr;
 
-	err = ib_post_send(isert_conn->qp, first_ib_wr, &bad_wr);
+	err = isert_dbg_post_send(isert_conn, first_wr, first_ib_wr, num_wr,
+				  &bad_wr);
 	if (unlikely(err)) {
 		posted = isert_num_send_posted_on_err(first_ib_wr, bad_wr);
 		/*
@@ -271,7 +377,15 @@ int isert_post_send_after_partial(struct isert_conn *isert_conn,
 
 	/* Set before posting, since the completion can run before it returns */
 	wr->sq_slots = num_posted + 1;
-	err = ib_post_send(isert_conn->qp, ib_wr, &bad_wr);
+	if ((wr->wr_op == ISER_WR_RDMA_READ_MARKER && dbg_fail_read_marker) ||
+	    (wr->wr_op == ISER_WR_SEND && dbg_fail_send_after_partial)) {
+		PRINT_WARNING("conn:%p dbg: refusing %s after partial post",
+			      isert_conn, wr->wr_op == ISER_WR_SEND ?
+			      "SEND" : "RDMA READ marker");
+		err = -EIO;
+	} else {
+		err = ib_post_send(isert_conn->qp, ib_wr, &bad_wr);
+	}
 	if (unlikely(err)) {
 		PRINT_ERROR("conn:%p send after partial post failed, err:%d",
 			    isert_conn, err);
@@ -866,6 +980,13 @@ void isert_handle_wc_error(struct ib_wc *wc)
 		num_sge = wr->send_wr.wr.num_sge;
 #endif
 		if (unlikely(num_sge == 0)) { /* Drain WR */
+			PRINT_INFO("conn:%p dbg: lowest sq_free %d of %d, now %d%s",
+				   isert_conn, isert_conn->sq_free_low,
+				   isert_conn->sq_free_max,
+				   atomic_read(&isert_conn->sq_free),
+				   test_bit(ISERT_SQ_SLOTS_LOST,
+					    &isert_conn->flags) ?
+				   ", slots lost" : "");
 #ifdef CONFIG_SCST_EXTRACHECKS
 			/*
 			 * Every send WR posted before the drain WR has
@@ -1382,6 +1503,12 @@ static int isert_conn_qp_create(struct isert_conn *isert_conn)
 
 		qp_attr.cap.max_send_wr = max_wr;
 		qp_attr.cap.max_recv_wr = max_wr;
+		if (dbg_max_sq && dbg_max_sq < max_wr) {
+			qp_attr.cap.max_send_wr = max(dbg_max_sq,
+						      (unsigned int)ISER_MIN_SQ_SIZE);
+			PRINT_WARNING("dbg: max_send_wr capped at %u",
+				      qp_attr.cap.max_send_wr);
+		}
 
 		err = rdma_create_qp(cm_id, isert_dev->pd, &qp_attr);
 		if (err && err != -ENOMEM) {
@@ -1399,6 +1526,7 @@ static int isert_conn_qp_create(struct isert_conn *isert_conn)
 	 */
 	isert_conn->sq_free_max = qp_attr.cap.max_send_wr - ISER_SQ_DRAIN_SLOTS;
 	atomic_set(&isert_conn->sq_free, isert_conn->sq_free_max);
+	isert_conn->sq_free_low = isert_conn->sq_free_max;
 
 	PRINT_INFO("iser created cm_id:%p qp:0x%X", cm_id, cm_id->qp->qp_num);
 
