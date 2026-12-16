@@ -209,6 +209,8 @@ struct isert_conn {
 	atomic_t		sq_free;
 	/* sq_free when nothing is posted */
 	int			sq_free_max;
+	/* DEBUG ONLY: lowest sq_free seen, updated racily */
+	int			sq_free_low;
 
 	enum isert_conn_state	state;
 	/* Serializes connection-state changes, disconnect and drain posting. */
