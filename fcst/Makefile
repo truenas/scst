@@ -66,7 +66,7 @@ all:
 	  $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)")
 
 install: all
-	KDIR=$(KDIR) ../scripts/sign-modules
+	KDIR=$(KDIR) ../scripts/kernel/sign-modules
 	$(MAKE) -C $(KDIR) M=$(shell pwd)				\
 	  $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)")	\
 	  INSTALL_MOD_DIR=$(INSTALL_MOD_DIR)				\
@@ -88,6 +88,6 @@ extraclean: clean
 	rm -f *.orig *.rej
 
 release-archive:
-	../scripts/generate-release-archive fcst "$$(sed -n 's/^#define[[:blank:]]FT_VERSION[[:blank:]]*\"\([^\"]*\)\".*/\1/p' fcst.h)"
+	../scripts/release/generate-release-archive fcst "$$(sed -n 's/^#define[[:blank:]]FT_VERSION[[:blank:]]*\"\([^\"]*\)\".*/\1/p' fcst.h)"
 
 .PHONY: all install uninstall clean extraclean release-archive

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  *  Copyright (C) 2002 - 2003 Ardis Technologies <roman@ardistech.com>
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
@@ -35,9 +36,14 @@
 #include "iscsi_hdr.h"
 #include "iscsi_dbg.h"
 
+/*
+ * A sense tuple supplies separate key, ASC and ASCQ arguments.
+ */
+/* checkpatch-suppress-begin COMPLEX_MACRO ; See the contract above. */
 #define iscsi_sense_crc_error			ABORTED_COMMAND, 0x47, 0x05
 #define iscsi_sense_unexpected_unsolicited_data	ABORTED_COMMAND, 0x0C, 0x0C
 #define iscsi_sense_incorrect_amount_of_data	ABORTED_COMMAND, 0x0C, 0x0D
+/* checkpatch-suppress-end COMPLEX_MACRO */
 
 struct net;
 
@@ -79,14 +85,15 @@ struct iscsi_thread {
 };
 
 struct iscsi_thread_pool {
+	/* Protects read scheduling and connection close flags. */
 	spinlock_t rd_lock;
 	struct list_head rd_list;
-	wait_queue_head_t rd_waitQ;
+	wait_queue_head_t rd_waitq;
 
 	/* It's used by another thread, hence aligned */
 	spinlock_t wr_lock ____cacheline_aligned_in_smp;
 	struct list_head wr_list;
-	wait_queue_head_t wr_waitQ;
+	wait_queue_head_t wr_waitq;
 
 	cpumask_t cpu_mask;
 	bool dedicated;
@@ -96,6 +103,7 @@ struct iscsi_thread_pool {
 	/* Entry in iscsi_thread_pools_list */
 	struct list_head thread_pools_list_entry;
 
+	/* Protects thread-list membership and enumeration. */
 	struct mutex tp_mutex;
 	struct list_head threads_list; /* protected by tp_mutex */
 };
@@ -113,6 +121,7 @@ struct iscsi_attr {
 struct iscsi_target {
 	struct scst_tgt *scst_tgt;
 
+	/* Serializes session/connection management and target attributes. */
 	struct mutex target_mutex;
 
 	struct list_head session_list; /* protected by target_mutex */
@@ -144,6 +153,7 @@ struct iscsi_session {
 	struct iscsi_tgt_params tgt_params;
 	atomic_t active_cmds;
 
+	/* Protects CmdSN sequencing, pending commands and delayed TM responses. */
 	spinlock_t sn_lock;
 	u32 exp_cmd_sn; /* protected by sn_lock */
 
@@ -210,6 +220,7 @@ struct iscsi_conn {
 
 	atomic_t conn_ref_cnt;
 
+	/* Protects queued writes, response timeout lists and timer state. */
 	spinlock_t write_list_lock;
 	/* List of data pdus to be sent. Protected by write_list_lock */
 	struct list_head write_list;
@@ -294,7 +305,7 @@ struct iscsi_conn {
 	struct iovec *read_iov;
 #endif
 	struct task_struct *rx_task;
-	uint32_t rpadding;
+	u32 rpadding;
 
 	struct iscsi_target *target;
 
@@ -304,7 +315,7 @@ struct iscsi_conn {
 	struct iscsi_conn *conn_reinst_successor;
 	struct list_head reinst_pending_cmd_list;
 
-	wait_queue_head_t read_state_waitQ;
+	wait_queue_head_t read_state_waitq;
 	struct completion ready_to_free;
 
 	/* Doesn't need any protection */
@@ -315,6 +326,7 @@ struct iscsi_conn {
 	unsigned int nop_in_interval; /* in jiffies */
 	unsigned int nop_in_timeout; /* in jiffies */
 	struct list_head nop_req_list;
+	/* Protects the list of outstanding NOP-In requests. */
 	spinlock_t nop_req_list_lock;
 	u32 nop_in_ttt;
 
@@ -329,9 +341,6 @@ struct iscsi_pdu {
 	unsigned int ahssize;
 	unsigned int datasize;
 };
-
-typedef void (iscsi_show_info_t)(struct seq_file *seq,
-				 struct iscsi_target *target);
 
 /** Commands' states **/
 
@@ -552,6 +561,7 @@ int iscsi_threads_pool_get(bool dedicated, const cpumask_t *cpu_mask,
 void iscsi_threads_pool_put(struct iscsi_thread_pool *p);
 
 /* conn.c */
+/* checkpatch-suppress CONST_STRUCT ; Older kernels require mutable registration objects. */
 extern struct kobj_type iscsi_conn_ktype;
 
 struct iscsi_conn *conn_lookup(struct iscsi_session *session, u16 cid);
@@ -580,7 +590,7 @@ extern const struct attribute *iscsi_tgt_attrs[];
 
 int iscsi_enable_target(struct scst_tgt *scst_tgt, bool enable);
 bool iscsi_is_target_enabled(struct scst_tgt *scst_tgt);
-ssize_t iscsi_sysfs_send_event(uint32_t tid, enum iscsi_kern_event_code code, const char *param1,
+ssize_t iscsi_sysfs_send_event(u32 tid, enum iscsi_kern_event_code code, const char *param1,
 			       const char *param2, void **data);
 struct iscsi_target *target_lookup_by_id(u32 id);
 int __add_target(struct iscsi_kern_target_info *info);
@@ -596,16 +606,15 @@ void target_del_all(void);
 extern const struct attribute *iscsi_attrs[];
 
 int conn_sysfs_add(struct iscsi_conn *conn);
-int iscsi_add_attr(struct iscsi_target *target, const struct iscsi_kern_attr *user_info);
+int iscsi_add_attr(struct iscsi_target *target, const struct iscsi_kern_attr *attr_info);
 void __iscsi_del_attr(struct iscsi_target *target, struct iscsi_attr *tgt_attr);
 
 /* session.c */
 extern const struct attribute *iscsi_sess_attrs[];
 extern const struct attribute *iscsi_acg_attrs[];
-extern const struct file_operations session_seq_fops;
 
 struct iscsi_session *session_lookup(struct iscsi_target *target, u64 sid);
-void sess_reinst_finished(struct iscsi_session *session);
+void sess_reinst_finished(struct iscsi_session *sess);
 int __add_session(struct iscsi_target *target, struct iscsi_kern_session_info *info);
 int __del_session(struct iscsi_target *target, u64 sid);
 int session_free(struct iscsi_session *session, bool del);
@@ -803,11 +812,11 @@ static inline void conn_put(struct iscsi_conn *conn)
 }
 
 #ifdef CONFIG_SCST_EXTRACHECKS
-void iscsi_extracheck_is_rd_thread(struct iscsi_conn *conn);
-void iscsi_extracheck_is_wr_thread(struct iscsi_conn *conn);
+void iscsi_extracheck_is_rd_thread(const struct iscsi_conn *conn);
+void iscsi_extracheck_is_wr_thread(const struct iscsi_conn *conn);
 #else
-static inline void iscsi_extracheck_is_rd_thread(struct iscsi_conn *conn) {}
-static inline void iscsi_extracheck_is_wr_thread(struct iscsi_conn *conn) {}
+static inline void iscsi_extracheck_is_rd_thread(const struct iscsi_conn *conn) {}
+static inline void iscsi_extracheck_is_wr_thread(const struct iscsi_conn *conn) {}
 #endif
 
 int iscsi_conn_alloc(struct iscsi_session *session, struct iscsi_kern_conn_info *info,
@@ -821,7 +830,7 @@ struct iscsi_cmnd *iscsi_get_send_cmnd(struct iscsi_conn *conn);
 void start_close_conn(struct iscsi_conn *conn);
 __be32 cmnd_set_sn(struct iscsi_cmnd *cmnd, int set_stat_sn);
 void iscsi_set_resid(struct iscsi_cmnd *rsp);
-int iscsi_init_conn(struct iscsi_session *session, struct iscsi_kern_conn_info *info,
+int iscsi_init_conn(struct iscsi_session *session, const struct iscsi_kern_conn_info *info,
 		    struct iscsi_conn *conn);
 void req_cmnd_pre_release(struct iscsi_cmnd *req);
 struct iscsi_cmnd *create_status_rsp(struct iscsi_cmnd *req, int status, const u8 *sense_buf,

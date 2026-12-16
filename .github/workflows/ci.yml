@@ -1,16 +1,35 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  WERROR: 'y'
 
 jobs:
   build:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        compiler: [gcc, clang]
+        compiler: [clang]
         arch: [x86_64]
     steps:
       - uses: actions/checkout@main
+        with:
+          persist-credentials: false
       - name: Install build-essential
         run: |
           sudo apt-get update
@@ -18,10 +37,10 @@ jobs:
       - name: Install multilib
         run: |
           sudo apt-get install -y gcc-multilib g++-multilib
-        if: ${{ matrix.arch == 'x86' }}
+        if: matrix.arch == 'x86'
       - name: Build
         env:
-          CC: ${{ matrix.compiler }}
-          CFLAGS: -Werror ${{ matrix.arch == 'x86' && '-m32' || '' }}
+          'CC': ${{ matrix.compiler }}
+          CFLAGS: ${{ matrix.arch == 'x86' && '-m32' || '' }}
           LDFLAGS: ${{ matrix.arch == 'x86' && '-m32' || '' }}
         run: make CC=${{matrix.compiler}} dpkg

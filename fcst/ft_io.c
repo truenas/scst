@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2010 Cisco Systems, Inc.
  *
@@ -55,7 +56,7 @@ int ft_send_read_data(struct scst_cmd *cmd)
 	struct page *page;
 	int use_sg;
 	int error;
-	void *to = NULL;
+	u8 *to = NULL;
 	u8 *from = NULL;
 	int loop_limit = 10000;
 
@@ -107,8 +108,6 @@ int ft_send_read_data(struct scst_cmd *cmd)
 #endif
 	}
 
-	/* no scatter/gather in skb for odd word length due to fc_seq_send() */
-	use_sg = !(remaining % 4) && lport->sg_supp;
 	/*
 	 * Note: since libfc_function_template.seq_send() sends frames
 	 * asynchronously and since the SCST data buffer is freed as soon as
@@ -228,8 +227,8 @@ void ft_recv_write_data(struct scst_cmd *cmd, struct fc_frame *fp)
 	size_t frame_len;
 	size_t mem_len;
 	size_t tlen;
-	void *from;
-	void *to;
+	const u8 *from;
+	u8 *to;
 	int dir;
 	u8 *buf;
 

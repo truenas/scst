@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR Linux-OpenIB
 /*
  * This file is part of iser target kernel module.
  *
@@ -308,6 +309,11 @@ static void isert_delete_conn_dev(struct isert_conn_dev *conn_dev)
 	}
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=filp */
 static int isert_listen_release(struct inode *inode, struct file *filp)
 {
 	struct isert_listener_dev *dev = filp->private_data;
@@ -325,6 +331,11 @@ static int isert_listen_release(struct inode *inode, struct file *filp)
 	return 0;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=filp */
 static ssize_t isert_listen_read(struct file *filp, char __user *buf,
 				 size_t count, loff_t *f_pos)
 {
@@ -369,6 +380,11 @@ out:
 	return res;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=filp */
 static long isert_listen_ioctl(struct file *filp, unsigned int cmd,
 			       unsigned long arg)
 {
@@ -438,7 +454,6 @@ static void isert_dev_disconnect(struct iscsi_conn *iscsi_conn)
 		dev->state = CS_DISCONNECTED;
 		dev->conn = NULL;
 		if (dev->login_req) {
-			isert_task_abort(dev->login_req);
 			spin_lock(&dev->pdu_lock);
 			dev->login_req = NULL;
 			spin_unlock(&dev->pdu_lock);
@@ -542,6 +557,11 @@ out:
 	return res;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=filp */
 static int isert_release(struct inode *inode, struct file *filp)
 {
 	struct isert_conn_dev *dev = filp->private_data;
@@ -575,6 +595,11 @@ static char *isert_vmap_sg(struct page **pages, struct scatterlist *sgl,
 	return vaddr;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=filp */
 static ssize_t isert_read(struct file *filp, char __user *buf, size_t count,
 			  loff_t *f_pos)
 {
@@ -649,6 +674,11 @@ static ssize_t isert_read(struct file *filp, char __user *buf, size_t count,
 	return to_read;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=filp */
 static ssize_t isert_write(struct file *filp, const char __user *buf,
 			   size_t count, loff_t *f_pos)
 {
@@ -702,12 +732,17 @@ static ssize_t isert_write(struct file *filp, const char __user *buf,
 	return to_write;
 }
 
-static bool is_last_login_rsp(struct iscsi_login_rsp_hdr *rsp)
+static bool is_last_login_rsp(const struct iscsi_login_rsp_hdr *rsp)
 {
 	return (rsp->flags & ISCSI_FLG_TRANSIT) &&
 	       (rsp->flags & ISCSI_FLG_NSG_MASK) == ISCSI_FLG_NSG_FULL_FEATURE;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=filp */
 static long isert_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct isert_conn_dev *dev = filp->private_data;
@@ -746,7 +781,7 @@ static long isert_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 				dev->state = CS_RSP_BHS;
 			}
 		} else {
-			struct iscsi_login_rsp_hdr *rsp;
+			const struct iscsi_login_rsp_hdr *rsp;
 			bool last;
 
 			if (unlikely(!dev->login_rsp)) {
@@ -998,7 +1033,7 @@ int __init isert_init_login_devs(unsigned int ndevs)
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 4))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 4))
 	isert_class = class_create(THIS_MODULE, "isert_scst");
 #else
 	isert_class = class_create("isert_scst");
@@ -1036,8 +1071,6 @@ void isert_close_all_portals(void)
 
 void isert_cleanup_login_devs(void)
 {
-	int i;
-
 	TRACE_ENTRY();
 
 	isert_close_all_portals();
@@ -1045,6 +1078,8 @@ void isert_cleanup_login_devs(void)
 	isert_datamover_cleanup();
 
 	if (isert_conn_devices) {
+		int i;
+
 		for (i = 0; i < n_devs; i++) {
 			device_destroy(isert_class,
 				       isert_conn_devices[i].devno);

@@ -1,4 +1,8 @@
 /*
+ * Retain the original licensing text; SPDX conversion requires a separate license audit.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
+/*
  *  Copyright (C) 2013 - 2018 Western Digital Corporation
  *
  */
@@ -17,6 +21,15 @@
 #endif
 #include "scst_priv.h"
 #include "scst_pres.h"
+#include "scst_copy_mgr_test.h"
+
+#ifndef SCST_KUNIT_ENABLED
+struct scst_cm_init_inq_priv;
+
+static int scst_cm_send_init_inquiry(struct scst_device *dev, unsigned int unpacked_lun,
+				     struct scst_cm_init_inq_priv *priv);
+static void scst_cm_update_dev_fini(struct scst_device *dev);
+#endif
 
 #undef DEFAULT_SYMBOL_NAMESPACE
 #define DEFAULT_SYMBOL_NAMESPACE	SCST_NAMESPACE
@@ -61,7 +74,7 @@ struct scst_cm_desig {
 	struct scst_tgt_dev *desig_tgt_dev;
 
 	int desig_len;
-	uint8_t desig[];
+	u8 desig[];
 };
 
 /* It's IRQ and inner for sess_list_lock */
@@ -82,13 +95,13 @@ struct scst_cm_list_id {
 	unsigned int cm_can_be_immed_free:1;
 
 	int cm_segs_processed;
-	int64_t cm_written_size; /* in bytes */
+	s64 cm_written_size; /* in bytes */
 
 	unsigned long cm_time_to_free; /* in jiffies */
 
 	int cm_status;
 	unsigned short cm_sense_len;
-	uint8_t cm_sense[SCST_SENSE_BUFFERSIZE];
+	u8 cm_sense[SCST_SENSE_BUFFERSIZE];
 };
 
 struct scst_cm_internal_cmd_priv {
@@ -133,6 +146,7 @@ struct scst_cm_ec_cmd_priv {
 #define SCST_CM_ERROR_WRITE	2
 	int cm_error;
 
+	/* Serializes descriptor progress and generated-command completion. */
 	struct mutex cm_mutex;
 
 	int cm_cur_in_flight; /* commands */
@@ -141,8 +155,8 @@ struct scst_cm_ec_cmd_priv {
 	 ** READ commands stuff
 	 **/
 	struct scst_tgt_dev *cm_read_tgt_dev;
-	int64_t cm_start_read_lba; /* in blocks */
-	int64_t cm_cur_read_lba; /* in blocks */
+	s64 cm_start_read_lba; /* in blocks */
+	s64 cm_cur_read_lba; /* in blocks */
 	int cm_left_to_read; /* in blocks */
 	int cm_max_each_read;/* in blocks */
 
@@ -150,8 +164,8 @@ struct scst_cm_ec_cmd_priv {
 	 ** WRITE commands stuff
 	 **/
 	struct scst_tgt_dev *cm_write_tgt_dev;
-	int64_t cm_start_write_lba; /* in blocks */
-	int64_t cm_written; /* in bytes */
+	s64 cm_start_write_lba; /* in blocks */
+	s64 cm_written; /* in bytes */
 
 	/**
 	 ** Current data descriptors and their count
@@ -508,7 +522,7 @@ static int scst_cm_setup_seg_descr(struct scst_cmd *ec_cmd)
 {
 	int res;
 	struct scst_cm_ec_cmd_priv *priv = ec_cmd->cmd_data_descriptors;
-	struct scst_ext_copy_seg_descr *sd;
+	const struct scst_ext_copy_seg_descr *sd;
 
 	TRACE_ENTRY();
 
@@ -569,11 +583,11 @@ static void scst_cm_advance_seg_descr(struct scst_cmd *ec_cmd)
 static void scst_cm_prepare_final_sense(struct scst_cmd *ec_cmd)
 {
 	struct scst_cm_ec_cmd_priv *priv = ec_cmd->cmd_data_descriptors;
-	uint8_t add_sense_len, *fsense = NULL;
+	u8 add_sense_len, *fsense = NULL;
 	int d_sense = scst_get_cmd_dev_d_sense(ec_cmd);
 	bool copy_sense = false;
 	int sense_to_copy = ec_cmd->sense_valid_len;
-	int sense_len = ec_cmd->sense_valid_len;
+	int sense_len;
 
 	TRACE_ENTRY();
 
@@ -741,7 +755,7 @@ static void scst_cm_store_list_id_details(struct scst_cmd *ec_cmd)
 static void scst_cm_ec_cmd_done(struct scst_cmd *ec_cmd)
 {
 #ifdef CONFIG_SCST_EXTRACHECKS
-	struct scst_cm_ec_cmd_priv *priv = ec_cmd->cmd_data_descriptors;
+	const struct scst_cm_ec_cmd_priv *priv = ec_cmd->cmd_data_descriptors;
 #endif
 
 	TRACE_ENTRY();
@@ -876,12 +890,12 @@ static void scst_cm_del_free_from_internal_cmd_list(struct scst_cmd *cmd, bool u
 static void scst_cm_read_cmd_finished(struct scst_cmd *rcmd);
 
 /* cm_mutex suppose to be locked */
-static int __scst_cm_push_single_read(struct scst_cmd *ec_cmd, int64_t lba, int blocks)
+static int __scst_cm_push_single_read(struct scst_cmd *ec_cmd, s64 lba, int blocks)
 {
 	int res;
 	struct scst_cm_ec_cmd_priv *priv = ec_cmd->cmd_data_descriptors;
-	uint8_t read_cdb[32];
-	struct scst_device *rdev = priv->cm_read_tgt_dev->dev;
+	u8 read_cdb[32];
+	const struct scst_device *rdev = priv->cm_read_tgt_dev->dev;
 	int block_shift = rdev->block_shift;
 	int len = blocks << block_shift;
 	struct scst_cmd *rcmd;
@@ -984,7 +998,7 @@ static void scst_cm_read_retry_fn(struct scst_cmd *rcmd)
 	TRACE_EXIT();
 }
 
-static int scst_cm_push_single_write(struct scst_cmd *ec_cmd, int64_t lba, int blocks,
+static int scst_cm_push_single_write(struct scst_cmd *ec_cmd, s64 lba, int blocks,
 				     struct scst_cmd *rcmd);
 
 static void scst_cm_write_retry_fn(struct scst_cmd *wcmd)
@@ -1116,12 +1130,12 @@ out_finished:
 	goto out_put;
 }
 
-static int scst_cm_push_single_write(struct scst_cmd *ec_cmd, int64_t lba, int blocks,
+static int scst_cm_push_single_write(struct scst_cmd *ec_cmd, s64 lba, int blocks,
 				     struct scst_cmd *rcmd)
 {
 	int res;
 	struct scst_cm_ec_cmd_priv *priv = ec_cmd->cmd_data_descriptors;
-	uint8_t write16_cdb[16];
+	u8 write16_cdb[16];
 	struct scst_cmd *wcmd;
 	int len;
 
@@ -1190,7 +1204,7 @@ static void scst_cm_read_cmd_finished(struct scst_cmd *rcmd)
 	struct scst_cm_internal_cmd_priv *p = rcmd->tgt_i_priv;
 	struct scst_cmd *ec_cmd = p->cm_orig_cmd;
 	struct scst_cm_ec_cmd_priv *priv = ec_cmd->cmd_data_descriptors;
-	int64_t lba;
+	s64 lba;
 	int rc, len, blocks;
 
 	TRACE_ENTRY();
@@ -1371,6 +1385,8 @@ out_done:
  * scst_ext_copy_get_cur_seg_data_len() - return current segment data len
  * @ec_cmd:	EXTENDED COPY command
  */
+/* Retain the exported command accessor signature declared in scst.h. */
+/* cppcheck-suppress constParameterCallback symbolName=ec_cmd */
 int scst_ext_copy_get_cur_seg_data_len(struct scst_cmd *ec_cmd)
 {
 	int res;
@@ -1402,7 +1418,7 @@ EXPORT_SYMBOL_GPL(scst_ext_copy_get_cur_seg_data_len);
  * If dds is NULL, then all data have been remapped, so SCST core will switch
  * to the next segment descriptor, if any.
  */
-void scst_ext_copy_remap_done(struct scst_cmd *ec_cmd, struct scst_ext_copy_data_descr *dds,
+void scst_ext_copy_remap_done(struct scst_cmd *ec_cmd, const struct scst_ext_copy_data_descr *dds,
 			      int dds_cnt)
 {
 	TRACE_ENTRY();
@@ -1420,6 +1436,8 @@ EXPORT_SYMBOL_GPL(scst_ext_copy_remap_done);
 
 static int scst_cm_try_to_remap(struct scst_cmd *ec_cmd);
 
+/* scst_cm_err_check_retry requires a mutable command callback. */
+/* cppcheck-suppress constParameterCallback symbolName=cmd */
 static void scst_cm_remap_retry_fn(struct scst_cmd *cmd)
 {
 	struct scst_cmd *ec_cmd = cmd->tgt_i_priv;
@@ -1445,7 +1463,7 @@ static int scst_cm_try_to_remap(struct scst_cmd *ec_cmd)
 	struct scst_ext_copy_seg_descr *sd = &priv->cm_seg_descrs[priv->cm_cur_seg_descr];
 	struct scst_ext_copy_data_descr *dd = &sd->data_descr;
 	struct scst_dev_type *handler = ec_cmd->dev->handler;
-	uint8_t cdb[16];
+	u8 cdb[16];
 	struct scst_cmd *cmd;
 
 	TRACE_ENTRY();
@@ -1575,9 +1593,8 @@ out:
 
 enum scst_exec_res scst_cm_ext_copy_exec(struct scst_cmd *ec_cmd)
 {
-	enum scst_exec_res res = SCST_EXEC_COMPLETED;
 	int rc;
-	struct scst_cm_ec_cmd_priv *priv = ec_cmd->cmd_data_descriptors;
+	const struct scst_cm_ec_cmd_priv *priv = ec_cmd->cmd_data_descriptors;
 
 	TRACE_ENTRY();
 
@@ -1597,7 +1614,7 @@ enum scst_exec_res scst_cm_ext_copy_exec(struct scst_cmd *ec_cmd)
 
 out:
 	TRACE_EXIT();
-	return res;
+	return SCST_EXEC_COMPLETED;
 
 out_local_done:
 	ec_cmd->completed = 1; /* for success */
@@ -1644,7 +1661,8 @@ bool scst_cm_ec_cmd_overlap(struct scst_cmd *ec_cmd, struct scst_cmd *cmd)
 			goto out;
 
 		res = scst_lba1_inside_lba2(cmd->lba, sd->data_descr.dst_lba,
-					    sd->data_descr.data_len >> sd->dst_tgt_dev->dev->block_shift);
+					    sd->data_descr.data_len >>
+					    sd->dst_tgt_dev->dev->block_shift);
 		if (res)
 			goto out;
 	}
@@ -1743,6 +1761,10 @@ bool scst_cm_check_block_all_devs(struct scst_cmd *cmd)
 
 #if !defined(__CHECKER__)
 	list_for_each_entry(e, &d->cm_sorted_devs_list, cm_sorted_devs_list_entry) {
+		/*
+		 * The sorted device list is unique; each iteration locks a different device.
+		 */
+		/* coccinelle-suppress double_lock ; See the contract above. */
 		spin_lock(&e->cm_fcmd->dev->dev_lock);
 	}
 #endif
@@ -1758,7 +1780,11 @@ bool scst_cm_check_block_all_devs(struct scst_cmd *cmd)
 	}
 
 	if (unlikely(res)) {
-		struct scst_cmd *blocked_cmd = e->cm_fcmd;
+		/*
+		 * res starts false and this branch requires the true result followed by break.
+		 */
+		/* coccinelle-suppress use_after_iter ; See the contract above. */
+		const struct scst_cmd *blocked_cmd = e->cm_fcmd;
 
 		list_for_each_entry(e, &d->cm_sorted_devs_list, cm_sorted_devs_list_entry) {
 			if (e->cm_fcmd == blocked_cmd)
@@ -1882,7 +1908,7 @@ static struct scst_cm_list_id *scst_cm_add_list_id(struct scst_cmd *cmd, int lis
 
 	TRACE_ENTRY();
 
-	res = kzalloc(sizeof(*res), GFP_KERNEL);
+	res = kzalloc_obj(*res);
 	if (!res) {
 		TRACE(TRACE_OUT_OF_MEM, "Unable to allocate list_id");
 		scst_set_busy(cmd);
@@ -1977,7 +2003,7 @@ void scst_cm_free_pending_list_ids(struct scst_session *sess)
 static void scst_cm_copy_status(struct scst_cmd *cmd)
 {
 	ssize_t length = 0;
-	uint8_t *buf, tbuf[12];
+	u8 *buf, tbuf[12];
 	int list_id;
 	struct scst_cm_list_id *l;
 	struct scst_session *sess = cmd->sess;
@@ -1996,6 +2022,11 @@ static void scst_cm_copy_status(struct scst_cmd *cmd)
 		}
 	}
 	if (found) {
+		/*
+		 * found is set only before a matching break; scst_cm_lock remains held through
+		 * use.
+		 */
+		/* coccinelle-suppress use_after_iter ; See the contract above. */
 		l->cm_can_be_immed_free = 1;
 
 		memset(tbuf, 0, sizeof(tbuf));
@@ -2045,7 +2076,7 @@ out_list_id_not_found:
 static void scst_cm_failed_seg_details(struct scst_cmd *cmd)
 {
 	ssize_t length = 0;
-	uint8_t *buf, *tbuf;
+	u8 *buf, *tbuf;
 	int list_id, size;
 	struct scst_cm_list_id *l;
 	struct scst_session *sess = cmd->sess;
@@ -2073,6 +2104,11 @@ static void scst_cm_failed_seg_details(struct scst_cmd *cmd)
 		}
 	}
 	if (found) {
+		/*
+		 * found is set only before a matching break; scst_cm_lock remains held through
+		 * use.
+		 */
+		/* coccinelle-suppress use_after_iter ; See the contract above. */
 		if (l->cm_list_id_state == SCST_CM_LIST_ID_STATE_ACTIVE) {
 			found = false;
 			goto skip;
@@ -2141,7 +2177,7 @@ out_busy:
 static void scst_cm_oper_parameters(struct scst_cmd *cmd)
 {
 	ssize_t length = 0;
-	uint8_t *buf, tbuf[44 + 2] /* 2 descriptors implemented */;
+	u8 *buf, tbuf[44 + 2] /* 2 descriptors implemented */;
 
 	TRACE_ENTRY();
 
@@ -2220,7 +2256,7 @@ enum scst_exec_res scst_cm_rcv_copy_res_exec(struct scst_cmd *cmd)
 	default:
 		TRACE(TRACE_MINOR, "%s: action %d not supported",
 		      cmd->op_name, action);
-		scst_set_invalid_field_in_cdb(cmd, 1, SCST_INVAL_FIELD_BIT_OFFS_VALID | 0);
+		scst_set_invalid_field_in_cdb(cmd, 1, SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		break;
 	}
 
@@ -2238,9 +2274,8 @@ struct scst_cm_init_inq_priv {
 	struct scst_device *dev;
 };
 
-static int scst_cm_send_init_inquiry(struct scst_device *dev, unsigned int unpacked_lun,
-				     struct scst_cm_init_inq_priv *priv);
-
+/* scst_cm_err_check_retry requires a mutable command callback. */
+/* cppcheck-suppress constParameterCallback symbolName=cmd */
 static void scst_cm_inq_retry_fn(struct scst_cmd *cmd)
 {
 	struct scst_cm_init_inq_priv *priv = cmd->tgt_i_priv;
@@ -2254,12 +2289,10 @@ static void scst_cm_inq_retry_fn(struct scst_cmd *cmd)
 	TRACE_EXIT();
 }
 
-static void scst_cm_update_dev_fini(struct scst_device *dev);
-
 static void scst_cm_init_inq_finish(struct scst_cmd *cmd)
 {
 	int length, page_len, off, rc;
-	uint8_t *buf;
+	u8 *buf;
 	struct scst_cm_init_inq_priv *priv = cmd->tgt_i_priv;
 	struct scst_device *dev = priv->dev;
 
@@ -2273,7 +2306,7 @@ static void scst_cm_init_inq_finish(struct scst_cmd *cmd)
 
 	/*
 	 * Since scst_cm_inq_retry_fn() uses cmd->tgt_i_priv, only free that
-	 * pointer once it is clear that that function won't be called.
+	 * pointer once it is clear that the function won't be called.
 	 */
 	kfree(priv);
 	priv = NULL;
@@ -2380,13 +2413,16 @@ out:
 	TRACE_EXIT();
 }
 
-static int scst_cm_send_init_inquiry(struct scst_device *dev, unsigned int unpacked_lun,
-				     struct scst_cm_init_inq_priv *priv)
+SCST_KUNIT_VISIBLE
+int scst_cm_send_init_inquiry(struct scst_device *dev, unsigned int unpacked_lun,
+			      struct scst_cm_init_inq_priv *priv)
 {
-	static const uint8_t inq_cdb[6] = { INQUIRY, 1, 0x83, 0x10, 0, 0 };
+	static const u8 inq_cdb[6] = { INQUIRY, 1, 0x83, 0x10, 0, 0 };
 	__be64 lun;
 	struct scst_cmd *cmd;
 	int res = 0;
+
+	SCST_KUNIT_REDIRECT(scst_cm_send_init_inquiry, dev, unpacked_lun, priv);
 
 	TRACE_ENTRY();
 
@@ -2409,7 +2445,7 @@ static int scst_cm_send_init_inquiry(struct scst_device *dev, unsigned int unpac
 
 	lun = scst_pack_lun(unpacked_lun, scst_cm_sess->acg->addr_method);
 
-	cmd = scst_rx_cmd(scst_cm_sess, (const uint8_t *)&lun, sizeof(lun), inq_cdb,
+	cmd = scst_rx_cmd(scst_cm_sess, (const u8 *)&lun, sizeof(lun), inq_cdb,
 			  sizeof(inq_cdb), false);
 	if (!cmd) {
 		res = -ENOMEM;
@@ -2439,7 +2475,8 @@ out_free:
 static bool scst_cm_is_lun_free(unsigned int lun)
 {
 	bool res = true;
-	struct list_head *head = &scst_cm_sess->sess_tgt_dev_list[SESS_TGT_DEV_LIST_HASH_FN(lun)];
+	const struct list_head *head =
+		&scst_cm_sess->sess_tgt_dev_list[SESS_TGT_DEV_LIST_HASH_FN(lun)];
 	struct scst_tgt_dev *tgt_dev;
 
 	TRACE_ENTRY();
@@ -2458,16 +2495,19 @@ static bool scst_cm_is_lun_free(unsigned int lun)
 }
 
 /* scst_mutex supposed to be held */
-static unsigned int scst_cm_get_lun(const struct scst_device *dev)
+SCST_KUNIT_VISIBLE
+unsigned int scst_cm_get_lun(const struct scst_device *dev)
 {
 	unsigned int res = SCST_MAX_LUN;
 	int i;
+
+	SCST_KUNIT_REDIRECT(scst_cm_get_lun, dev);
 
 	TRACE_ENTRY();
 
 	rcu_read_lock();
 	for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-		struct list_head *head = &scst_cm_sess->sess_tgt_dev_list[i];
+		const struct list_head *head = &scst_cm_sess->sess_tgt_dev_list[i];
 		struct scst_tgt_dev *tgt_dev;
 
 		list_for_each_entry_rcu(tgt_dev, head,
@@ -2488,9 +2528,9 @@ out:
 	return res;
 }
 
-static uint64_t scst_cm_get_free_lun(void)
+static u64 scst_cm_get_free_lun(void)
 {
-	uint64_t lun;
+	u64 lun;
 
 	while (1) {
 		lun = scst_cm_next_lun++;
@@ -2506,10 +2546,13 @@ static uint64_t scst_cm_get_free_lun(void)
 	return lun;
 }
 
-static int scst_cm_dev_register(struct scst_device *dev, uint64_t lun)
+SCST_KUNIT_VISIBLE
+int scst_cm_dev_register(struct scst_device *dev, u64 lun)
 {
 	int res;
 	struct scst_acg_dev *acg_dev;
+
+	SCST_KUNIT_REDIRECT(scst_cm_dev_register, dev, lun);
 
 	TRACE_ENTRY();
 
@@ -2561,9 +2604,12 @@ out_err:
 	goto out;
 }
 
-static void scst_cm_dev_free_designators(struct scst_device *dev)
+SCST_KUNIT_VISIBLE
+void scst_cm_dev_free_designators(const struct scst_device *dev)
 {
 	struct scst_cm_desig *des, *t;
+
+	SCST_KUNIT_REDIRECT(scst_cm_dev_free_designators, dev);
 
 	TRACE_ENTRY();
 
@@ -2648,8 +2694,8 @@ out_unblock:
 	goto out_unlock;
 }
 
-static void
-scst_cm_update_dev_start(struct scst_device *dev)
+SCST_KUNIT_VISIBLE
+void scst_cm_update_dev_start(struct scst_device *dev)
 {
 	int update_req_cnt, rc;
 
@@ -2662,8 +2708,8 @@ scst_cm_update_dev_start(struct scst_device *dev)
 		atomic_set(&dev->cm_update_req_cnt, 0);
 }
 
-static void
-scst_cm_update_dev_fini(struct scst_device *dev)
+SCST_KUNIT_VISIBLE
+void scst_cm_update_dev_fini(struct scst_device *dev)
 {
 	int update_req_cnt, rc;
 
@@ -2732,7 +2778,7 @@ void scst_cm_on_dev_unregister(struct scst_device *dev)
 }
 
 /* scst_mutex supposed to be held */
-int scst_cm_on_add_acg(struct scst_acg *acg)
+int scst_cm_on_add_acg(const struct scst_acg *acg)
 {
 	int res = 0;
 
@@ -2765,8 +2811,15 @@ void scst_cm_on_del_acg(struct scst_acg *acg)
 	/* Nothing to do */
 }
 
+SCST_KUNIT_VISIBLE
+struct scst_acg *scst_cm_default_acg(void)
+{
+	SCST_KUNIT_REDIRECT(scst_cm_default_acg);
+	return scst_cm_tgt->default_acg;
+}
+
 /* scst_mutex supposed to be held */
-int scst_cm_on_add_lun(struct scst_acg_dev *acg_dev, uint64_t lun, unsigned int *flags)
+int scst_cm_on_add_lun(struct scst_acg_dev *acg_dev, u64 lun, unsigned int *flags)
 {
 	int res = 0;
 
@@ -2774,11 +2827,22 @@ int scst_cm_on_add_lun(struct scst_acg_dev *acg_dev, uint64_t lun, unsigned int 
 
 	lockdep_assert_held(&scst_mutex);
 
-	if (acg_dev->acg != scst_cm_tgt->default_acg)
+	if (acg_dev->acg != scst_cm_default_acg())
 		goto out;
 
 	if (acg_dev->acg_dev_rd_only || acg_dev->dev->dev_rd_only) {
 		PRINT_ERROR("Copy Manager does not support read only devices");
+		res = -EINVAL;
+		goto out;
+	}
+
+	/*
+	 * Block to block segments size copies with block_shift. Tape devices
+	 * and other devices without a block shift cannot take part.
+	 */
+	if (acg_dev->dev->block_shift < 9) {
+		PRINT_ERROR("Copy Manager does not support device %s without a block size",
+			    acg_dev->dev->virt_name);
 		res = -EINVAL;
 		goto out;
 	}
@@ -2793,7 +2857,7 @@ out:
 }
 
 /* scst_mutex supposed to be held */
-bool scst_cm_on_del_lun(struct scst_acg_dev *acg_dev, bool gen_report_luns_changed)
+bool scst_cm_on_del_lun(const struct scst_acg_dev *acg_dev, bool gen_report_luns_changed)
 {
 	bool res = gen_report_luns_changed;
 
@@ -2906,7 +2970,7 @@ struct scst_cm_tgt_descr {
 };
 
 /* Parse the copy source or copy destination (CSCD) descriptors. */
-static int scst_cm_parse_id_tgt_descr(struct scst_cmd *cmd, const uint8_t *seg, int offs,
+static int scst_cm_parse_id_tgt_descr(struct scst_cmd *cmd, const u8 *seg, int offs,
 				      struct scst_cm_tgt_descr *tgt_descr)
 {
 	int res = 32;
@@ -2937,7 +3001,7 @@ static int scst_cm_parse_id_tgt_descr(struct scst_cmd *cmd, const uint8_t *seg, 
 		PRINT_WARNING("PERIPHERAL DEVICE TYPE %d not supported",
 			      seg[1] & 0xF);
 		scst_set_invalid_field_in_parm_list(cmd, offs + 1,
-						    SCST_INVAL_FIELD_BIT_OFFS_VALID | 0);
+						    SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		goto out_err;
 	}
 
@@ -3156,21 +3220,24 @@ skip_fcmd_create:
 
 #if defined(CONFIG_SCST_DEBUG) || defined(CONFIG_SCST_EXTRACHECKS)
 	{
-		struct scst_cm_dev_entry *tp = NULL;
+		const struct scst_cm_dev_entry *tp = NULL;
 
 		list_for_each_entry(t, &priv->cm_sorted_devs_list, cm_sorted_devs_list_entry) {
 			TRACE_DBG("t %p, cm dev %p", t, t->cm_fcmd->dev);
 			if (tp) {
-				if (((unsigned long)t->cm_fcmd->dev) <= ((unsigned long)tp->cm_fcmd->dev)) {
-					list_for_each_entry(t, &priv->cm_sorted_devs_list, cm_sorted_devs_list_entry) {
+				if (((unsigned long)t->cm_fcmd->dev) <=
+				    ((unsigned long)tp->cm_fcmd->dev)) {
+					list_for_each_entry(t, &priv->cm_sorted_devs_list,
+							    cm_sorted_devs_list_entry) {
 						pr_emerg("%s: t %p, cm dev %p\n",
 							 __func__, t,
 							 t->cm_fcmd->dev);
 					}
 					sBUG();
+					/* Keep the loop exit if the fatal assertion is removed. */
+					/* cppcheck-suppress duplicateBreak */
 					break;
 				}
-				tp = t;
 			}
 			tp = t;
 		}
@@ -3196,7 +3263,7 @@ out_enomem:
 	goto out;
 }
 
-static int scst_cm_parse_b2b_seg_descr(struct scst_cmd *ec_cmd, const uint8_t *seg,
+static int scst_cm_parse_b2b_seg_descr(struct scst_cmd *ec_cmd, const u8 *seg,
 				       const struct scst_cm_tgt_descr *tgt_descrs,
 				       int tgt_descrs_cnt, int seg_num)
 {
@@ -3345,7 +3412,7 @@ int scst_cm_parse_descriptors(struct scst_cmd *ec_cmd)
 	int res = 0, rc;
 	struct scst_cm_list_id *plist_id = NULL;
 	ssize_t length = 0;
-	uint8_t *buf;
+	u8 *buf;
 	int list_id, list_id_usage, len, tgt_len, seg_len;
 	struct scst_cm_ec_cmd_priv *p;
 	int tgt_cnt, seg_cnt, i, offs, t;
@@ -3480,7 +3547,8 @@ int scst_cm_parse_descriptors(struct scst_cmd *ec_cmd)
 			break;
 		default:
 			PRINT_WARNING("Not supported target descriptor %x", buf[offs]);
-			scst_set_cmd_error(ec_cmd, SCST_LOAD_SENSE(scst_sense_unsupported_tgt_descr_type));
+			scst_set_cmd_error(ec_cmd,
+					   SCST_LOAD_SENSE(scst_sense_unsupported_tgt_descr_type));
 			goto out_free_tgt_descr;
 		}
 		tgt_descrs[i].param_offs = offs;
@@ -3495,6 +3563,10 @@ int scst_cm_parse_descriptors(struct scst_cmd *ec_cmd)
 		if (seg_cnt == SCST_CM_MAX_SEG_DESCR_CNT) {
 			PRINT_WARNING("Too many segment descriptors");
 			scst_set_cmd_error(ec_cmd,
+					   /*
+					    * checkpatch-suppress LONG_LINE ; Keep the complete
+					    * symbolic sense name.
+					    */
 					   SCST_LOAD_SENSE(scst_sense_too_many_segment_descriptors));
 			goto out_free_tgt_descr;
 		}
@@ -3601,7 +3673,7 @@ out_abn:
 
 void scst_cm_free_descriptors(struct scst_cmd *ec_cmd)
 {
-	struct scst_cm_ec_cmd_priv *priv = ec_cmd->cmd_data_descriptors;
+	const struct scst_cm_ec_cmd_priv *priv = ec_cmd->cmd_data_descriptors;
 
 	TRACE_ENTRY();
 
@@ -3672,12 +3744,18 @@ static const struct attribute *scst_cm_tgtt_attrs[] = {
 	NULL,
 };
 
+/*
+ * The registered callback retains the mutable parameter type required by
+ * its interface.
+ */
+/* cppcheck-suppress-begin constParameterCallback symbolName=scst_sess */
 static int scst_cm_get_initiator_port_transport_id(struct scst_tgt *tgt,
 						   struct scst_session *scst_sess,
-						   uint8_t **transport_id)
+						   u8 **transport_id)
 {
+	/* cppcheck-suppress-end constParameterCallback symbolName=scst_sess */
 	int res = 0;
-	uint8_t *tid = NULL;
+	u8 *tid = NULL;
 
 	TRACE_ENTRY();
 
@@ -3707,6 +3785,8 @@ out:
 	return res;
 }
 
+/* scst_tgt_template.release requires a mutable target callback. */
+/* cppcheck-suppress constParameterCallback symbolName=tgt */
 static int scst_cm_release(struct scst_tgt *tgt)
 {
 	TRACE_ENTRY();
@@ -3734,6 +3814,11 @@ static int scst_cm_xmit_response(struct scst_cmd *cmd)
 	return res;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_mcmd */
 static void scst_cm_task_mgmt_fn_done(struct scst_mgmt_cmd *scst_mcmd)
 {
 	/* Nothing to do */

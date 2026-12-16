@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  *  scst_priv.h
  *
@@ -23,6 +24,7 @@
 #include <linux/slab.h>
 #include <linux/delay.h>
 #include <linux/export.h>
+#include <linux/workqueue.h>
 #include <scsi/scsi.h>
 #include <scsi/scsi_cmnd.h>
 #include <scsi/scsi_driver.h>
@@ -202,6 +204,7 @@ extern wait_queue_head_t scst_mgmt_cmd_list_waitQ;
 extern struct percpu_ref scst_cmd_count;
 extern struct percpu_ref scst_mcmd_count;
 struct scst_percpu_info {
+	/* Protects this CPU's tasklet command queue. */
 	spinlock_t tasklet_lock;
 	struct list_head tasklet_cmd_list;
 	struct tasklet_struct tasklet;
@@ -217,6 +220,7 @@ extern cpumask_t default_cpu_mask;
 
 struct scst_cmd_thread_t {
 	struct list_head thr_active_cmd_list;
+	/* Protects this thread's active command queue. */
 	spinlock_t thr_cmd_list_lock;
 	struct task_struct *cmd_thread;
 	struct scst_cmd_threads *thr_cmd_threads;
@@ -224,7 +228,7 @@ struct scst_cmd_thread_t {
 	bool being_stopped;
 };
 
-static inline bool scst_set_io_context(struct scst_cmd *cmd,
+static inline bool scst_set_io_context(const struct scst_cmd *cmd,
 				       struct io_context **old)
 {
 #ifdef CONFIG_SCST_TEST_IO_IN_SIRQ
@@ -316,7 +320,7 @@ static inline void scst_make_deferred_commands_active_locked(struct scst_order_d
 bool scst_inc_expected_sn(const struct scst_cmd *cmd);
 int scst_check_hq_cmd(struct scst_cmd *cmd);
 
-void scst_unblock_deferred(struct scst_order_data *order_data, struct scst_cmd *cmd_sn);
+void scst_unblock_deferred(struct scst_order_data *order_data, struct scst_cmd *out_of_sn_cmd);
 
 void scst_on_hq_cmd_response(struct scst_cmd *cmd);
 void scst_xmit_process_aborted_cmd(struct scst_cmd *cmd);
@@ -344,6 +348,11 @@ int scst_alloc_device(gfp_t gfp_mask, int nodeid, struct scst_device **out_dev);
 void scst_free_device(struct scst_device *dev);
 bool scst_device_is_exported(struct scst_device *dev);
 
+struct scst_acg_release_work {
+	struct work_struct	work;
+	struct scst_acg		*acg;
+};
+
 int scst_alloc_add_acg(struct scst_tgt *tgt, const char *acg_name, bool tgt_acg,
 		       struct scst_acg **out_acg);
 int scst_del_free_acg(struct scst_acg *acg, bool close_sessions);
@@ -367,27 +376,20 @@ void scst_nexus_loss(struct scst_tgt_dev *tgt_dev, bool queue_UA);
 #define SCST_REPL_LUN_GEN_UA	8
 
 int scst_acg_add_lun(struct scst_acg *acg, struct kobject *parent, struct scst_device *dev,
-		     uint64_t lun, unsigned int flags, struct scst_acg_dev **out_acg_dev);
-int scst_acg_del_lun(struct scst_acg *acg, uint64_t lun, bool gen_report_luns_changed);
+		     u64 lun, unsigned int flags, struct scst_acg_dev **out_acg_dev);
+int scst_acg_del_lun(struct scst_acg *acg, u64 lun, bool gen_report_luns_changed);
 int scst_acg_repl_lun(struct scst_acg *acg, struct kobject *parent,
-		      struct scst_device *dev, uint64_t lun,
+		      struct scst_device *dev, u64 lun,
 		      unsigned int flags);
 
 int scst_acg_add_acn(struct scst_acg *acg, const char *name);
 void scst_del_free_acn(struct scst_acn *acn, bool reassign);
 struct scst_acn *scst_find_acn(struct scst_acg *acg, const char *name);
 
-/* The activity supposed to be suspended and scst_mutex held */
-static inline bool scst_acg_sess_is_empty(struct scst_acg *acg)
-{
-	return list_empty(&acg->acg_sess_list);
-}
-
 int scst_prepare_request_sense(struct scst_cmd *orig_cmd);
 int scst_finish_internal_cmd(struct scst_cmd *cmd);
 
-int scst_set_cmd_error_sense(struct scst_cmd *cmd, uint8_t *sense, unsigned int len);
-void scst_store_sense(struct scst_cmd *cmd);
+int scst_set_cmd_error_sense(struct scst_cmd *cmd, const u8 *sense, unsigned int len);
 
 int scst_process_check_condition(struct scst_cmd *cmd);
 
@@ -406,7 +408,7 @@ void scst_check_retries(struct scst_tgt *tgt);
 
 static inline int scst_dlm_new_lockspace(const char *name, int namelen,
 					 dlm_lockspace_t **lockspace,
-					 uint32_t flags,
+					 u32 flags,
 					 int lvblen)
 {
 	return dlm_new_lockspace(name, scst_cluster_name, flags, lvblen,
@@ -425,19 +427,15 @@ void scst_free_mgmt_cmd(struct scst_mgmt_cmd *mcmd);
 void scst_done_cmd_mgmt(struct scst_cmd *cmd);
 void scst_finish_cmd_mgmt(struct scst_cmd *cmd);
 
-static inline void scst_devt_cleanup(struct scst_dev_type *devt)
-{
-}
-
 void scst_tg_init(void);
 void scst_tg_cleanup(void);
 int scst_dg_add(struct kobject *parent, const char *name);
 int scst_dg_remove(const char *name);
-struct scst_dev_group *scst_lookup_dg_by_kobj(struct kobject *kobj);
-struct scst_dev_group *scst_lookup_dg_by_dev(struct scst_device *dev);
+struct scst_dev_group *scst_lookup_dg_by_kobj(const struct kobject *kobj);
+struct scst_dev_group *scst_lookup_dg_by_dev(const struct scst_device *dev);
 int scst_dg_dev_add(struct scst_dev_group *dg, const char *name);
 int scst_dg_dev_remove_by_name(struct scst_dev_group *dg, const char *name);
-int scst_dg_dev_remove_by_dev(struct scst_device *dev);
+int scst_dg_dev_remove_by_dev(const struct scst_device *dev);
 enum scst_tg_state scst_alua_name_to_state(const char *n);
 int scst_tg_add(struct scst_dev_group *dg, const char *name);
 int scst_tg_remove_by_name(struct scst_dev_group *dg, const char *name);
@@ -446,7 +444,7 @@ int scst_tg_set_state(struct scst_target_group *tg, enum scst_tg_state state);
 int scst_tg_set_preferred(struct scst_target_group *tg, bool preferred);
 int scst_tg_tgt_add(struct scst_target_group *tg, const char *name);
 int scst_tg_tgt_remove_by_name(struct scst_target_group *tg, const char *name);
-void scst_tg_tgt_remove_by_tgt(struct scst_tgt *tgt);
+void scst_tg_tgt_remove_by_tgt(const struct scst_tgt *tgt);
 int scst_dg_sysfs_add(struct kobject *parent, struct scst_dev_group *dg);
 void scst_dg_sysfs_del(struct scst_dev_group *dg);
 void scst_tgt_sysfs_put(struct scst_tgt *tgt);
@@ -468,6 +466,8 @@ void scst_tgtt_sysfs_del(struct scst_tgt_template *tgtt);
 int scst_tgt_sysfs_create(struct scst_tgt *tgt);
 void scst_tgt_sysfs_prepare_put(struct scst_tgt *tgt);
 void scst_tgt_sysfs_del(struct scst_tgt *tgt);
+void scst_tgt_sysfs_abort(struct scst_tgt *tgt);
+void scst_dec_sysfs_works_count(int *pcount);
 int scst_sess_sysfs_create(struct scst_session *sess);
 void scst_sess_sysfs_del(struct scst_session *sess);
 int scst_recreate_sess_luns_link(struct scst_session *sess);
@@ -551,34 +551,35 @@ static inline void scst_clear_dev_reservation(struct scst_device *dev)
 
 void scst_tgt_dev_del_free_UA(struct scst_tgt_dev *tgt_dev,
 			      struct scst_tgt_dev_UA *ua);
-void scst_dev_check_set_UA(struct scst_device *dev, struct scst_cmd *exclude,
-			   const uint8_t *sense, int sense_len);
-void scst_dev_check_set_local_UA(struct scst_device *dev, struct scst_cmd *exclude,
-				 const uint8_t *sense, int sense_len);
+void scst_dev_check_set_UA(struct scst_device *dev, const struct scst_cmd *exclude,
+			   const u8 *sense, int sense_len);
+void scst_dev_check_set_local_UA(struct scst_device *dev, const struct scst_cmd *exclude,
+				 const u8 *sense, int sense_len);
 
 #define SCST_SET_UA_FLAG_AT_HEAD	1
 #define SCST_SET_UA_FLAG_GLOBAL		2
 
-void scst_check_set_UA(struct scst_tgt_dev *tgt_dev, const uint8_t *sense, int sense_len,
+void scst_check_set_UA(struct scst_tgt_dev *tgt_dev, const u8 *sense, int sense_len,
 		       int flags);
-int scst_set_pending_UA(struct scst_cmd *cmd, uint8_t *buf, int *size);
+int scst_set_pending_UA(struct scst_cmd *cmd, u8 *buf, int *size);
 
 void scst_report_luns_changed(struct scst_acg *acg);
 
 void scst_abort_cmd(struct scst_cmd *cmd, struct scst_mgmt_cmd *mcmd, bool other_ini,
-		    bool call_dev_task_mgmt_fn);
-void scst_process_reset(struct scst_device *dev, struct scst_session *originator,
-			struct scst_cmd *exclude_cmd, struct scst_mgmt_cmd *mcmd, bool setUA);
+		    bool call_dev_task_mgmt_fn_received);
+void scst_process_reset(struct scst_device *dev, const struct scst_session *originator,
+			const struct scst_cmd *exclude_cmd, struct scst_mgmt_cmd *mcmd,
+			bool set_ua);
 void __scst_unblock_aborted_cmds(const struct scst_tgt *tgt, const struct scst_session *sess,
 				 const struct scst_device *device);
 void scst_unblock_aborted_cmds(const struct scst_tgt *tgt, const struct scst_session *sess,
 			       const struct scst_device *device);
 void scst_clear_aca(struct scst_tgt_dev *tgt_dev, bool other_ini);
 
-bool scst_is_ua_global(const uint8_t *sense, int len);
-void scst_requeue_ua(struct scst_cmd *cmd, const uint8_t *buf, int size);
+bool scst_is_ua_global(const u8 *sense, int len);
+void scst_requeue_ua(struct scst_cmd *cmd, const u8 *buf, int size);
 
-struct scst_aen *scst_alloc_aen(struct scst_session *sess, uint64_t unpacked_lun);
+struct scst_aen *scst_alloc_aen(struct scst_session *sess, u64 unpacked_lun);
 void scst_free_aen(struct scst_aen *aen);
 
 void scst_gen_aen_or_ua(struct scst_tgt_dev *tgt_dev, int key, int asc, int ascq);
@@ -680,27 +681,26 @@ static inline void scst_sess_put(struct scst_session *sess)
 	percpu_ref_put(&sess->refcnt);
 }
 
-struct scst_cmd *scst_alloc_cmd(const uint8_t *cdb, unsigned int cdb_len, gfp_t gfp_mask);
-int scst_pre_init_cmd(struct scst_cmd *cmd, const uint8_t *cdb, unsigned int cdb_len,
+struct scst_cmd *scst_alloc_cmd(const u8 *cdb, unsigned int cdb_len, gfp_t gfp_mask);
+int scst_pre_init_cmd(struct scst_cmd *cmd, const u8 *cdb, unsigned int cdb_len,
 		      gfp_t gfp_mask);
-void scst_free_cmd(struct scst_cmd *cmd);
+void scst_free_cmd(struct kref *ref);
 
 static inline void __scst_cmd_get(struct scst_cmd *cmd)
 {
-	atomic_inc(&cmd->cmd_ref);
+	kref_get(&cmd->cmd_ref);
 	smp_mb__after_atomic_inc();
 
-	TRACE_DBG("Incrementing cmd %p ref (new value %d)",
-		  cmd, atomic_read(&cmd->cmd_ref));
+	TRACE_DBG("Incrementing cmd %p ref (new value %u)",
+		  cmd, kref_read(&cmd->cmd_ref));
 }
 
 static inline void __scst_cmd_put(struct scst_cmd *cmd)
 {
-	TRACE_DBG("Decrementing cmd %p ref (new value %d)",
-		  cmd, atomic_read(&cmd->cmd_ref) - 1);
+	TRACE_DBG("Decrementing cmd %p ref (new value %u)",
+		  cmd, kref_read(&cmd->cmd_ref) - 1);
 
-	if (atomic_dec_and_test(&cmd->cmd_ref))
-		scst_free_cmd(cmd);
+	kref_put(&cmd->cmd_ref, scst_free_cmd);
 }
 
 void scst_throttle_cmd(struct scst_cmd *cmd);
@@ -718,12 +718,12 @@ void scst_vfs_unlink_and_put(struct path *path);
 
 int scst_copy_file(const char *src, const char *dest);
 
-struct scst_cmd *__scst_create_prepare_internal_cmd(const uint8_t *cdb, unsigned int cdb_len,
+struct scst_cmd *__scst_create_prepare_internal_cmd(const u8 *cdb, unsigned int cdb_len,
 						    enum scst_cmd_queue_type queue_type,
 						    struct scst_tgt_dev *tgt_dev, gfp_t gfp_mask,
 						    bool fantom);
 
-static inline bool scst_lba1_inside_lba2(int64_t lba1, int64_t lba2, int64_t lba2_blocks)
+static inline bool scst_lba1_inside_lba2(s64 lba1, s64 lba2, s64 lba2_blocks)
 {
 	bool res;
 
@@ -743,15 +743,15 @@ void scst_cm_update_dev(struct scst_device *dev);
 int scst_cm_on_dev_register(struct scst_device *dev);
 void scst_cm_on_dev_unregister(struct scst_device *dev);
 
-int scst_cm_on_add_acg(struct scst_acg *acg);
+int scst_cm_on_add_acg(const struct scst_acg *acg);
 void scst_cm_on_del_acg(struct scst_acg *acg);
-int scst_cm_on_add_lun(struct scst_acg_dev *acg_dev, uint64_t lun, unsigned int *flags);
-bool scst_cm_on_del_lun(struct scst_acg_dev *acg_dev, bool gen_report_luns_changed);
+int scst_cm_on_add_lun(struct scst_acg_dev *acg_dev, u64 lun, unsigned int *flags);
+bool scst_cm_on_del_lun(const struct scst_acg_dev *acg_dev, bool gen_report_luns_changed);
 
-int scst_cm_parse_descriptors(struct scst_cmd *cmd);
-void scst_cm_free_descriptors(struct scst_cmd *cmd);
+int scst_cm_parse_descriptors(struct scst_cmd *ec_cmd);
+void scst_cm_free_descriptors(struct scst_cmd *ec_cmd);
 
-enum scst_exec_res scst_cm_ext_copy_exec(struct scst_cmd *cmd);
+enum scst_exec_res scst_cm_ext_copy_exec(struct scst_cmd *ec_cmd);
 enum scst_exec_res scst_cm_rcv_copy_res_exec(struct scst_cmd *cmd);
 
 void sess_cm_list_id_cleanup_work_fn(struct work_struct *work);
@@ -769,23 +769,30 @@ void scst_cm_exit(void);
 void tm_dbg_check_released_cmds(void);
 int tm_dbg_check_cmd(struct scst_cmd *cmd);
 void tm_dbg_release_cmd(struct scst_cmd *cmd);
-void tm_dbg_task_mgmt(struct scst_device *dev, const char *fn, int force);
+void tm_dbg_task_mgmt(const struct scst_device *dev, const char *fn, int force);
 int tm_dbg_is_release(void);
 #else
 static inline void tm_dbg_check_released_cmds(void)
 {
 }
 
+/*
+ * The disabled debug stub retains the signature of the configuration that
+ * mutates this object.
+ */
+/* cppcheck-suppress constParameterPointer */
 static inline int tm_dbg_check_cmd(struct scst_cmd *cmd)
 {
 	return 0;
 }
 
+/* The disabled stub keeps the signature of the debug implementation. */
+/* cppcheck-suppress constParameterPointer symbolName=cmd */
 static inline void tm_dbg_release_cmd(struct scst_cmd *cmd)
 {
 }
 
-static inline void tm_dbg_task_mgmt(struct scst_device *dev, const char *fn, int force)
+static inline void tm_dbg_task_mgmt(const struct scst_device *dev, const char *fn, int force)
 {
 }
 
@@ -798,25 +805,30 @@ static inline int tm_dbg_is_release(void)
 #ifdef CONFIG_SCST_DEBUG_SN
 void scst_check_debug_sn(struct scst_cmd *cmd);
 #else
+/*
+ * The disabled debug stub retains the signature of the configuration that
+ * mutates this object.
+ */
+/* cppcheck-suppress constParameterPointer */
 static inline void scst_check_debug_sn(struct scst_cmd *cmd)
 {
 }
 #endif
 
-static inline int scst_sn_before(uint32_t seq1, uint32_t seq2)
+static inline int scst_sn_before(u32 seq1, u32 seq2)
 {
-	return (int32_t)(seq1 - seq2) < 0;
+	return (s32)(seq1 - seq2) < 0;
 }
 
-int gen_relative_target_port_id(uint16_t *id);
-bool scst_is_relative_target_port_id_unique(uint16_t id, const struct scst_tgt *t);
+int gen_relative_target_port_id(u16 *id);
+bool scst_is_relative_target_port_id_unique(u16 id, const struct scst_tgt *t);
 
 int scst_event_init(void);
 void scst_event_exit(void);
 
 int scst_event_queue_lun_not_found(const struct scst_cmd *cmd);
 int scst_event_queue_negative_luns_inquiry(const struct scst_tgt *tgt, const char *initiator_name);
-int scst_event_queue_ext_blocking_done(struct scst_device *dev, void *data, int len);
+int scst_event_queue_ext_blocking_done(struct scst_device *dev, const void *data, int len);
 int scst_event_queue_tm_fn_received(struct scst_mgmt_cmd *mcmd);
 int scst_event_queue_reg_vdev(const char *dev_name);
 

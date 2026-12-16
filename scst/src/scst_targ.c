@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  scst_targ.c
  *
@@ -42,13 +43,17 @@
 #include "scst_local_cmd.h"
 #include "scst_priv.h"
 #include "scst_pres.h"
+#include "scst_targ_test.h"
+
+#ifndef SCST_KUNIT_ENABLED
+static void scst_cmd_set_sn(struct scst_cmd *cmd);
+#endif
 
 #undef DEFAULT_SYMBOL_NAMESPACE
 #define DEFAULT_SYMBOL_NAMESPACE	SCST_NAMESPACE
 
-static void scst_cmd_set_sn(struct scst_cmd *cmd);
 static int __scst_init_cmd(struct scst_cmd *cmd);
-static struct scst_cmd *__scst_find_cmd_by_tag(struct scst_session *sess, uint64_t tag,
+static struct scst_cmd *__scst_find_cmd_by_tag(struct scst_session *sess, u64 tag,
 					       bool to_abort);
 static void scst_process_redirect_cmd(struct scst_cmd *cmd, enum scst_exec_context context,
 				      int check_retries);
@@ -91,7 +96,7 @@ static inline void scst_schedule_tasklet(struct scst_cmd *cmd)
 	preempt_enable();
 }
 
-static bool scst_unmap_overlap(struct scst_cmd *cmd, int64_t lba2, int64_t lba2_blocks)
+static bool scst_unmap_overlap(const struct scst_cmd *cmd, s64 lba2, s64 lba2_blocks)
 {
 	bool res = false;
 	struct scst_data_descriptor *pd = cmd->cmd_data_descriptors;
@@ -102,8 +107,11 @@ static bool scst_unmap_overlap(struct scst_cmd *cmd, int64_t lba2, int64_t lba2_
 	if (!pd)
 		goto out;
 
-	for (i = 0; pd[i].sdd_blocks != 0; i++) {
+	for (i = 0; i < cmd->cmd_data_descriptors_cnt; i++) {
 		struct scst_data_descriptor *d = &pd[i];
+
+		if (!d->sdd_blocks)
+			continue;
 
 		TRACE_DBG("i %d, lba %lld, blocks %lld",
 			  i, (long long)d->sdd_lba, (long long)d->sdd_blocks);
@@ -233,7 +241,8 @@ static bool scst_cmd_overlap_atomic(struct scst_cmd *atomic_cmd, struct scst_cmd
 	return res;
 }
 
-static bool scst_cmd_overlap(struct scst_cmd *chk_cmd, struct scst_cmd *cmd)
+SCST_KUNIT_VISIBLE
+bool scst_cmd_overlap(struct scst_cmd *chk_cmd, struct scst_cmd *cmd)
 {
 	bool res = false;
 
@@ -285,7 +294,8 @@ static bool scst_check_scsi_atomicity(struct scst_cmd *chk_cmd)
 			 * that space is used, does nothing.
 			 */
 			p = krealloc(cmd->scsi_atomic_blocked_cmds,
-				     sizeof(*cmd->scsi_atomic_blocked_cmds) * (cmd->scsi_atomic_blocked_cmds_count + 1),
+				     sizeof(*cmd->scsi_atomic_blocked_cmds) *
+				     (cmd->scsi_atomic_blocked_cmds_count + 1),
 				     GFP_ATOMIC);
 			if (!p)
 				goto out_busy_undo;
@@ -563,7 +573,7 @@ void scst_check_unblock_dev(struct scst_cmd *cmd)
 	TRACE_EXIT();
 }
 
-static void __scst_rx_cmd(struct scst_cmd *cmd, struct scst_session *sess, const uint8_t *lun,
+static void __scst_rx_cmd(struct scst_cmd *cmd, struct scst_session *sess, const u8 *lun,
 			  int lun_len, gfp_t gfp_mask)
 {
 	TRACE_ENTRY();
@@ -604,8 +614,8 @@ static void __scst_rx_cmd(struct scst_cmd *cmd, struct scst_session *sess, const
  *
  * Return: 0 upon success or a negative error code otherwise.
  */
-int scst_rx_cmd_prealloced(struct scst_cmd *cmd, struct scst_session *sess, const uint8_t *lun,
-			   int lun_len, const uint8_t *cdb, unsigned int cdb_len, bool atomic)
+int scst_rx_cmd_prealloced(struct scst_cmd *cmd, struct scst_session *sess, const u8 *lun,
+			   int lun_len, const u8 *cdb, unsigned int cdb_len, bool atomic)
 {
 	int res;
 	gfp_t gfp_mask = atomic ? GFP_ATOMIC : cmd->cmd_gfp_mask;
@@ -650,8 +660,8 @@ EXPORT_SYMBOL(scst_rx_cmd_prealloced);
  * Return: pointer to newly allocated SCST command upon success or NULL upon
  * failure.
  */
-struct scst_cmd *scst_rx_cmd(struct scst_session *sess, const uint8_t *lun, int lun_len,
-			     const uint8_t *cdb, unsigned int cdb_len, bool atomic)
+struct scst_cmd *scst_rx_cmd(struct scst_session *sess, const u8 *lun, int lun_len,
+			     const u8 *cdb, unsigned int cdb_len, bool atomic)
 {
 	struct scst_cmd *cmd;
 	gfp_t gfp_mask = atomic ? GFP_ATOMIC : GFP_NOIO;
@@ -731,6 +741,10 @@ static int scst_init_cmd(struct scst_cmd *cmd, enum scst_exec_context *context)
 		 * If any data_direction not set, it's SCST_DATA_UNKNOWN,
 		 * which is 0, so we can safely | them
 		 */
+		/*
+		 * Verify the numeric protocol constant at compile time.
+		 */
+		/* cppcheck-suppress knownConditionTrueFalse */
 		BUILD_BUG_ON(SCST_DATA_UNKNOWN != 0);
 		if ((cmd->data_direction | cmd->expected_data_direction) & SCST_DATA_WRITE) {
 			if (!cmd->tgt_dev->tgt_dev_after_init_wr_atomic)
@@ -920,7 +934,7 @@ int scst_pre_parse(struct scst_cmd *cmd)
 {
 	int res;
 #ifndef CONFIG_SCST_STRICT_SERIALIZING
-	struct scst_device *dev = cmd->dev;
+	const struct scst_device *dev = cmd->dev;
 #endif
 	struct scst_dev_type *devt = cmd->devt;
 	int rc;
@@ -961,6 +975,10 @@ int scst_pre_parse(struct scst_cmd *cmd)
 		  cmd->queue_type == SCST_CMD_QUEUE_ORDERED));
 #endif
 
+	/*
+	 * Keep the two trace-only yes/no expressions without adding an old-kernel API shim.
+	 */
+	/* coccinelle-suppress-begin string_choices ; See the contract above. */
 	TRACE_DBG("op_name <%s> (cmd %p), direction=%d (expected %d, set %s), lba %lld, bufflen=%d, data_len %lld, out_bufflen=%d (expected len data %d, expected len DIF %d, out expected len %d), flags=0x%x, , naca %d",
 		  cmd->op_name, cmd, cmd->data_direction,
 		  cmd->expected_data_direction,
@@ -969,6 +987,7 @@ int scst_pre_parse(struct scst_cmd *cmd)
 		  cmd->out_bufflen, scst_cmd_get_expected_transfer_len_data(cmd),
 		  scst_cmd_get_expected_transfer_len_dif(cmd),
 		  cmd->expected_out_transfer_len, cmd->op_flags, cmd->cmd_naca);
+	/* coccinelle-suppress-end string_choices */
 
 	res = 0;
 
@@ -989,6 +1008,16 @@ static bool scst_is_allowed_to_mismatch_cmd(struct scst_cmd *cmd)
 	bool res = false;
 
 	switch (cmd->cdb[0]) {
+	case REZERO_UNIT: /* REWIND for sequential-access devices */
+		/* A zero-length REWIND may carry a transport direction flag. */
+		res = cmd->dev->type == TYPE_TAPE &&
+			cmd->data_direction == SCST_DATA_NONE &&
+			cmd->bufflen == 0 && cmd->expected_transfer_len_full == 0 &&
+			cmd->expected_out_transfer_len == 0 &&
+			(cmd->expected_data_direction == SCST_DATA_READ ||
+			 cmd->expected_data_direction == SCST_DATA_WRITE ||
+			 cmd->expected_data_direction == SCST_DATA_BIDI);
+		break;
 	case TEST_UNIT_READY:
 		/* Crazy VMware people sometimes do TUR with READ direction */
 		if (cmd->expected_data_direction == SCST_DATA_READ ||
@@ -1011,7 +1040,8 @@ static bool scst_bufflen_eq_expecten_len(struct scst_cmd *cmd)
 	return b == cmd->expected_transfer_len_full;
 }
 
-static int scst_parse_cmd(struct scst_cmd *cmd)
+SCST_KUNIT_VISIBLE
+int scst_parse_cmd(struct scst_cmd *cmd)
 {
 	int res = SCST_CMD_STATE_RES_CONT_SAME;
 	int state;
@@ -1133,7 +1163,7 @@ static int scst_parse_cmd(struct scst_cmd *cmd)
 		PRINT_ERROR("Linked commands are not supported (opcode %s)",
 			    scst_get_opcode_name(cmd));
 		scst_set_invalid_field_in_cdb(cmd, cmd->cdb_len - 1,
-					      SCST_INVAL_FIELD_BIT_OFFS_VALID | 0);
+					      SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		goto out_done;
 	}
 
@@ -1238,6 +1268,10 @@ set_res:
 		cmd->data_direction = SCST_DATA_NONE;
 	}
 
+	/*
+	 * Keep the two trace-only yes/no expressions without adding an old-kernel API shim.
+	 */
+	/* coccinelle-suppress-begin string_choices ; See the contract above. */
 	TRACE(TRACE_SCSI,
 	      "op_name <%s> (cmd %p), direction=%d (expected %d, set %s), lba=%lld, bufflen=%d, data len %lld, out_bufflen=%d, (expected len data %d, expected len DIF %d, out expected len %d), flags=0x%x, internal %d, naca %d",
 	      cmd->op_name, cmd, cmd->data_direction, cmd->expected_data_direction,
@@ -1248,6 +1282,7 @@ set_res:
 	      scst_cmd_get_expected_transfer_len_dif(cmd),
 	      cmd->expected_out_transfer_len, cmd->op_flags, cmd->internal,
 	      cmd->cmd_naca);
+	/* coccinelle-suppress-end string_choices */
 
 #ifdef CONFIG_SCST_EXTRACHECKS
 	switch (state) {
@@ -1304,7 +1339,6 @@ set_res:
 			       "Atomic context and non-WRITE data direction, rescheduling (cmd %p)",
 			       cmd);
 		res = SCST_CMD_STATE_RES_NEED_THREAD;
-		/* fall through */
 	}
 #endif
 
@@ -1343,7 +1377,7 @@ out_check_compl:
 		struct scst_session *sess = cmd->sess;
 		bool abort = false;
 
-		switch (sess->acg->acg_black_hole_type) {
+		switch (READ_ONCE(sess->acg->acg_black_hole_type)) {
 		case SCST_ACG_BLACK_HOLE_CMD:
 		case SCST_ACG_BLACK_HOLE_ALL:
 			abort = true;
@@ -1693,15 +1727,15 @@ static int scst_rdy_to_xfer(struct scst_cmd *cmd)
 
 	if (!tgtt->rdy_to_xfer || unlikely(cmd->internal)) {
 		scst_set_cmd_state(cmd, SCST_CMD_STATE_TGT_PRE_EXEC);
+		res = SCST_CMD_STATE_RES_CONT_SAME;
 #ifndef CONFIG_SCST_TEST_IO_IN_SIRQ
 		/* We can't allow atomic command on the exec stages */
 		if (scst_cmd_atomic(cmd)) {
 			TRACE_DBG("NULL rdy_to_xfer() and atomic context, rescheduling (cmd %p)",
 				  cmd);
 			res = SCST_CMD_STATE_RES_NEED_THREAD;
-		} else
+		}
 #endif
-			res = SCST_CMD_STATE_RES_CONT_SAME;
 		goto out;
 	}
 
@@ -1789,15 +1823,12 @@ out_dev_done:
 static void scst_process_redirect_cmd(struct scst_cmd *cmd, enum scst_exec_context context,
 				      int check_retries)
 {
-	struct scst_tgt *tgt = cmd->tgt;
-	unsigned long flags;
-
 	TRACE_ENTRY();
 
 	TRACE_DBG("Context: %x", context);
 
 	if (check_retries)
-		scst_check_retries(tgt);
+		scst_check_retries(cmd->tgt);
 
 	if (context == SCST_CONTEXT_SAME)
 		context = scst_cmd_atomic(cmd) ? SCST_CONTEXT_DIRECT_ATOMIC :
@@ -1824,6 +1855,7 @@ static void scst_process_redirect_cmd(struct scst_cmd *cmd, enum scst_exec_conte
 	case SCST_CONTEXT_THREAD:
 	{
 		struct list_head *active_cmd_list;
+		unsigned long flags;
 
 		if (cmd->cmd_thr) {
 			TRACE_DBG("Using assigned thread %p for cmd %p",
@@ -1941,6 +1973,28 @@ void scst_rx_data(struct scst_cmd *cmd, int status, enum scst_exec_context pref_
 }
 EXPORT_SYMBOL(scst_rx_data);
 
+/*
+ * Whether the data actually received for a write ends on a block boundary.
+ * Tape devices do not use block_shift: their block size need not be a power
+ * of two, and a variable-length transfer is counted in bytes.
+ */
+SCST_KUNIT_VISIBLE
+bool scst_write_len_block_aligned(const struct scst_cmd *cmd)
+{
+	const struct scst_device *dev = cmd->dev;
+
+	if (!(cmd->op_flags & SCST_TRANSFER_LEN_TYPE_FIXED))
+		return true;
+
+	if (dev->type == TYPE_TAPE) {
+		if (!(cmd->cdb[1] & 1))
+			return true;
+		return dev->block_size > 0 && cmd->write_len % dev->block_size == 0;
+	}
+
+	return (cmd->write_len & ((1 << dev->block_shift) - 1)) == 0;
+}
+
 static int scst_tgt_pre_exec(struct scst_cmd *cmd)
 {
 	int res = SCST_CMD_STATE_RES_CONT_SAME, rc;
@@ -1950,8 +2004,8 @@ static int scst_tgt_pre_exec(struct scst_cmd *cmd)
 #if defined(CONFIG_SCST_DEBUG) || defined(CONFIG_SCST_TRACING)
 	if (unlikely(trace_flag & TRACE_DATA_RECEIVED) &&
 	    (cmd->data_direction & SCST_DATA_WRITE)) {
-		int i, sg_cnt;
-		struct scatterlist *sg, *sgi;
+		int sg_cnt;
+		struct scatterlist *sg;
 
 		if (cmd->out_sg) {
 			sg = cmd->out_sg;
@@ -1967,6 +2021,9 @@ static int scst_tgt_pre_exec(struct scst_cmd *cmd)
 			sg_cnt = cmd->sg_cnt;
 		}
 		if (sg) {
+			struct scatterlist *sgi;
+			int i;
+
 			PRINT_INFO("Received data for cmd %p (sg_cnt %d, sg %p, sg[0].page %p)",
 				   cmd, sg_cnt, sg, (void *)sg_page(&sg[0]));
 			for_each_sg(sg, sgi, sg_cnt, i) {
@@ -1989,8 +2046,8 @@ static int scst_tgt_pre_exec(struct scst_cmd *cmd)
 					remainder = true;
 			}
 			if (remainder) {
-				if (!(cmd->op_flags & SCST_TRANSFER_LEN_TYPE_FIXED) ||
-				    (cmd->write_len & ((1 << cmd->dev->block_shift) - 1)) == 0) {
+				if (scst_write_len_block_aligned(cmd)) {
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0 /* dangerous, because can override valid data by zeros */
 					scst_check_restore_sg_buff(cmd);
 					scst_zero_write_rest(cmd);
@@ -2008,6 +2065,10 @@ static int scst_tgt_pre_exec(struct scst_cmd *cmd)
 					 * blocks, from corrupting data.
 					 */
 					scst_set_cmd_error(cmd,
+							   /*
+							    * checkpatch-suppress LONG_LINE ; Keep
+							    * the complete sense or DIF action name.
+							    */
 							   SCST_LOAD_SENSE(scst_sense_invalid_field_in_command_information_unit));
 					scst_set_cmd_abnormal_done_state(cmd);
 					goto out;
@@ -2067,7 +2128,7 @@ out:
 	return res;
 }
 
-static void scst_do_cmd_done(struct scst_cmd *cmd, int result, const uint8_t *rq_sense,
+static void scst_do_cmd_done(struct scst_cmd *cmd, int result, const u8 *rq_sense,
 			     int rq_sense_len, int resid)
 {
 	TRACE_ENTRY();
@@ -2127,8 +2188,9 @@ scst_optimize_post_exec_context(struct scst_cmd *cmd, enum scst_exec_context con
  */
 static void scst_replace_port_info(struct scst_cmd *cmd)
 {
-	uint8_t *buf, *end, *p, designator_length;
-	int32_t length, page_length;
+	u8 *buf, *p, designator_length;
+	const u8 *end;
+	s32 length, page_length;
 
 	if (!scst_cmd_inquired_dev_ident(cmd))
 		return;
@@ -2141,9 +2203,9 @@ static void scst_replace_port_info(struct scst_cmd *cmd)
 	end = buf + min(length, 4 + page_length);
 
 	for (p = buf + 4; p + 4 <= end; p += 4 + designator_length) {
-		const uint8_t code_set = p[0] & 0xf;
-		const uint8_t association = (p[1] & 0x30) >> 4;
-		const uint8_t designator_type = p[1] & 0xf;
+		const u8 code_set = p[0] & 0xf;
+		const u8 association = (p[1] & 0x30) >> 4;
+		const u8 designator_type = p[1] & 0xf;
 
 		designator_length = p[3];
 
@@ -2176,6 +2238,11 @@ out_put:
  * @result:	command's execution result
  * @resid:	residual, if any
  */
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=sense */
 void scst_pass_through_cmd_done(void *data, char *sense, int result, int resid)
 {
 	struct scst_cmd *cmd = data;
@@ -2538,7 +2605,6 @@ out_complete:
 out_error:
 	scst_set_cmd_error(cmd, SCST_LOAD_SENSE(scst_sense_hardw_error));
 
-	res = SCST_EXEC_COMPLETED;
 	/* Report the result */
 	cmd->scst_cmd_done(cmd, SCST_CMD_STATE_DEFAULT, SCST_CONTEXT_SAME);
 	goto out_complete;
@@ -2560,6 +2626,11 @@ static inline int scst_real_exec(struct scst_cmd *cmd)
 	__scst_cmd_get(cmd);
 
 	res = scst_do_real_exec(cmd);
+	/*
+	 * The expected completion result is an execution invariant, with an
+	 * explicit BUG path for an invalid result.
+	 */
+	/* cppcheck-suppress knownConditionTrueFalse */
 	if (likely(res == SCST_EXEC_COMPLETED))
 		scst_post_exec_sn(cmd, true);
 	else
@@ -2600,7 +2671,7 @@ static scst_local_exec_fn scst_local_fns[256] = {
 static enum scst_exec_res scst_do_local_exec(struct scst_cmd *cmd)
 {
 	enum scst_exec_res res;
-	struct scst_tgt_dev *tgt_dev = cmd->tgt_dev;
+	const struct scst_tgt_dev *tgt_dev = cmd->tgt_dev;
 
 	TRACE_ENTRY();
 
@@ -2977,7 +3048,7 @@ static int scst_check_sense(struct scst_cmd *cmd)
 			scst_set_cmd_error(cmd, SCST_LOAD_SENSE(scst_sense_reset_UA));
 		} else {
 			int sl;
-			uint8_t sense[SCST_STANDARD_SENSE_LEN];
+			u8 sense[SCST_STANDARD_SENSE_LEN];
 
 			TRACE(TRACE_MGMT,
 			      "DID_RESET received for device %s, triggering reset UA",
@@ -3078,6 +3149,7 @@ static bool scst_check_auto_sense(struct scst_cmd *cmd)
 		    cmd->host_status == DID_TRANSPORT_FAILFAST ||
 		    cmd->host_status == DID_ALLOC_FAILURE) {
 			scst_set_busy(cmd);
+		/* NOLINTNEXTLINE(bugprone-branch-clone) DID_RESET defers to sense handling. */
 		} else if (cmd->host_status == DID_RESET) {
 			/* Postpone handling to scst_check_sense() */
 		} else if (cmd->host_status == DID_ABORT ||
@@ -3156,8 +3228,8 @@ next:
 		     cmd->dev->type == TYPE_WORM ||
 		     cmd->dev->type == TYPE_MOD ||
 		     cmd->dev->type == TYPE_TAPE)) {
-			int32_t length;
-			uint8_t *address;
+			s32 length;
+			u8 *address;
 			bool err = false;
 
 			length = scst_get_buf_full(cmd, &address, true);
@@ -3218,7 +3290,7 @@ static int scst_mode_select_checks(struct scst_cmd *cmd)
 			     cmd->cdb[0] == LOG_SELECT)) {
 			struct scst_device *dev = cmd->dev;
 			int sl;
-			uint8_t sense_buffer[SCST_STANDARD_SENSE_LEN];
+			u8 sense_buffer[SCST_STANDARD_SENSE_LEN];
 
 			if (atomic && dev->scsi_dev) {
 				TRACE_DBG("MODE/LOG SELECT: thread context required");
@@ -3577,8 +3649,8 @@ static int scst_xmit_response(struct scst_cmd *cmd)
 #if defined(CONFIG_SCST_DEBUG) || defined(CONFIG_SCST_TRACING)
 	if (unlikely(trace_flag & TRACE_DATA_SEND) &&
 	    (cmd->data_direction & SCST_DATA_READ)) {
-		int i, sg_cnt;
-		struct scatterlist *sg, *sgi;
+		int sg_cnt;
+		struct scatterlist *sg;
 
 		if (cmd->tgt_i_sg) {
 			sg = cmd->tgt_i_sg;
@@ -3588,6 +3660,9 @@ static int scst_xmit_response(struct scst_cmd *cmd)
 			sg_cnt = cmd->sg_cnt;
 		}
 		if (sg) {
+			struct scatterlist *sgi;
+			int i;
+
 			PRINT_INFO("Xmitting data for cmd %p (sg_cnt %d, sg %p, sg[0].page %p, buf %p, resp len %d)",
 				   cmd, sg_cnt, sg, (void *)sg_page(&sg[0]), sg_virt(sg),
 				   cmd->resp_data_len);
@@ -3814,7 +3889,8 @@ static inline void scst_inc_expected_sn_idle(struct scst_order_data *order_data)
  * command identifier in SAM-5 or comments about task tags and command
  * reordering in previous SAM revisions.
  */
-static void scst_cmd_set_sn(struct scst_cmd *cmd)
+SCST_KUNIT_VISIBLE
+void scst_cmd_set_sn(struct scst_cmd *cmd)
 {
 	struct scst_order_data *order_data = cmd->cur_order_data;
 	unsigned long flags;
@@ -3927,6 +4003,10 @@ ordered:
 					order_data->pending_simple_inc_expected_sn--;
 					TRACE_SN("New dec pending_simple_inc_expected_sn: %d",
 						 order_data->pending_simple_inc_expected_sn);
+					/*
+					 * checkpatch-suppress LONG_LINE ; Keep the counter
+					 * invariant readable.
+					 */
 					EXTRACHECKS_BUG_ON(order_data->pending_simple_inc_expected_sn < 0);
 					scst_inc_expected_sn_idle(order_data);
 				}
@@ -3970,7 +4050,7 @@ out:
  */
 struct scst_tgt_dev *scst_lookup_tgt_dev(struct scst_session *sess, u64 lun)
 {
-	struct list_head *head;
+	const struct list_head *head;
 	struct scst_tgt_dev *tgt_dev;
 
 #if defined(CONFIG_SCST_EXTRACHECKS) && defined(CONFIG_PREEMPT_RCU) && \
@@ -4007,11 +4087,12 @@ static int scst_translate_lun(struct scst_cmd *cmd)
 {
 	struct scst_tgt_dev *tgt_dev = NULL;
 	int res;
-	bool nul_dev = false;
 
 	TRACE_ENTRY();
 
 	if (likely(scst_get_cmd(cmd))) {
+		bool nul_dev = false;
+
 		TRACE_DBG("Finding tgt_dev for cmd %p (lun %lld)",
 			  cmd, (unsigned long long)cmd->lun);
 		res = -1;
@@ -4161,6 +4242,11 @@ static int __scst_init_cmd(struct scst_cmd *cmd)
 	res = scst_translate_lun(cmd);
 	if (likely(res == 0)) {
 		struct scst_tgt_dev *tgt_dev = cmd->tgt_dev;
+		/*
+		 * CONFIG_SCST_PER_DEVICE_CMD_COUNT_LIMIT increments
+		 * dev_cmd_count through this device pointer.
+		 */
+		/* cppcheck-suppress constVariablePointer */
 		struct scst_device *dev = cmd->dev;
 		bool failure = false;
 		int cnt;
@@ -4302,6 +4388,10 @@ restart:
 	}
 
 	TRACE_EXIT();
+/*
+ * The annotated helper returns scst_init_lock held to the init thread.
+ */
+/* coccinelle-suppress mini_lock ; See the contract above. */
 }
 
 /* Whether or not scst_init_thread() should stop waiting. */
@@ -4354,7 +4444,8 @@ int scst_init_thread(void *arg)
  * Note: A more elegant approach would be to allocate the I/O context in
  * scst_init_threads() instead of this function. That approach is only possible
  * though after exporting alloc_io_context(). A previous discussion of this
- * topic can be found here: http://lkml.org/lkml/2008/12/11/282.
+ * topic, including the proposed exports, can be found here:
+ * https://lore.kernel.org/lkml/20081211190627.GA23742@kernel.dk/
  */
 static void scst_ioctx_get(struct scst_cmd_threads *p_cmd_threads)
 {
@@ -4388,6 +4479,7 @@ static void scst_ioctx_get(struct scst_cmd_threads *p_cmd_threads)
 
 	mutex_unlock(&p_cmd_threads->io_context_mutex);
 
+	/* Publish the I/O context before the ready flag; waiters pair with smp_rmb(). */
 	smp_wmb();
 	p_cmd_threads->io_context_ready = true;
 }
@@ -4427,6 +4519,12 @@ void scst_process_active_cmd(struct scst_cmd *cmd, bool atomic)
 	 * for debugging purposes.
 	 */
 	EXTRACHECKS_BUG_ON(in_hardirq() || irqs_disabled());
+	/*
+	 * This EXTRACHECKS_WARN_ON is a diagnostic comparison with the explicit
+	 * caller-supplied atomic argument, not an allocation or sleeping-context
+	 * decision.
+	 */
+	/* checkpatch-suppress IN_ATOMIC ; See the contract above. */
 	EXTRACHECKS_WARN_ON((in_atomic() || in_interrupt()) && !atomic);
 
 	cmd->atomic = atomic;
@@ -4457,6 +4555,11 @@ void scst_process_active_cmd(struct scst_cmd *cmd, bool atomic)
 			break;
 
 		case SCST_CMD_STATE_EXEC_CHECK_SN:
+			/*
+			 * The task-management debug configuration supplies a
+			 * nonconstant result; retain its conditional path.
+			 */
+			/* cppcheck-suppress knownConditionTrueFalse */
 			if (tm_dbg_check_cmd(cmd) != 0) {
 				res = SCST_CMD_STATE_RES_CONT_NEXT;
 				TRACE_MGMT_DBG("Skipping cmd %p (tag %llu), because of TM DBG delay",
@@ -4638,6 +4741,10 @@ scst_wait_for_cmd(struct scst_cmd_threads *p_cmd_threads, struct scst_cmd_thread
 	finish_wait(&p_cmd_threads->cmd_list_waitQ, &wq_entry);
 
 out:
+	/*
+	 * Both command-list locks belong to scst_cmd_thread and must be held on return.
+	 */
+	/* coccinelle-suppress mini_lock ; See the contract above. */
 	return ret;
 }
 
@@ -4651,6 +4758,7 @@ int scst_cmd_thread(void *arg)
 
 	TRACE(TRACE_MINOR, "Processing thread %s started", current->comm);
 
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 	set_user_nice(current, 10);
 #endif
@@ -4661,10 +4769,16 @@ int scst_cmd_thread(void *arg)
 	wake_up_all(&p_cmd_threads->ioctx_wq);
 
 	spin_lock_irq(&p_cmd_threads->cmd_list_lock);
+	/*
+	 * thr_locked tracks releases; the thread lock is dropped before the bottom acquire.
+	 */
+	/* coccinelle-suppress double_lock ; See the contract above. */
 	spin_lock(&thr->thr_cmd_list_lock);
 	while (!kthread_should_stop()) {
 		scst_wait_for_cmd(p_cmd_threads, thr);
 
+		/* CONFIG_SCST_DEBUG_TM supplies a nonconstant release predicate. */
+		/* cppcheck-suppress knownConditionTrueFalse */
 		if (tm_dbg_is_release()) {
 			spin_unlock_irq(&p_cmd_threads->cmd_list_lock);
 			tm_dbg_check_released_cmds();
@@ -4727,6 +4841,11 @@ again:
 				/* We need to maintain order of locks and unlocks */
 				spin_unlock(&thr->thr_cmd_list_lock);
 				spin_unlock(&p_cmd_threads->cmd_list_lock);
+				/*
+				 * thr_locked tracks releases; the thread lock is dropped before
+				 * the bottom acquire.
+				 */
+				/* coccinelle-suppress double_lock ; See the contract above. */
 				spin_lock(&thr->thr_cmd_list_lock);
 				p_locked = false;
 			} else if (!thr_locked) {
@@ -4787,6 +4906,11 @@ again:
 			} while (ktime_before(kt, end));
 		}
 		spin_lock_irq(&p_cmd_threads->cmd_list_lock);
+		/*
+		 * thr_locked tracks releases; the thread lock is dropped before the bottom
+		 * acquire.
+		 */
+		/* coccinelle-suppress double_lock ; See the contract above. */
 		spin_lock(&thr->thr_cmd_list_lock);
 	}
 	spin_unlock(&thr->thr_cmd_list_lock);
@@ -5033,8 +5157,8 @@ void scst_finish_cmd_mgmt(struct scst_cmd *cmd)
 
 	TRACE_ENTRY();
 
-	TRACE(TRACE_MGMT, "Aborted cmd %p finished (tag %llu, ref %d)",
-	      cmd, (unsigned long long)cmd->tag, atomic_read(&cmd->cmd_ref));
+	TRACE(TRACE_MGMT, "Aborted cmd %p finished (tag %llu, ref %u)",
+	      cmd, (unsigned long long)cmd->tag, kref_read(&cmd->cmd_ref));
 
 	spin_lock_irqsave(&scst_mcmd_lock, flags);
 
@@ -5101,6 +5225,7 @@ static inline int scst_is_strict_mgmt_fn(int mgmt_fn)
 	case SCST_ABORT_TASK:
 		return 1;
 #endif
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 	case SCST_ABORT_TASK_SET:
 	case SCST_CLEAR_TASK_SET:
@@ -5141,7 +5266,7 @@ void scst_abort_cmd(struct scst_cmd *cmd, struct scst_mgmt_cmd *mcmd, bool other
 	spin_lock_irqsave(&other_ini_lock, flags);
 
 	if (other_ini) {
-		struct scst_device *dev = NULL;
+		const struct scst_device *dev = NULL;
 
 		/* Might be necessary if command aborted several times */
 		if (!test_bit(SCST_CMD_ABORTED, &cmd->cmd_flags))
@@ -5317,13 +5442,13 @@ static int scst_set_mcmd_next_state(struct scst_mgmt_cmd *mcmd)
 
 		PRINT_CRIT_ERROR("Wrong mcmd %p state %s (fn %s, cmd_finish_wait_count %d, cmd_done_wait_count %d)",
 				 mcmd,
-				 scst_get_mcmd_state_name(state_name, sizeof(state_name), mcmd->state),
+				 scst_get_mcmd_state_name(state_name, sizeof(state_name),
+							  mcmd->state),
 				 scst_get_tm_fn_name(fn_name, sizeof(fn_name), mcmd->fn),
 				 mcmd->cmd_finish_wait_count, mcmd->cmd_done_wait_count);
 #if !defined(__CHECKER__)
 		spin_unlock_irq(&scst_mcmd_lock);
 #endif
-		res = -1;
 		sBUG();
 	}
 	}
@@ -5422,7 +5547,7 @@ void scst_unblock_aborted_cmds(const struct scst_tgt *tgt, const struct scst_ses
 	mutex_unlock(&scst_mutex);
 }
 
-static void __scst_abort_task_set(struct scst_mgmt_cmd *mcmd, struct scst_tgt_dev *tgt_dev)
+static void __scst_abort_task_set(struct scst_mgmt_cmd *mcmd, const struct scst_tgt_dev *tgt_dev)
 {
 	struct scst_cmd *cmd;
 	struct scst_session *sess = tgt_dev->sess;
@@ -5476,7 +5601,8 @@ static int scst_abort_task_set(struct scst_mgmt_cmd *mcmd)
 
 		if (tgt_dev->curr_order_data->aca_tgt_dev == (unsigned long)mcmd->mcmd_tgt_dev) {
 			/* PR cmd is clearing the commands received on the faulted I_T nexus */
-			if (orig_pr_cmd->cur_order_data->aca_tgt_dev == (unsigned long)orig_pr_cmd->tgt_dev) {
+			if (orig_pr_cmd->cur_order_data->aca_tgt_dev ==
+			    (unsigned long)orig_pr_cmd->tgt_dev) {
 				/* PR cmd received on the faulted I_T nexus */
 				if (orig_pr_cmd->queue_type == SCST_CMD_QUEUE_ACA)
 					scst_clear_aca(tgt_dev, (tgt_dev != orig_pr_cmd->tgt_dev));
@@ -5507,7 +5633,7 @@ static int scst_abort_task_set(struct scst_mgmt_cmd *mcmd)
 static bool scst_is_cmd_belongs_to_dev(struct scst_cmd *cmd,
 				       struct scst_device *dev)
 {
-	struct scst_tgt_dev *tgt_dev;
+	const struct scst_tgt_dev *tgt_dev;
 	bool res;
 
 	TRACE_ENTRY();
@@ -5537,6 +5663,7 @@ static int scst_clear_task_set(struct scst_mgmt_cmd *mcmd)
 	TRACE(TRACE_MGMT, "Clearing task set (lun=%lld, mcmd=%p)",
 	      (unsigned long long)mcmd->lun, mcmd);
 
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0 /* we are SAM-3 */
 	/*
 	 * When a logical unit is aborting one or more tasks from a SCSI
@@ -5584,7 +5711,7 @@ static int scst_clear_task_set(struct scst_mgmt_cmd *mcmd)
 	__scst_unblock_aborted_cmds(NULL, NULL, dev);
 
 	if (!dev->tas) {
-		uint8_t sense_buffer[SCST_STANDARD_SENSE_LEN];
+		u8 sense_buffer[SCST_STANDARD_SENSE_LEN];
 		int sl;
 
 		sl = scst_set_sense(sense_buffer, sizeof(sense_buffer),
@@ -5622,13 +5749,15 @@ static int scst_clear_task_set(struct scst_mgmt_cmd *mcmd)
  * Returns 0 if the command processing should be continued,
  * >0, if it should be requeued, <0 otherwise.
  */
-static int scst_mgmt_cmd_init(struct scst_mgmt_cmd *mcmd)
+SCST_KUNIT_VISIBLE
+int scst_mgmt_cmd_init(struct scst_mgmt_cmd *mcmd)
 {
 	int res = 0, rc, t;
 
 	TRACE_ENTRY();
 
-	t = mcmd->sess->acg->acg_black_hole_type;
+	/* sess->acg can be NULL, or its old ACG released, during reassignment. */
+	t = READ_ONCE(mcmd->sess->black_hole_type);
 	if (unlikely(t == SCST_ACG_BLACK_HOLE_ALL || t == SCST_ACG_BLACK_HOLE_DATA_MCMD)) {
 		TRACE_MGMT_DBG("Dropping mcmd %p (fn %d, initiator %s)",
 			       mcmd, mcmd->fn, mcmd->sess->initiator_name);
@@ -5723,6 +5852,11 @@ ret:
 	return res;
 }
 
+/*
+ * The SCSI reset APIs receive a mutable device; omitted kernel bodies do not
+ * imply a read-only operation.
+ */
+/* cppcheck-suppress constParameterPointer */
 static int scst_reset_scsi_target(struct scsi_device *sdev)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0)
@@ -5738,6 +5872,11 @@ static int scst_reset_scsi_target(struct scsi_device *sdev)
 #endif
 }
 
+/*
+ * The SCSI reset APIs receive a mutable device; omitted kernel bodies do not
+ * imply a read-only operation.
+ */
+/* cppcheck-suppress constParameterPointer */
 static int scst_reset_scsi_device(struct scsi_device *sdev)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0)
@@ -5756,7 +5895,7 @@ static int scst_reset_scsi_device(struct scsi_device *sdev)
 /* Returns 0 if the command processing should be continued, <0 otherwise */
 static int scst_target_reset(struct scst_mgmt_cmd *mcmd)
 {
-	int res, rc;
+	int res;
 	struct scst_device *dev;
 	struct scst_acg *acg = mcmd->sess->acg;
 	struct scst_acg_dev *acg_dev;
@@ -5815,6 +5954,8 @@ static int scst_target_reset(struct scst_mgmt_cmd *mcmd)
 	 */
 
 	list_for_each_entry(dev, &host_devs, tm_dev_list_entry) {
+		int rc;
+
 		/* dev->scsi_dev must be non-NULL here */
 		TRACE(TRACE_MGMT, "Resetting host %d bus ",
 		      dev->scsi_dev->host->host_no);
@@ -5822,6 +5963,7 @@ static int scst_target_reset(struct scst_mgmt_cmd *mcmd)
 		TRACE(TRACE_MGMT, "Result of host %d target reset: %s",
 		      dev->scsi_dev->host->host_no,
 		      (rc == SUCCESS) ? "SUCCESS" : "FAILED");
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 		if (rc != SUCCESS && mcmd->status == SCST_MGMT_STATUS_SUCCESS) {
 			/*
@@ -5855,7 +5997,7 @@ static int scst_target_reset(struct scst_mgmt_cmd *mcmd)
 /* Returns 0 if the command processing should be continued, <0 otherwise */
 static int scst_lun_reset(struct scst_mgmt_cmd *mcmd)
 {
-	int res, rc;
+	int res;
 	struct scst_tgt_dev *tgt_dev = mcmd->mcmd_tgt_dev;
 	struct scst_device *dev = tgt_dev->dev;
 	struct scst_lksb pr_lksb;
@@ -5875,11 +6017,14 @@ static int scst_lun_reset(struct scst_mgmt_cmd *mcmd)
 	scst_call_dev_task_mgmt_fn_received(mcmd, tgt_dev);
 
 	if (dev->scsi_dev) {
+		int rc;
+
 		TRACE(TRACE_MGMT, "Resetting host %d bus ",
 		      dev->scsi_dev->host->host_no);
 		rc = scst_reset_scsi_device(dev->scsi_dev);
 		TRACE(TRACE_MGMT, "scsi_reset_provider(%s) returned %d",
 		      dev->virt_name, rc);
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 		if (rc != SUCCESS && mcmd->status == SCST_MGMT_STATUS_SUCCESS)
 			scst_mgmt_cmd_set_status(mcmd, SCST_MGMT_STATUS_FAILED);
@@ -5902,7 +6047,7 @@ static int scst_lun_reset(struct scst_mgmt_cmd *mcmd)
 	return res;
 }
 
-static void scst_do_nexus_loss_sess(struct scst_mgmt_cmd *mcmd)
+static void scst_do_nexus_loss_sess(const struct scst_mgmt_cmd *mcmd)
 {
 	int i;
 	struct scst_session *sess = mcmd->sess;
@@ -5912,7 +6057,7 @@ static void scst_do_nexus_loss_sess(struct scst_mgmt_cmd *mcmd)
 
 	rcu_read_lock();
 	for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-		struct list_head *head = &sess->sess_tgt_dev_list[i];
+		const struct list_head *head = &sess->sess_tgt_dev_list[i];
 
 		list_for_each_entry_rcu(tgt_dev, head, sess_tgt_dev_list_entry) {
 			scst_nexus_loss(tgt_dev, (mcmd->fn != SCST_UNREG_SESS_TM));
@@ -5942,7 +6087,7 @@ static int scst_abort_all_nexus_loss_sess(struct scst_mgmt_cmd *mcmd, int nexus_
 
 	rcu_read_lock();
 	for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-		struct list_head *head = &sess->sess_tgt_dev_list[i];
+		const struct list_head *head = &sess->sess_tgt_dev_list[i];
 		struct scst_tgt_dev *tgt_dev;
 
 		list_for_each_entry_rcu(tgt_dev, head,
@@ -5987,7 +6132,7 @@ static void scst_do_nexus_loss_tgt(struct scst_mgmt_cmd *mcmd)
 	rcu_read_lock();
 	list_for_each_entry(sess, &tgt->sess_list, sess_list_entry) {
 		for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-			struct list_head *head = &sess->sess_tgt_dev_list[i];
+			const struct list_head *head = &sess->sess_tgt_dev_list[i];
 			struct scst_tgt_dev *tgt_dev;
 
 			list_for_each_entry_rcu(tgt_dev, head, sess_tgt_dev_list_entry)
@@ -6021,7 +6166,7 @@ static int scst_abort_all_nexus_loss_tgt(struct scst_mgmt_cmd *mcmd, int nexus_l
 	rcu_read_lock();
 	list_for_each_entry(sess, &tgt->sess_list, sess_list_entry) {
 		for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-			struct list_head *head = &sess->sess_tgt_dev_list[i];
+			const struct list_head *head = &sess->sess_tgt_dev_list[i];
 			struct scst_tgt_dev *tgt_dev;
 
 			list_for_each_entry_rcu(tgt_dev, head, sess_tgt_dev_list_entry) {
@@ -6348,7 +6493,7 @@ static int scst_mgmt_affected_cmds_done(struct scst_mgmt_cmd *mcmd)
 	case SCST_UNREG_SESS_TM:
 		rcu_read_lock();
 		for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-			struct list_head *head = &sess->sess_tgt_dev_list[i];
+			const struct list_head *head = &sess->sess_tgt_dev_list[i];
 
 			list_for_each_entry_rcu(tgt_dev, head, sess_tgt_dev_list_entry) {
 				scst_call_dev_task_mgmt_fn_done(mcmd, tgt_dev);
@@ -6367,7 +6512,7 @@ static int scst_mgmt_affected_cmds_done(struct scst_mgmt_cmd *mcmd)
 		rcu_read_lock();
 		list_for_each_entry(s, &tgt->sess_list, sess_list_entry) {
 			for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-				struct list_head *head = &s->sess_tgt_dev_list[i];
+				const struct list_head *head = &s->sess_tgt_dev_list[i];
 
 				list_for_each_entry_rcu(tgt_dev, head, sess_tgt_dev_list_entry) {
 					if (mcmd->sess == tgt_dev->sess)
@@ -6413,6 +6558,8 @@ static void scst_mgmt_cmd_send_done(struct scst_mgmt_cmd *mcmd)
 	TRACE_ENTRY();
 
 	mcmd->state = SCST_MCMD_STATE_FINISHED;
+	/* The strict-abort configuration makes this predicate true for ABORT TASK. */
+	/* cppcheck-suppress knownConditionTrueFalse */
 	if (scst_is_strict_mgmt_fn(mcmd->fn) && mcmd->completed_cmd_count > 0)
 		scst_mgmt_cmd_set_status(mcmd, SCST_MGMT_STATUS_TASK_NOT_EXIST);
 
@@ -6518,7 +6665,8 @@ static int scst_process_mgmt_cmd(struct scst_mgmt_cmd *mcmd)
 
 			PRINT_CRIT_ERROR("Wrong mcmd %p state %s (fn %s, cmd_finish_wait_count %d, cmd_done_wait_count %d)",
 					 mcmd,
-					 scst_get_mcmd_state_name(state_name, sizeof(state_name), mcmd->state),
+					 scst_get_mcmd_state_name(state_name, sizeof(state_name),
+								  mcmd->state),
 					 scst_get_tm_fn_name(fn_name, sizeof(fn_name), mcmd->fn),
 					 mcmd->cmd_finish_wait_count,
 					 mcmd->cmd_done_wait_count);
@@ -6929,7 +7077,7 @@ bool scst_initiator_has_luns(struct scst_tgt *tgt, const char *initiator_name)
 EXPORT_SYMBOL_GPL(scst_initiator_has_luns);
 
 /* Supposed to be called under scst_mutex */
-static char *scst_get_unique_sess_name(struct list_head *sysfs_sess_list,
+static char *scst_get_unique_sess_name(const struct list_head *sysfs_sess_list,
 				       const char *initiator_name)
 {
 	char *name = (char *)initiator_name;
@@ -6976,6 +7124,7 @@ static int scst_init_session(struct scst_session *sess)
 	mutex_lock(&scst_mutex);
 
 	sess->acg = scst_find_acg(sess);
+	WRITE_ONCE(sess->black_hole_type, READ_ONCE(sess->acg->acg_black_hole_type));
 
 	PRINT_INFO("Using security group \"%s\" for initiator \"%s\" (target %s)",
 		   sess->acg->acg_name, sess->initiator_name, sess->tgt->tgt_name);
@@ -7415,7 +7564,7 @@ int scst_global_mgmt_thread(void *arg)
 }
 
 /* Called under sess->sess_list_lock */
-static struct scst_cmd *__scst_find_cmd_by_tag(struct scst_session *sess, uint64_t tag,
+static struct scst_cmd *__scst_find_cmd_by_tag(struct scst_session *sess, u64 tag,
 					       bool to_abort)
 {
 	struct scst_cmd *cmd, *res = NULL;
@@ -7450,14 +7599,9 @@ static struct scst_cmd *__scst_find_cmd_by_tag(struct scst_session *sess, uint64
 			 * We should return the latest not
 			 * aborted cmd with this tag.
 			 */
-			if (!res) {
+			if (!res || test_bit(SCST_CMD_ABORTED, &res->cmd_flags) ||
+			    !test_bit(SCST_CMD_ABORTED, &cmd->cmd_flags))
 				res = cmd;
-			} else {
-				if (test_bit(SCST_CMD_ABORTED, &res->cmd_flags))
-					res = cmd;
-				else if (!test_bit(SCST_CMD_ABORTED, &cmd->cmd_flags))
-					res = cmd;
-			}
 		}
 	}
 
@@ -7518,7 +7662,7 @@ EXPORT_SYMBOL(scst_find_cmd);
  * that previously set by scst_cmd_set_tag(). Returns the found command on
  * success or NULL otherwise.
  */
-struct scst_cmd *scst_find_cmd_by_tag(struct scst_session *sess, uint64_t tag)
+struct scst_cmd *scst_find_cmd_by_tag(struct scst_session *sess, u64 tag)
 {
 	unsigned long flags;
 	struct scst_cmd *cmd;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR Linux-OpenIB
 /*
  * isert_pdu.c
  *
@@ -60,7 +61,7 @@ static inline int isert_pdu_tx_buf_init(struct isert_cmnd *isert_pdu,
 			     isert_pdu->sg_pool, 0, isert_buf->sg_cnt, 0);
 }
 
-static inline void isert_pdu_set_hdr_plain(struct isert_cmnd *isert_pdu)
+static inline void isert_pdu_set_hdr_plain(const struct isert_cmnd *isert_pdu)
 {
 	struct isert_hdr *isert_hdr = isert_pdu->isert_hdr;
 
@@ -107,7 +108,7 @@ void isert_tx_pdu_init(struct isert_cmnd *isert_pdu,
 {
 	struct iscsi_cmnd *iscsi_cmnd = &isert_pdu->iscsi;
 	struct isert_buf *isert_buf = &isert_pdu->buf;
-	void *addr = isert_buf->addr;
+	u8 *addr = isert_buf->addr;
 	struct iscsi_hdr *bhs = (struct iscsi_hdr *)(addr + sizeof(struct isert_hdr));
 
 	isert_pdu->isert_hdr = (struct isert_hdr *)addr;
@@ -121,7 +122,7 @@ void isert_tx_pdu_init(struct isert_cmnd *isert_pdu,
 void isert_tx_pdu_convert_from_iscsi(struct isert_cmnd *isert_cmnd,
 				     struct iscsi_cmnd *iscsi_cmnd)
 {
-	struct iscsi_pdu *iscsi_pdu = &iscsi_cmnd->pdu;
+	const struct iscsi_pdu *iscsi_pdu = &iscsi_cmnd->pdu;
 
 	TRACE_ENTRY();
 
@@ -143,13 +144,14 @@ static inline int isert_pdu_prepare_send(struct isert_conn *isert_conn, struct i
 {
 	struct isert_device *isert_dev = isert_conn->isert_dev;
 	struct ib_sge *sge = tx_pdu->wr[0].sge_list;
-	size_t to_sync, size;
+	size_t size;
 	int sg_cnt = 0;
 
 	size = ISER_HDRS_SZ + tx_pdu->iscsi.pdu.ahssize +
 		tx_pdu->iscsi.pdu.datasize;
 	while (size) {
-		to_sync = size > PAGE_SIZE ? PAGE_SIZE : size;
+		size_t to_sync = size > PAGE_SIZE ? PAGE_SIZE : size;
+
 		ib_dma_sync_single_for_device(isert_dev->ib_dev, sge->addr,
 					      to_sync,
 					      DMA_TO_DEVICE);
@@ -267,7 +269,6 @@ int isert_prepare_rdma(struct isert_cmnd *isert_pdu,
 	}
 
 	buff_offset = 0;
-	sg_cnt = 0;
 	for (wr_cnt = 0, sg_offset = 0; sg_offset < isert_buf->sg_cnt;
 	     ++wr_cnt) {
 		sg_cnt = min((int)isert_conn->max_sge,
@@ -475,6 +476,12 @@ int isert_alloc_conn_resources(struct isert_conn *isert_conn)
 		}
 	}
 
+	/*
+	 * QueuedCommands is clamped before assignment. Twice that depth plus 32 is positive, and
+	 * allocation failures leave before posting the list.
+	 * clang-suppress core.NullDereference: Access to field 'wr' results in a dereference of
+	 * a null pointer (loaded from variable 'first_pdu')
+	 */
 	err = isert_post_recv(isert_conn, &first_pdu->wr[0], to_alloc);
 	if (unlikely(err)) {
 		PRINT_ERROR("Failed to post recv err:%d", err);

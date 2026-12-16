@@ -1,4 +1,11 @@
 /*
+ * The existing GPL notice does not name a version; do not invent an only/or-
+ * later version grant. Defer SPDX conversion pending provenance/maintainer
+ * resolution; this exception covers only the missing tag in this exact existing
+ * source.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
+/*
  *  iSCSI digest handling.
  *
  *  Copyright (C) 2004 - 2006 Xiranet Communications GmbH
@@ -24,19 +31,20 @@
 #include "digest.h"
 #include <linux/crc32c.h>
 
+/*
+ * The no-CRC kernel configuration clears unsupported algorithms through this
+ * parameter.
+ */
+/* cppcheck-suppress constParameterPointer */
 void digest_alg_available(int *val)
 {
-#if defined(CONFIG_LIBCRC32C_MODULE) || defined(CONFIG_LIBCRC32C) ||	\
-	defined(CONFIG_CRC32_MODULE) || defined(CONFIG_CRC32)
-	int crc32c = 1;
-#else
-	int crc32c = 0;
-#endif
-
-	if ((*val & DIGEST_CRC32C) && !crc32c) {
+#if !defined(CONFIG_LIBCRC32C_MODULE) && !defined(CONFIG_LIBCRC32C) && \
+	!defined(CONFIG_CRC32_MODULE) && !defined(CONFIG_CRC32)
+	if (*val & DIGEST_CRC32C) {
 		PRINT_ERROR("CRC32C digest algorithm not available in kernel");
 		*val &= ~DIGEST_CRC32C;
 	}
+#endif
 }
 
 /**
@@ -163,11 +171,9 @@ int digest_rx_data(struct iscsi_cmnd *cmnd)
 	switch (cmnd_opcode(cmnd)) {
 	case ISCSI_OP_SCSI_DATA_OUT:
 		req = cmnd->cmd_req;
-		if (unlikely(!req)) {
-			/* It can be for prelim completed commands */
-			req = cmnd;
+		/* It can be for prelim completed commands */
+		if (unlikely(!req))
 			goto out;
-		}
 		req_hdr = (struct iscsi_data_out_hdr *)&cmnd->pdu.bhs;
 		offset = be32_to_cpu(req_hdr->buffer_offset);
 		break;

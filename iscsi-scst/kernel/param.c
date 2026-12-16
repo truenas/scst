@@ -1,4 +1,8 @@
 /*
+ * Retain the original licensing text; SPDX conversion requires a separate license audit.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
+/*
  *  Copyright (C) 2005 FUJITA Tomonori <tomof@acm.org>
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
  *  Copyright (C) 2007 - 2018 Western Digital Corporation
@@ -17,40 +21,56 @@
 #include "iscsi.h"
 #include "digest.h"
 
-#define	CHECK_PARAM(info, iparams, word, min, max)				\
-do {										\
-	if (!(info)->partial || ((info)->partial & 1 << key_##word)) {		\
-		TRACE_DBG("%s: %u", #word, (iparams)[key_##word]);		\
-		if ((iparams)[key_##word] < (min) ||				\
-			(iparams)[key_##word] > (max)) {			\
-			if ((iparams)[key_##word] < (min)) {			\
-				(iparams)[key_##word] = (min);			\
-				PRINT_WARNING("%s: %u is too small, resetting "	\
-					"it to allowed min %u",			\
-					#word, (iparams)[key_##word], (min));	\
-			} else {						\
-				PRINT_WARNING("%s: %u is too big, resetting "	\
-					"it to allowed max %u",			\
-					#word, (iparams)[key_##word], (max));	\
-				(iparams)[key_##word] = (max);			\
-			}							\
-		}								\
-	}									\
+static bool iscsi_param_selected(const struct iscsi_kern_params_info *info, unsigned int key)
+{
+	return !info->partial || (info->partial & (1U << key));
+}
+
+static void iscsi_param_check(const struct iscsi_kern_params_info *info, s32 *iparams,
+			      unsigned int key, const char *name, s32 min, s32 max)
+{
+	s32 *value;
+
+	if (!iscsi_param_selected(info, key))
+		return;
+
+	value = &iparams[key];
+	TRACE_DBG("%s: %d", name, *value);
+	if (*value < min) {
+		PRINT_WARNING("%s: %d is too small, resetting it to allowed min %d",
+			      name, *value, min);
+		*value = min;
+	} else if (*value > max) {
+		PRINT_WARNING("%s: %d is too big, resetting it to allowed max %d",
+			      name, *value, max);
+		*value = max;
+	}
+}
+
+#define CHECK_PARAM(info, iparams, word, min, max)			\
+	iscsi_param_check(info, iparams, key_##word, #word, min, max)
+
+/*
+ * The word parameter is a structure member or a name token, not an expression; parentheses would
+ * make its member access invalid.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_PRECEDENCE ; See the contract above. */
+#define SET_PARAM(params, info, iparams, word)				\
+do {									\
+	if (iscsi_param_selected(info, key_##word)) {			\
+		s32 __value = (iparams)[key_##word];			\
+									\
+		(params)->word = __value;				\
+		TRACE_DBG("%s set to %d", #word, __value);		\
+	}								\
 } while (0)
 
-#define	SET_PARAM(params, info, iparams, word)					\
-({										\
-	int changed = 0;							\
-	if (!(info)->partial || ((info)->partial & 1 << key_##word)) {		\
-		if ((params)->word != (iparams)[key_##word])			\
-			changed = 1;						\
-		(params)->word = (iparams)[key_##word];				\
-		TRACE_DBG("%s set to %u", #word, (params)->word);		\
-	}									\
-	changed;								\
-})
-
-#define	GET_PARAM(params, info, iparams, word)	\
+/*
+ * The word parameter is a structure member or a name token, not an expression;
+ * parentheses would make its member access invalid.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_PRECEDENCE ; See the contract above. */
+#define	GET_PARAM(params, iparams, word)	\
 	((iparams)[key_##word] = (params)->word)
 
 const char *iscsi_get_bool_value(int val)
@@ -107,7 +127,7 @@ static void log_params(struct iscsi_sess_params *params)
 /* target_mutex supposed to be locked */
 static void sess_params_check(struct iscsi_kern_params_info *info)
 {
-	int32_t *iparams = info->session_params;
+	s32 *iparams = info->session_params;
 	const int max_len = ISCSI_CONN_IOV_MAX * PAGE_SIZE;
 
 	/*
@@ -140,9 +160,10 @@ static void sess_params_check(struct iscsi_kern_params_info *info)
 }
 
 /* target_mutex supposed to be locked */
-static void sess_params_set(struct iscsi_sess_params *params, struct iscsi_kern_params_info *info)
+static void sess_params_set(struct iscsi_sess_params *params,
+			    const struct iscsi_kern_params_info *info)
 {
-	int32_t *iparams = info->session_params;
+	const s32 *iparams = info->session_params;
 
 	SET_PARAM(params, info, iparams, initial_r2t);
 	SET_PARAM(params, info, iparams, immediate_data);
@@ -170,40 +191,41 @@ static void sess_params_set(struct iscsi_sess_params *params, struct iscsi_kern_
 	SET_PARAM(params, info, iparams, initiator_recv_data_length);
 }
 
-static void sess_params_get(struct iscsi_sess_params *params, struct iscsi_kern_params_info *info)
+static void sess_params_get(const struct iscsi_sess_params *params,
+			    struct iscsi_kern_params_info *info)
 {
-	int32_t *iparams = info->session_params;
+	s32 *iparams = info->session_params;
 
-	GET_PARAM(params, info, iparams, initial_r2t);
-	GET_PARAM(params, info, iparams, immediate_data);
-	GET_PARAM(params, info, iparams, max_connections);
-	GET_PARAM(params, info, iparams, max_recv_data_length);
-	GET_PARAM(params, info, iparams, max_xmit_data_length);
-	GET_PARAM(params, info, iparams, max_burst_length);
-	GET_PARAM(params, info, iparams, first_burst_length);
-	GET_PARAM(params, info, iparams, default_wait_time);
-	GET_PARAM(params, info, iparams, default_retain_time);
-	GET_PARAM(params, info, iparams, max_outstanding_r2t);
-	GET_PARAM(params, info, iparams, data_pdu_inorder);
-	GET_PARAM(params, info, iparams, data_sequence_inorder);
-	GET_PARAM(params, info, iparams, error_recovery_level);
-	GET_PARAM(params, info, iparams, header_digest);
-	GET_PARAM(params, info, iparams, data_digest);
-	GET_PARAM(params, info, iparams, ofmarker);
-	GET_PARAM(params, info, iparams, ifmarker);
-	GET_PARAM(params, info, iparams, ofmarkint);
-	GET_PARAM(params, info, iparams, ifmarkint);
+	GET_PARAM(params, iparams, initial_r2t);
+	GET_PARAM(params, iparams, immediate_data);
+	GET_PARAM(params, iparams, max_connections);
+	GET_PARAM(params, iparams, max_recv_data_length);
+	GET_PARAM(params, iparams, max_xmit_data_length);
+	GET_PARAM(params, iparams, max_burst_length);
+	GET_PARAM(params, iparams, first_burst_length);
+	GET_PARAM(params, iparams, default_wait_time);
+	GET_PARAM(params, iparams, default_retain_time);
+	GET_PARAM(params, iparams, max_outstanding_r2t);
+	GET_PARAM(params, iparams, data_pdu_inorder);
+	GET_PARAM(params, iparams, data_sequence_inorder);
+	GET_PARAM(params, iparams, error_recovery_level);
+	GET_PARAM(params, iparams, header_digest);
+	GET_PARAM(params, iparams, data_digest);
+	GET_PARAM(params, iparams, ofmarker);
+	GET_PARAM(params, iparams, ifmarker);
+	GET_PARAM(params, iparams, ofmarkint);
+	GET_PARAM(params, iparams, ifmarkint);
 
 	/* iSER related parameters */
-	GET_PARAM(params, info, iparams, rdma_extensions);
-	GET_PARAM(params, info, iparams, target_recv_data_length);
-	GET_PARAM(params, info, iparams, initiator_recv_data_length);
+	GET_PARAM(params, iparams, rdma_extensions);
+	GET_PARAM(params, iparams, target_recv_data_length);
+	GET_PARAM(params, iparams, initiator_recv_data_length);
 }
 
 /* target_mutex supposed to be locked */
 static void tgt_params_check(struct iscsi_session *session, struct iscsi_kern_params_info *info)
 {
-	int32_t *iparams = info->target_params;
+	s32 *iparams = info->target_params;
 	unsigned int rsp_timeout, nop_in_timeout;
 
 	/*
@@ -237,7 +259,7 @@ static int iscsi_tgt_params_set(struct iscsi_session *session, struct iscsi_kern
 				int set)
 {
 	struct iscsi_tgt_params *params = &session->tgt_params;
-	int32_t *iparams = info->target_params;
+	s32 *iparams = info->target_params;
 
 	lockdep_assert_held(&session->target->target_mutex);
 
@@ -268,15 +290,15 @@ static int iscsi_tgt_params_set(struct iscsi_session *session, struct iscsi_kern
 				TRACE_DBG("Schedule Nop-In work for conn %p",
 					  conn);
 				schedule_delayed_work(&conn->nop_in_delayed_work,
-						conn->nop_in_interval + ISCSI_ADD_SCHED_TIME);
+						      conn->nop_in_interval + ISCSI_ADD_SCHED_TIME);
 			}
 			spin_unlock_bh(&conn->conn_thr_pool->rd_lock);
 		}
 	} else {
-		GET_PARAM(params, info, iparams, queued_cmnds);
-		GET_PARAM(params, info, iparams, rsp_timeout);
-		GET_PARAM(params, info, iparams, nop_in_interval);
-		GET_PARAM(params, info, iparams, nop_in_timeout);
+		GET_PARAM(params, iparams, queued_cmnds);
+		GET_PARAM(params, iparams, rsp_timeout);
+		GET_PARAM(params, iparams, nop_in_interval);
+		GET_PARAM(params, iparams, nop_in_timeout);
 	}
 
 	return 0;

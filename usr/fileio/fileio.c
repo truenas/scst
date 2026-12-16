@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Userspace and shared ABI headers require portable fixed-width integer types.
+ */
+/* checkpatch-suppress-file PREFER_KERNEL_TYPES ; See the contract above. */
 /*
  *  fileio.c
  *
@@ -45,11 +50,12 @@ char *app_name;
 #if defined(DEBUG) || defined(TRACING)
 
 #ifdef DEBUG
-/*#define DEFAULT_LOG_FLAGS (TRACE_ALL & ~TRACE_MEMORY & ~TRACE_BUFF \
-	 & ~TRACE_FUNCTION)
-#define DEFAULT_LOG_FLAGS (TRACE_ALL & ~TRACE_MEMORY & ~TRACE_BUFF & \
-	~TRACE_SCSI & ~TRACE_SCSI_SERIALIZING & ~TRACE_DEBUG)
-*/
+/*
+ * #define DEFAULT_LOG_FLAGS (TRACE_ALL & ~TRACE_MEMORY & ~TRACE_BUFF \
+ *       & ~TRACE_FUNCTION)
+ * #define DEFAULT_LOG_FLAGS (TRACE_ALL & ~TRACE_MEMORY & ~TRACE_BUFF & \
+ *      ~TRACE_SCSI & ~TRACE_SCSI_SERIALIZING & ~TRACE_DEBUG)
+ */
 #define DEFAULT_LOG_FLAGS (TRACE_OUT_OF_MEM | TRACE_MINOR | TRACE_PID | \
 	TRACE_FUNCTION | TRACE_SPECIAL | TRACE_MGMT | TRACE_MGMT_DEBUG | \
 	TRACE_TIME)
@@ -69,7 +75,7 @@ char *app_name;
 unsigned long trace_flag = DEFAULT_LOG_FLAGS;
 #endif /* defined(DEBUG) || defined(TRACING) */
 
-bool log_daemon = false;
+bool log_daemon;
 
 #define DEF_BLOCK_SHIFT		9
 #define THREADS			7
@@ -102,8 +108,7 @@ bool use_multi = true;
 
 static void *(*alloc_fn)(size_t size) = align_alloc;
 
-static struct option const long_options[] =
-{
+static const struct option long_options[] = {
 	{"block", required_argument, 0, 'b'},
 	{"threads", required_argument, 0, 'e'},
 	{"write_through", no_argument, 0, 't'},
@@ -147,12 +152,9 @@ static void usage(void)
 	printf("  -o, --direct		O_DIRECT mode\n");
 	printf("  -n, --nullio		NULLIO mode\n");
 	printf("  -c, --nv_cache	NV_CACHE mode\n");
-	printf("  -p, --parse=type	Parse type, one of \"std\" "
-		"(default), \"call\" or \"excpt\"\n");
-	printf("  -f, --on_free=type	On free call type, one of \"ignore\" "
-		"(default) or \"call\"\n");
-	printf("  -m, --mem_reuse=type	Memory reuse type, one of \"all\" "
-		"(default), \"read\", \"write\" or \"none\"\n");
+	printf("  -p, --parse=type	Parse type, one of \"std\" (default), \"call\" or \"excpt\"\n");
+	printf("  -f, --on_free=type	On free call type, one of \"ignore\" (default) or \"call\"\n");
+	printf("  -m, --mem_reuse=type	Memory reuse type, one of \"all\" (default), \"read\", \"write\" or \"none\"\n");
 	printf("  -l, --non_blocking	Use non-blocking operations\n");
 	printf("  -I, --vdisk_id=ID	Vdisk ID (used in multi-targets setups)\n");
 	printf("  -F, --flush=n		Flush SGV cache each n seconds\n");
@@ -170,32 +172,30 @@ static void usage(void)
 #if defined(DEBUG_TM_IGNORE) || defined(DEBUG_TM_IGNORE_ALL)
 	printf("  -g, --debug_tm_ignore	Turn on DEBUG_TM_IGNORE\n");
 #endif
-	return;
 }
 
 static int scst_calc_block_shift(int sector_size)
 {
-	int block_shift = 0;
+	int shift = 0;
 	int t = sector_size;
 
 	if (sector_size == 0)
 		goto out;
 
-	t = sector_size;
-	while(1) {
+	while (1) {
 		if ((t & 1) != 0)
 			break;
 		t >>= 1;
-		block_shift++;
+		shift++;
 	}
-	if (block_shift < 9) {
+	if (shift < 9) {
 		PRINT_ERROR("Wrong sector size %d", sector_size);
-		block_shift = -1;
+		shift = -1;
 	}
 
 out:
-	TRACE_EXIT_RES(block_shift);
-	return block_shift;
+	TRACE_EXIT_RES(shift);
+	return shift;
 }
 
 static void *align_alloc(size_t size)
@@ -207,7 +207,7 @@ static void *align_alloc(size_t size)
 		assert(page_size > 0);
 	}
 
-	TRACE_MEM("Request to alloc %zdKB", size / 1024);
+	TRACE_MEM("Request to alloc %zuKB", size / 1024);
 	return memalign(page_size, size);
 }
 
@@ -239,7 +239,6 @@ static void sigalrm_handler(int signo)
 
 out:
 	TRACE_EXIT();
-	return;
 }
 
 static void sigusr1_handler(int signo)
@@ -263,7 +262,6 @@ static void sigusr1_handler(int signo)
 
 out:
 	TRACE_EXIT();
-	return;
 }
 
 static int prealloc_buffers(struct vdisk_dev *dev)
@@ -287,7 +285,7 @@ static int prealloc_buffers(struct vdisk_dev *dev)
 			if (pre.in.pbuf == 0) {
 				res = errno;
 				PRINT_ERROR("Unable to prealloc buffer: %s",
-					strerror(res));
+					    strerror(res));
 				goto out;
 			}
 
@@ -295,7 +293,7 @@ static int prealloc_buffers(struct vdisk_dev *dev)
 			if (res != 0) {
 				res = errno;
 				PRINT_ERROR("Unable to send prealloced buffer: %s",
-					strerror(res));
+					    strerror(res));
 				free((void *)(unsigned long)pre.in.pbuf);
 				goto out;
 			}
@@ -325,7 +323,7 @@ static int start(int argc, char **argv)
 		int j;
 
 		optind += 2;
-		if (optind > (argc-2))
+		if (optind > (argc - 2))
 			break;
 
 		devs[i].block_size = block_size;
@@ -343,14 +341,14 @@ static int start(int argc, char **argv)
 #endif
 		devs[i].type = TYPE_DISK;
 		devs[i].name = argv[optind];
-		devs[i].file_name = argv[optind+1];
+		devs[i].file_name = argv[optind + 1];
 
 		TRACE_DBG("Opening file %s", devs[i].file_name);
-		fd = open(devs[i].file_name, O_RDONLY|O_LARGEFILE);
+		fd = open(devs[i].file_name, O_RDONLY | O_LARGEFILE);
 		if (fd < 0) {
 			res = -errno;
 			PRINT_ERROR("Unable to open file %s (%s)", devs[i].file_name,
-				strerror(-res));
+				    strerror(-res));
 			continue;
 		}
 
@@ -360,13 +358,14 @@ static int start(int argc, char **argv)
 		close(fd);
 
 		PRINT_INFO("%s", " ");
-		PRINT_INFO("Virtual device \"%s\", path \"%s\", size %"PRId64"MB, "
-			"block size %d, nblocks %"PRId64", options:", devs[i].name,
-			devs[i].file_name, (uint64_t)devs[i].file_size/1024/1024,
+		PRINT_INFO("Virtual device \"%s\", path \"%s\", size %" PRId64
+			   "MB, block size %d, nblocks %" PRId64 ", options:",
+			   devs[i].name,
+			devs[i].file_name, (uint64_t)devs[i].file_size / 1024 / 1024,
 			devs[i].block_size, (uint64_t)devs[i].nblocks);
 
-		snprintf(devs[i].usn, sizeof(devs[i].usn), "%"PRIx64,
-			gen_dev_id_num(&devs[i]));
+		snprintf(devs[i].usn, sizeof(devs[i].usn), "%" PRIx64,
+			 gen_dev_id_num(&devs[i]));
 		TRACE_DBG("usn %s", devs[i].usn);
 
 		devs[i].scst_usr_fd = open(DEV_USER_PATH DEV_USER_NAME, O_RDWR |
@@ -374,19 +373,17 @@ static int start(int argc, char **argv)
 		if (devs[i].scst_usr_fd < 0) {
 			res = -errno;
 			PRINT_ERROR("Unable to open SCST device %s (%s)",
-				DEV_USER_PATH DEV_USER_NAME, strerror(-res));
+				    DEV_USER_PATH DEV_USER_NAME, strerror(-res));
 			goto out_unreg;
 		}
 
 		memset(&desc, 0, sizeof(desc));
 		desc.license_str = (unsigned long)"GPL";
 		desc.version_str = (unsigned long)DEV_USER_VERSION;
-		strncpy(desc.name, devs[i].name, sizeof(desc.name)-1);
-		desc.name[sizeof(desc.name)-1] = '\0';
+		snprintf(desc.name, sizeof(desc.name), "%s", devs[i].name);
 		if (sgv_shared) {
 			desc.sgv_shared = 1;
-			strncpy(desc.sgv_name, devs[0].name, sizeof(desc.sgv_name)-1);
-			desc.sgv_name[sizeof(desc.sgv_name)-1] = '\0';
+			snprintf(desc.sgv_name, sizeof(desc.sgv_name), "%s", devs[0].name);
 		}
 		desc.sgv_single_alloc_pages = sgv_single_alloc_pages;
 		desc.sgv_purge_interval = sgv_purge_interval;
@@ -414,12 +411,14 @@ static int start(int argc, char **argv)
 			goto out_unreg;
 		}
 
-		if ((prealloc_buffers_num > 0) && (prealloc_buffer_size > 0)) {
+		if (prealloc_buffers_num > 0 && prealloc_buffer_size > 0) {
 			res = prealloc_buffers(&devs[i]);
 			if (res != 0)
 				goto out_unreg;
 		}
 
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
+/* checkpatch-suppress IF_1 ; Retain the existing debug or alternative implementation. */
 #if 1
 		{
 			/* Not needed, added here only as a test */
@@ -457,7 +456,7 @@ static int start(int argc, char **argv)
 			if (rc != 0) {
 				res = errno;
 				PRINT_ERROR("pthread_create() failed: %s",
-					strerror(res));
+					    strerror(res));
 				break;
 			}
 		}
@@ -472,19 +471,21 @@ static int start(int argc, char **argv)
 
 	for (i = 0; i < num_devs; i++) {
 		int j = 0;
+
 		while (thread[i][j] != 0) {
 			rc = pthread_join(thread[i][j], &rc1);
 			if (rc != 0) {
 				res = errno;
 				PRINT_ERROR("pthread_join() failed: %s",
-					strerror(res));
-			} else if (rc1 != NULL) {
+					    strerror(res));
+			} else if (rc1) {
 				res = (long)rc1;
 				PRINT_INFO("Thread %d exited (dev %s), res %lx", j,
-					devs[i].name, (long)rc1);
-			} else
+					   devs[i].name, (long)rc1);
+			} else {
 				PRINT_INFO("Thread %d exited (dev %s)", j,
-					devs[i].name);
+					   devs[i].name);
+			}
 			j++;
 		}
 		pthread_mutex_destroy(&devs[i].dev_mutex);
@@ -499,8 +500,8 @@ out_unreg:
 			if (res != 0) {
 				res = errno;
 				PRINT_ERROR("Unable to unregister device: %s",
-					strerror(res));
-				/* fall through */
+					    strerror(res));
+				/* Close the descriptor even if unregistering failed. */
 			}
 		}
 		close(devs[i].scst_usr_fd);
@@ -526,7 +527,7 @@ int main(int argc, char **argv)
 	memset(devs, 0, sizeof(devs));
 
 	while ((ch = getopt_long(argc, argv, "+b:e:trongluF:I:cp:f:m:d:vsS:P:hDR:Z:M:",
-			long_options, &longindex)) >= 0) {
+				 long_options, &longindex)) >= 0) {
 		switch (ch) {
 		case 'b':
 			block_size = atoi(optarg);
@@ -622,7 +623,7 @@ int main(int argc, char **argv)
 			flush_interval = strtol(optarg, (char **)NULL, 0);
 			if (flush_interval < 0) {
 				PRINT_ERROR("Wrong flush interval %d",
-					flush_interval);
+					    flush_interval);
 				flush_interval = 0;
 			}
 			break;
@@ -642,11 +643,11 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (optind > (argc-2))
+	if (optind > (argc - 2))
 		goto out_usage;
 
 	if (!on_free_cmd_type_set &&
-	    (memory_reuse_type != SCST_USER_MEM_REUSE_ALL))
+	    memory_reuse_type != SCST_USER_MEM_REUSE_ALL)
 		on_free_cmd_type = SCST_USER_ON_FREE_CMD_CALL;
 
 	PRINT_INFO("%s", "Options:");
@@ -664,7 +665,7 @@ int main(int argc, char **argv)
 	if (non_blocking)
 		PRINT_INFO("	%s", "NON-BLOCKING");
 
-	switch(parse_type) {
+	switch (parse_type) {
 	case SCST_USER_PARSE_STANDARD:
 		PRINT_INFO("	%s", "Standard parse");
 		break;
@@ -678,7 +679,7 @@ int main(int argc, char **argv)
 		sBUG();
 	}
 
-	switch(on_free_cmd_type) {
+	switch (on_free_cmd_type) {
 	case SCST_USER_ON_FREE_CMD_IGNORE:
 		PRINT_INFO("	%s", "Ignore on_free_cmd");
 		break;
@@ -689,7 +690,7 @@ int main(int argc, char **argv)
 		sBUG();
 	}
 
-	switch(memory_reuse_type) {
+	switch (memory_reuse_type) {
 	case SCST_USER_MEM_REUSE_ALL:
 		PRINT_INFO("	%s", "Full memory reuse enabled");
 		break;
@@ -711,12 +712,12 @@ int main(int argc, char **argv)
 
 	if (sgv_single_alloc_pages != 0)
 		PRINT_INFO("	Use single entry SGV cache with %d pages/entry",
-			sgv_single_alloc_pages);
+			   sgv_single_alloc_pages);
 
 	if (sgv_purge_interval != 0) {
 		if (sgv_purge_interval > 0)
 			PRINT_INFO("	Use SGV cache purge interval %d seconds",
-				sgv_purge_interval);
+				   sgv_purge_interval);
 		else
 			PRINT_INFO("	%s", "SGV cache purging disabled");
 	}
@@ -724,11 +725,11 @@ int main(int argc, char **argv)
 	if (sgv_disable_clustered_pool)
 		PRINT_INFO("	%s", "Disable clustered SGV pool");
 
-	if ((prealloc_buffers_num > 0) && (prealloc_buffer_size > 0))
+	if (prealloc_buffers_num > 0 && prealloc_buffer_size > 0)
 		PRINT_INFO("	Prealloc %d buffers of %dKB",
-			prealloc_buffers_num, prealloc_buffer_size / 1024);
+			   prealloc_buffers_num, prealloc_buffer_size / 1024);
 
-	if (!o_direct_flag && (memory_reuse_type == SCST_USER_MEM_NO_REUSE)) {
+	if (!o_direct_flag && memory_reuse_type == SCST_USER_MEM_NO_REUSE) {
 		PRINT_INFO("	%s", "Using unaligned buffers");
 		alloc_fn = malloc;
 	}
@@ -753,7 +754,7 @@ int main(int argc, char **argv)
 	if (res != 0) {
 		res = errno;
 		PRINT_ERROR("sigaction() failed: %s",
-			strerror(res));
+			    strerror(res));
 		/* don't do anything */
 	}
 
@@ -766,7 +767,7 @@ int main(int argc, char **argv)
 		if (res != 0) {
 			res = errno;
 			PRINT_ERROR("sigaction() failed: %s",
-				strerror(res));
+				    strerror(res));
 			goto out_done;
 		}
 
@@ -774,7 +775,7 @@ int main(int argc, char **argv)
 		if (res != 0) {
 			res = errno;
 			PRINT_ERROR("alarm() failed: %s",
-				strerror(res));
+				    strerror(res));
 			goto out_done;
 		}
 	}

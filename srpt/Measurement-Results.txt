@@ -1,6 +1,12 @@
 Setup details
 =============
 
+These are historical results captured in 2011 with the exact hardware and
+software listed below. They are not a current SRPT performance baseline.
+See ../README.performance for the repository's current measurement workflow;
+its commands perform I/O and change live target configuration, so use only
+explicitly authorized, disposable devices and exports.
+
 Initiator system hardware:
 * IB HCA: QDR Mellanox ConnectX MT26428.
 * CPU: Intel Core2 Duo E8400 @ 3.00 GHz.
@@ -48,7 +54,7 @@ Target system software configuration:
 Measurement results
 ===================
 
-Numer of read IOPS reported by fio with block size 4 KB and I/O depth 32:
+Number of read IOPS reported by fio with block size 4 KB and I/O depth 32:
 197000
 
 + blockdev-perftest -f -j -d -s 30 -m 12 /dev/sdb

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR Linux-OpenIB */
 /*
  * Copyright (c) 2006 - 2009 Mellanox Technology Inc.  All rights reserved.
  * Copyright (C) 2009 - 2018 Bart Van Assche <bvanassche@acm.org>.
@@ -61,7 +62,17 @@
 struct srpt_nexus;
 
 #if !HAVE_IB_SG_DMA_LEN
+/*
+ * This compatibility fallback reads the scatterlist DMA field directly; unlike
+ * the older interface it needs no device argument.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_UNUSED ; See the contract above. */
 #define ib_sg_dma_len(dev, sg) sg_dma_len(sg)
+/*
+ * This compatibility fallback reads the scatterlist DMA field directly; unlike
+ * the older interface it needs no device argument.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_UNUSED ; See the contract above. */
 #define ib_sg_dma_address(dev, sg) sg_dma_address(sg)
 #endif
 
@@ -110,7 +121,6 @@ struct srp_login_req_rdma_v2 {
 	__be16	imm_data_offset;
 	u8	reserved[6];
 };
-
 
 #define srp_login_req srp_login_req_v2
 #define srp_login_req_rdma srp_login_req_rdma_v2
@@ -187,6 +197,12 @@ enum {
 				 128 * sizeof(struct srp_direct_buf)/*16*/,
 	DEFAULT_MAX_REQ_SIZE_2 = SRP_MAX_IMM_DATA_OFFSET +
 				 sizeof(struct srp_imm_buf) + SRP_MAX_IMM_DATA,
+	/*
+	 * Both operands are enumeration constants; this constant-expression
+	 * maximum is required for the containing enum and neither operand is a
+	 * runtime value.
+	 */
+	/* checkpatch-suppress CONSTANT_COMPARISON ; See the contract above. */
 	DEFAULT_MAX_REQ_SIZE = DEFAULT_MAX_REQ_SIZE_1 > DEFAULT_MAX_REQ_SIZE_2 ?
 			       DEFAULT_MAX_REQ_SIZE_1 : DEFAULT_MAX_REQ_SIZE_2,
 
@@ -264,8 +280,8 @@ enum srpt_command_state {
 struct srpt_ioctx {
 	void			*buf;
 	dma_addr_t		dma;
-	uint32_t		offset;
-	uint32_t		index;
+	u32			offset;
+	u32			index;
 };
 
 /**
@@ -336,7 +352,7 @@ struct srpt_send_ioctx {
 	struct srpt_tsk_mgmt	tsk_mgmt;
 	u8			rdma_ius_buf[2 * sizeof(struct rdma_iu)
 					     + 2 * sizeof(struct ib_sge)]
-				__aligned(sizeof(uint64_t));
+				__aligned(sizeof(u64));
 	struct scst_cmd		cmd;
 	scst_data_direction	dir;
 };
@@ -361,8 +377,7 @@ enum rdma_ch_state {
 
 /**
  * struct srpt_rdma_ch - RDMA channel
- * @compl:         Work structure used for scheduling completion work.
- *                 the channel.
+ * @completion:    Work structure used for scheduling completion work.
  * @nexus:         I_T nexus this channel is associated with.
  * @qp:            IB queue pair used for communicating over this channel.
  * @cm_id:         IB CM ID associated with the channel.
@@ -399,7 +414,7 @@ enum rdma_ch_state {
  * @sess_name:     Session name.
  */
 struct srpt_rdma_ch {
-	struct work_struct	compl;
+	struct work_struct	completion;
 	struct srpt_nexus	*nexus;
 	struct ib_qp		*qp;
 	union {
@@ -422,6 +437,7 @@ struct srpt_rdma_ch {
 	int			req_lim;
 	int			req_lim_delta;
 	u16			imm_data_offset;
+	/* Protects channel state, request credits and the free send-context list. */
 	spinlock_t		spinlock;
 	struct list_head	free_list;
 	enum rdma_ch_state	state;
@@ -432,7 +448,7 @@ struct srpt_rdma_ch {
 	struct ib_wc		wc[16];
 	struct list_head	list;
 	struct list_head	cmd_wait_list;
-	uint16_t		pkey;
+	u16			pkey;
 	u16			comp_vector;
 	bool			using_rdma_cm;
 	bool			processing_wait_list;
@@ -465,7 +481,7 @@ struct srpt_nexus {
  * @lid:       cached value of the port's lid.
  * @gid:       cached value of the port's gid.
  * @work:      work structure for refreshing the aforementioned cached values.
- * @ch_releaseQ: Enables waiting for removal from nexus_list.
+ * @ch_release_waitq: Enables waiting for removal from nexus_list.
  * @mutex:       Protects @nexus_list and srpt_nexus.ch_list.
  * @nexus_list:  Per-device I_T nexus list.
  * @scst_tgt:    SCST target information associated with this HCA.
@@ -482,7 +498,8 @@ struct srpt_port {
 	u32			lid;
 	union ib_gid		gid;
 	struct work_struct	work;
-	wait_queue_head_t	ch_releaseQ;
+	wait_queue_head_t	ch_release_waitq;
+	/* Protects port configuration, nexus/channel lists and login admission. */
 	struct mutex		mutex;
 	struct list_head	nexus_list;
 	struct scst_tgt		*scst_tgt;

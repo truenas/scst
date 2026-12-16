@@ -1,5 +1,17 @@
-/* Copyright (C) 1986 Gary S. Brown.  You may use this program, or
-   code or tables extracted from it, as desired without restriction.*/
+/*
+ * The existing custom permissive notice is retained; do not invent an SPDX
+ * equivalent. Defer SPDX conversion pending provenance/maintainer resolution;
+ * this exception covers only the missing tag in this exact existing source.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
+/*
+ * Userspace and shared ABI headers require portable fixed-width integer types.
+ */
+/* checkpatch-suppress-file PREFER_KERNEL_TYPES ; See the contract above. */
+/*
+ * Copyright (C) 1986 Gary S. Brown.  You may use this program, or
+ * code or tables extracted from it, as desired without restriction.
+ */
 
 #include "common.h"
 
@@ -92,8 +104,10 @@ static uint32_t crc_32_tab[] = { /* CRC polynomial 0xedb88320 */
 	0xb40bbe37, 0xc30c8ea1, 0x5a05df1b, 0x2d02ef8d
 };
 
-#define UPDC32(octet, crc)						\
-	(crc_32_tab[((crc) ^ ((uint8_t)octet)) & 0xff] ^ ((crc) >> 8))
+static inline uint32_t crc32_update(uint8_t octet, uint32_t crc)
+{
+	return crc_32_tab[(crc ^ octet) & 0xff] ^ (crc >> 8);
+}
 
 uint32_t crc32buf(const char *buf, size_t len)
 {
@@ -101,9 +115,8 @@ uint32_t crc32buf(const char *buf, size_t len)
 
 	oldcrc32 = 0xFFFFFFFF;
 
-	for ( ; len; --len, ++buf) {
-		oldcrc32 = UPDC32(*buf, oldcrc32);
-	}
+	for ( ; len; --len, ++buf)
+		oldcrc32 = crc32_update(*buf, oldcrc32);
 
 	return ~oldcrc32;
 }

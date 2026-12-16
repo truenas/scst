@@ -1,4 +1,8 @@
 /*
+ * Retain the original licensing text; SPDX conversion requires a separate license audit.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
+/*
  *  scst_event.c
  *
  *  Copyright (C) 2014 - 2018 Western Digital Corporation
@@ -28,6 +32,8 @@
 #endif
 
 #include "scst_priv.h"
+#include "scst_event_priv.h"
+#include "scst_event_test.h"
 
 #undef DEFAULT_SYMBOL_NAMESPACE
 #define DEFAULT_SYMBOL_NAMESPACE	SCST_NAMESPACE
@@ -37,30 +43,51 @@ static struct class *scst_event_sysfs_class;
 
 static int scst_event_major;
 
-#define SCST_MAX_EVENTS			2048
-#define SCST_MAX_PAYLOAD		(3 * 1024)
-#define SCST_DEFAULT_EVENT_TIMEOUT	(60 * HZ)
-
-struct scst_event_priv {
-	struct list_head privs_list_entry;
-	int allowed_events_cnt;
-	int queued_events_cnt;
-	unsigned int going_to_exit:1;
-	unsigned int blocking:1;
-	pid_t owner_pid;
-	/*
-	 * WARNING: payloads in events in the allowed list queued AS IS from the
-	 * user space, so they are UNTRUSTED and can NOT be used in any other
-	 * way, except as BLOBs for comparison!
-	 */
-	struct list_head allowed_events_list;
-	struct list_head queued_events_list;
-	wait_queue_head_t queued_events_waitQ;
-	struct list_head processing_events_list;
-};
-
-static DEFINE_MUTEX(scst_event_mutex);
+SCST_KUNIT_VISIBLE
+struct mutex scst_event_mutex = __MUTEX_INITIALIZER(scst_event_mutex);
 static LIST_HEAD(scst_event_privs_list);
+
+SCST_KUNIT_VISIBLE
+int scst_event_get_user_payload_size(u32 *size, struct scst_event_user __user *arg)
+{
+	SCST_KUNIT_REDIRECT(scst_event_get_user_payload_size, size, arg);
+	return get_user(*size, &arg->max_event_size);
+}
+
+SCST_KUNIT_VISIBLE
+int scst_event_get_user_size(s32 *size, const void __user *arg)
+{
+	SCST_KUNIT_REDIRECT(scst_event_get_user_size, size, arg);
+	return get_user(*size, (const s32 __user *)arg);
+}
+
+SCST_KUNIT_VISIBLE
+int scst_event_put_user_size(s32 size, void __user *arg)
+{
+	SCST_KUNIT_REDIRECT(scst_event_put_user_size, size, arg);
+	return put_user(size, (s32 __user *)arg);
+}
+
+SCST_KUNIT_VISIBLE
+unsigned long scst_event_copy_from_user(void *to, const void __user *from, size_t size)
+{
+	SCST_KUNIT_REDIRECT(scst_event_copy_from_user, to, from, size);
+	return copy_from_user(to, from, size);
+}
+
+SCST_KUNIT_VISIBLE
+unsigned long scst_event_copy_to_user(void __user *to, const void *from, size_t size)
+{
+	SCST_KUNIT_REDIRECT(scst_event_copy_to_user, to, from, size);
+	return copy_to_user(to, from, size);
+}
+
+SCST_KUNIT_VISIBLE
+struct scst_event_entry *scst_event_alloc_user_entry(size_t size)
+{
+	SCST_KUNIT_REDIRECT(scst_event_alloc_user_entry, size);
+	return kzalloc(size, GFP_KERNEL);
+}
 
 /*
  * Compares events e1_wild and e2, where e1_wild can have wildcard matching,
@@ -97,7 +124,8 @@ out:
 	return res;
 }
 
-static void scst_event_timeout_fn(struct work_struct *work)
+SCST_KUNIT_VISIBLE
+void scst_event_timeout_fn(struct work_struct *work)
 {
 	struct scst_event_entry *event_entry = container_of(work, struct scst_event_entry,
 							    event_timeout_work.work);
@@ -117,7 +145,8 @@ static void scst_event_timeout_fn(struct work_struct *work)
 	}
 	list_del_init(&event_entry->events_list_entry);
 
-	(*event_entry->pqueued_events_cnt)--;
+	if (event_entry->pqueued_events_cnt)
+		(*event_entry->pqueued_events_cnt)--;
 
 	mutex_unlock(&scst_event_mutex);
 
@@ -132,8 +161,9 @@ out:
 	TRACE_EXIT();
 }
 
-static int scst_clone_event(const struct scst_event_entry *orig_entry,
-			    struct scst_event_entry **new_event_entry)
+SCST_KUNIT_VISIBLE
+int scst_clone_event(const struct scst_event_entry *orig_entry,
+		     struct scst_event_entry **new_event_entry)
 {
 	int res = 0;
 	const struct scst_event *event = &orig_entry->event;
@@ -226,7 +256,7 @@ static void __scst_event_queue(struct scst_event_entry *event_entry)
 					  new_event_entry->event.issuer_name,
 					  new_event_entry->event.event_id, new_event_entry);
 
-				wake_up_all(&priv->queued_events_waitQ);
+				wake_up_all(&priv->queued_events_waitq);
 				break;
 			}
 		}
@@ -264,7 +294,7 @@ static void scst_event_queue_work_fn(struct work_struct *work)
 }
 
 /* Can be called on IRQ with any lock held */
-void scst_event_queue(uint32_t event_code, const char *issuer_name, struct scst_event_entry *e)
+void scst_event_queue(u32 event_code, const char *issuer_name, struct scst_event_entry *e)
 {
 	TRACE_ENTRY();
 
@@ -362,7 +392,7 @@ out:
 }
 
 /* No locks */
-int scst_event_queue_ext_blocking_done(struct scst_device *dev, void *data, int len)
+int scst_event_queue_ext_blocking_done(struct scst_device *dev, const void *data, int len)
 {
 	int res, event_entry_len;
 	struct scst_event_entry *event_entry;
@@ -407,6 +437,8 @@ int scst_event_queue_tm_fn_received(struct scst_mgmt_cmd *mcmd)
 	struct scst_event_entry *event_entry;
 	struct scst_event *event;
 	struct scst_event_tm_fn_received_payload *payload;
+
+	SCST_KUNIT_REDIRECT(scst_event_queue_tm_fn_received, mcmd);
 
 	TRACE_ENTRY();
 
@@ -537,7 +569,7 @@ static int scst_event_release(struct inode *inode, struct file *file)
 	TRACE_DBG("Going to release event priv %p", priv);
 
 	priv->going_to_exit = 1;
-	wake_up_all(&priv->queued_events_waitQ);
+	wake_up_all(&priv->queued_events_waitq);
 
 	list_for_each_entry_safe(e, et, &priv->allowed_events_list, events_list_entry) {
 		TRACE_MEM("Deleting allowed event entry %p", e);
@@ -548,10 +580,20 @@ static int scst_event_release(struct inode *inode, struct file *file)
 	mutex_lock(&scst_event_mutex); /* to sync with timeout_work */
 	while (!list_empty(&priv->queued_events_list)) {
 		e = list_entry(priv->queued_events_list.next, typeof(*e), events_list_entry);
+		/*
+		 * The release helper unlinks the queued entry before freeing it. The next
+		 * iteration loads the updated head under scst_event_mutex.
+		 * clang-suppress unix.Malloc: Use of memory after it is released
+		 */
 		scst_release_event_entry(e);
 	}
 	while (!list_empty(&priv->processing_events_list)) {
 		e = list_entry(priv->processing_events_list.next, typeof(*e), events_list_entry);
+		/*
+		 * The release helper unlinks the processing entry before freeing it. The next
+		 * iteration loads the updated head under scst_event_mutex.
+		 * clang-suppress unix.Malloc: Use of memory after it is released
+		 */
 		scst_release_event_entry(e);
 	}
 	mutex_unlock(&scst_event_mutex);
@@ -576,13 +618,13 @@ static int scst_event_get_event_from_user(struct scst_event_user __user *arg,
 {
 	int res, rc;
 	int event_entry_len, event_len;
-	uint32_t payload_len;
+	u32 payload_len;
 	struct scst_event_entry *event_entry;
 	struct scst_event *event;
 
 	TRACE_ENTRY();
 
-	res = get_user(payload_len, &arg->max_event_size);
+	res = scst_event_get_user_payload_size(&payload_len, arg);
 	if (res != 0) {
 		PRINT_ERROR("Failed to get payload len: %d", res);
 		goto out;
@@ -599,7 +641,7 @@ static int scst_event_get_event_from_user(struct scst_event_user __user *arg,
 
 	event_entry_len = sizeof(*event_entry) + payload_len;
 
-	event_entry = kzalloc(event_entry_len, GFP_KERNEL);
+	event_entry = scst_event_alloc_user_entry(event_entry_len);
 	if (!event_entry) {
 		PRINT_ERROR("Unable to allocate event entry (size %d)",
 			    event_entry_len);
@@ -612,7 +654,7 @@ static int scst_event_get_event_from_user(struct scst_event_user __user *arg,
 	event = &event_entry->event;
 	event_len = sizeof(*event) + payload_len;
 
-	rc = copy_from_user((u8 *)event, arg, event_len);
+	rc = scst_event_copy_from_user((u8 *)event, arg, event_len);
 	if (rc != 0) {
 		PRINT_ERROR("Failed to copy %d user's bytes", rc);
 		res = -EFAULT;
@@ -719,7 +761,7 @@ static int scst_event_disallow_event(struct scst_event_priv *priv, void __user *
 		res = 0;
 	}
 
-	TRACE_MEM("Deleting event entry %p", e);
+	TRACE_MEM("Deleting event entry %p", event_entry);
 	kfree(event_entry);
 
 out:
@@ -731,22 +773,22 @@ out:
 static int scst_event_user_next_event(struct scst_event_priv *priv, void __user *arg)
 {
 	int res, rc;
-	int32_t max_event_size, needed_size;
+	s32 max_event_size, needed_size;
 	struct scst_event_entry *event_entry;
 	struct scst_event_user __user *event_user = arg;
 
 	TRACE_ENTRY();
 
-	res = get_user(max_event_size, (int32_t __user *)arg);
+	res = scst_event_get_user_size(&max_event_size, arg);
 	if (res != 0) {
 		PRINT_ERROR("Failed to get max event size: %d", res);
 		goto out;
-	};
+	}
 
 	/* Waiting for at least one event, if blocking */
 	while (list_empty(&priv->queued_events_list)) {
 		mutex_unlock(&scst_event_mutex);
-		wait_event_interruptible(priv->queued_events_waitQ,
+		wait_event_interruptible(priv->queued_events_waitq,
 					 (!list_empty(&priv->queued_events_list) ||
 					  priv->going_to_exit || !priv->blocking ||
 					  signal_pending(current)));
@@ -773,13 +815,13 @@ static int scst_event_user_next_event(struct scst_event_priv *priv, void __user 
 	if (needed_size > max_event_size) {
 		TRACE_DBG("Too big event (size %d, max size %d)",
 			  needed_size, max_event_size);
-		res = put_user(needed_size, (int32_t __user *)arg);
+		res = scst_event_put_user_size(needed_size, arg);
 		if (res == 0)
 			res = -ENOSPC;
 		goto out;
 	}
 
-	rc = copy_to_user(&event_user->out_event, &event_entry->event, needed_size);
+	rc = scst_event_copy_to_user(&event_user->out_event, &event_entry->event, needed_size);
 	if (rc != 0) {
 		PRINT_ERROR("Copy to user failed (%d)", rc);
 		res = -EFAULT;
@@ -790,6 +832,8 @@ static int scst_event_user_next_event(struct scst_event_priv *priv, void __user 
 		TRACE_DBG("Moving event entry %p to processing events list",
 			  event_entry);
 		list_move_tail(&event_entry->events_list_entry, &priv->processing_events_list);
+		/* Delivery removes this event from the queued-event count. */
+		event_entry->pqueued_events_cnt = NULL;
 	} else {
 		TRACE_MEM("Deleting event entry %p", event_entry);
 		list_del(&event_entry->events_list_entry);
@@ -802,11 +846,15 @@ static int scst_event_user_next_event(struct scst_event_priv *priv, void __user 
 
 out:
 	TRACE_EXIT_RES(res);
+	/*
+	 * The caller owns scst_event_mutex; the helper must return with it held.
+	 */
+	/* coccinelle-suppress mini_lock ; See the contract above. */
 	return res;
 }
 
 /* scst_event_mutex supposed to be held. Might drop it, then get back. */
-static int scst_event_user_notify_done(struct scst_event_priv *priv, void __user *arg)
+static int scst_event_user_notify_done(struct scst_event_priv *priv, const void __user *arg)
 {
 	int res, rc;
 	struct scst_event_notify_done n;
@@ -815,7 +863,7 @@ static int scst_event_user_notify_done(struct scst_event_priv *priv, void __user
 
 	TRACE_ENTRY();
 
-	rc = copy_from_user(&n, arg, sizeof(n));
+	rc = scst_event_copy_from_user(&n, arg, sizeof(n));
 	if (rc != 0) {
 		PRINT_ERROR("Failed to copy %d user's bytes of notify done", rc);
 		res = -EFAULT;
@@ -886,7 +934,7 @@ static int scst_event_create_priv(struct file *file)
 
 	priv->owner_pid = current->pid;
 	INIT_LIST_HEAD(&priv->allowed_events_list);
-	init_waitqueue_head(&priv->queued_events_waitQ);
+	init_waitqueue_head(&priv->queued_events_waitq);
 	INIT_LIST_HEAD(&priv->queued_events_list);
 	INIT_LIST_HEAD(&priv->processing_events_list);
 	if (file->f_flags & O_NONBLOCK) {
@@ -911,7 +959,8 @@ out_put:
 	goto out;
 }
 
-static long scst_event_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+SCST_KUNIT_VISIBLE
+long scst_event_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	long res;
 	struct scst_event_priv *priv;
@@ -996,7 +1045,7 @@ static __poll_t scst_event_poll(struct file *file, poll_table *wait)
 	mutex_unlock(&scst_event_mutex);
 
 	TRACE_DBG("Before poll_wait() (priv %p)", priv);
-	poll_wait(file, &priv->queued_events_waitQ, wait);
+	poll_wait(file, &priv->queued_events_waitq, wait);
 	TRACE_DBG("After poll_wait() (priv %p)", priv);
 
 	mutex_lock(&scst_event_mutex);
@@ -1009,10 +1058,11 @@ static __poll_t scst_event_poll(struct file *file, poll_table *wait)
 out_unlock:
 	mutex_unlock(&scst_event_mutex);
 
-	TRACE_EXIT_HRES(res);
+	TRACE_EXIT_HRES((__force unsigned int)res);
 	return res;
 }
 
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 #define CONFIG_EVENTS_WAIT_TEST
 #endif
@@ -1082,8 +1132,7 @@ int scst_event_init(void)
 
 	TRACE_ENTRY();
 
-	scst_event_wq = alloc_workqueue("scst_event_wq", 0
-					| WQ_UNBOUND,
+	scst_event_wq = alloc_workqueue("scst_event_wq", WQ_UNBOUND,
 					0);
 	if (unlikely(!scst_event_wq)) {
 		PRINT_ERROR("Failed to allocate scst_event_wq");
@@ -1093,7 +1142,7 @@ int scst_event_init(void)
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 4))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 4))
 	scst_event_sysfs_class = class_create(THIS_MODULE, SCST_EVENT_NAME);
 #else
 	scst_event_sysfs_class = class_create(SCST_EVENT_NAME);

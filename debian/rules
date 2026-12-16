@@ -21,6 +21,17 @@ export CC=$(DEB_CC_SET)
 export QLA_DIR=$(DEB_QLA_DIR_SET)
 export QLA_INI_DIR=$(DEB_QLA_INI_DIR_SET)
 export PKG_BUILD_MODE=$(DEB_PKG_BUILD_MODE)
+DEB_WERROR_SET?=n
+export WERROR=$(DEB_WERROR_SET)
+ifeq ($(WERROR),y)
+ifeq ($(filter -Werror,$(CFLAGS)),)
+override CFLAGS += -Werror
+endif
+ifeq ($(filter -Werror,$(KCFLAGS)),)
+override KCFLAGS += -Werror
+endif
+export CFLAGS KCFLAGS
+endif
 
 # Default to building optional modules (override by changing specific ?=m to =n)
 CONFIG_SCST_LOCAL?=m
@@ -49,7 +60,7 @@ VERSION:=$(shell head -n1 debian/changelog | sed 's/.*(\([0-9.]*\).*).*/\1/')
 clean:
 	dh_testdir &&							\
 	dh_prep -Xqla_isp/TAGS -Xdebian/changelog &&			\
-	scripts/clean-source-tree -x debian/changelog -x debian/compat -x debian/scst.preinst \
+	scripts/source/clean-source-tree -x debian/changelog -x debian/compat -x debian/scst.preinst \
 	    -x debian/scst.postinst
 
 build:
@@ -58,7 +69,7 @@ build:
 	export BUILD_2X_MODULE=y &&					\
 	export CONFIG_SCSI_QLA_FC=y &&					\
 	export CONFIG_SCSI_QLA2XXX_TARGET=y &&				\
-	for d in $(SUBDIRS); do $(MAKE) -C $$d; done
+	for d in $(SUBDIRS); do $(MAKE) -C $$d || exit $$?; done
 
 build-indep: build
 
@@ -74,10 +85,10 @@ install:
 	export CONFIG_SCSI_QLA2XXX_TARGET=y &&				\
 	for d in $(SUBDIRS); do						\
 	    if [ $$d = scst ]; then					\
-		{ $(MAKE) -C $$d install || break; }			\
+		$(MAKE) -C $$d install || exit $$?;			\
 	    else							\
-		{ INSTALL_MOD_PATH="$(DESTDIR)" $(MAKE) -C $$d install; } ||\
-		    break;						\
+		INSTALL_MOD_PATH="$(DESTDIR)" $(MAKE) -C $$d install ||	\
+		    exit $$?;						\
 	    fi;								\
 	done &&								\
 	make $(PKG_BUILD_MODE) &&					\
@@ -97,7 +108,7 @@ install:
 	done &&								\
 	cp debian/scst.dkms						\
 		$(DESTDIR)/usr/src/scst-$(VERSION)/dkms.conf &&		\
-	scripts/list-source-files |					\
+	scripts/source/list-source-files |					\
 	grep -E '^Makefile$$|^(fcst|iscsi-scst|$(QLA_INI_DIR)|scst|$(SCST_LOCAL)|$(SCST_SRPT))/'|\
 	tar -T- -cf- |							\
 	tar -C $(DESTDIR)/usr/src/scst-$(VERSION) -xf- &&		\

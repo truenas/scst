@@ -82,12 +82,25 @@ all: $(SCST_INTF_VER_FILE)
 	$(MAKE) -C certs KDIR=$(KDIR)					\
 	  $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)")
 	$(MAKE) -C $(KDIR) M=$(SCST_MOD_DIR)				\
+	  $(SCST_KUNIT_FLAGS)						\
 	  $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)")
 	$(MAKE) -C $(KDIR) M=$(SCST_DH_MOD_DIR)				\
+	  $(SCST_KUNIT_FLAGS)						\
 	  $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)")
+
+scst-kunit-handlers = $(notdir $(filter scst/src/dev_handlers/%,$(SCST_KUNIT_MODULES_scst)))
+
+.PHONY: kunit-build
+kunit-build: $(SCST_INTF_VER_FILE)
+	$(MAKE) -C $(KDIR) M=$(SCST_MOD_DIR) $(SCST_KUNIT_FLAGS) \
+	  $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)") scst.ko
+	$(if $(scst-kunit-handlers),$(MAKE) -C $(KDIR) M=$(SCST_DH_MOD_DIR) \
+	  $(SCST_KUNIT_FLAGS) \
+	  $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)") $(scst-kunit-handlers),@:)
 
 scst:
 	$(MAKE) -C $(KDIR) M=$(SCST_MOD_DIR)				\
+	  $(SCST_KUNIT_FLAGS)						\
 	  $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)")
 
 install: all
@@ -96,14 +109,16 @@ install: all
 	echo Error: the scst and/or scst-devel RPMs must be uninstalled first; \
 	false; fi
 	-rm -f $(INSTALL_DIR)/scsi_tgt.ko
-	KDIR=$(KDIR) ../../scripts/sign-modules
+	KDIR=$(KDIR) ../../scripts/kernel/sign-modules
 	$(MAKE) -C $(KDIR) M=$(SCST_MOD_DIR)				\
+	  $(SCST_KUNIT_FLAGS)						\
 	  $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)")	\
 	  INSTALL_MOD_DIR=$(INSTALL_MOD_DIR)				\
 	  $$([ -n "$(DEPMOD)" ] && echo "DEPMOD=$(DEPMOD)")		\
 	  CONFIG_MODULE_SIG_ALL= modules_install
-	(cd $(SCST_DH_MOD_DIR) && KDIR=$(KDIR) ../../../scripts/sign-modules)
+	(cd $(SCST_DH_MOD_DIR) && KDIR=$(KDIR) ../../../scripts/kernel/sign-modules)
 	$(MAKE) -C $(KDIR) M=$(SCST_DH_MOD_DIR)				\
+	  $(SCST_KUNIT_FLAGS)						\
 	  $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)")	\
 	  INSTALL_MOD_DIR=$(INSTALL_MOD_DIR)/dev_handlers		\
 	  $$([ -n "$(DEPMOD)" ] && echo "DEPMOD=$(DEPMOD)")		\
@@ -143,10 +158,12 @@ uninstall:
 clean:
 	$(MAKE) -C $(DEV_HANDLERS_DIR) $@
 	rm -f $(SCST_INTF_VER_FILE)
-	$(MAKE) -C $(KDIR) M=$(SCST_MOD_DIR) $@
+	$(MAKE) -C $(KDIR) M=$(SCST_MOD_DIR) $(SCST_KUNIT_FLAGS) $@
 
 extraclean: clean
 	cd $(DEV_HANDLERS_DIR) && $(MAKE) $@
 	rm -f *.orig *.rej
 
 .PHONY: all install uninstall clean extraclean
+
+include kunit/select.mk

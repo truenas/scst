@@ -1,4 +1,11 @@
 /*
+ * The existing GPL notice does not name a version; do not invent an only/or-
+ * later version grant. Defer SPDX conversion pending provenance/maintainer
+ * resolution; this exception covers only the missing tag in this exact existing
+ * source.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
+/*
  *  Copyright (C) 2004 - 2005 FUJITA Tomonori <tomof@acm.org>
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
  *  Copyright (C) 2007 - 2018 Western Digital Corporation
@@ -37,15 +44,17 @@ int iscsi_adm_request_listen(void)
 
 	memset(&addr, 0, sizeof(addr));
 	addr.sun_family = AF_LOCAL;
-	memcpy((char *) &addr.sun_path + 1, ISCSI_ADM_NAMESPACE,
-		strlen(ISCSI_ADM_NAMESPACE));
+	memcpy((char *)&addr.sun_path + 1, ISCSI_ADM_NAMESPACE,
+	       strlen(ISCSI_ADM_NAMESPACE));
 
-	if ((err = bind(fd, (struct sockaddr *) &addr, sizeof(addr))) < 0) {
+	err = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+	if (err < 0) {
 		close(fd);
 		return err;
 	}
 
-	if ((err = listen(fd, 32)) < 0) {
+	err = listen(fd, 32);
+	if (err < 0) {
 		close(fd);
 		return err;
 	}
@@ -54,12 +63,12 @@ int iscsi_adm_request_listen(void)
 }
 
 static void iscsi_adm_request_exec(struct iscsi_adm_req *req, struct iscsi_adm_rsp *rsp,
-				void **rsp_data, size_t *rsp_data_sz)
+				   void **rsp_data, size_t *rsp_data_sz)
 {
 	int err = 0;
 
 	log_debug(1, "request %u, tid %u, sid 0x%" PRIx64 ", cid %u",
-		req->rcmnd, req->tid, req->sid, req->cid);
+		  req->rcmnd, req->tid, req->sid, req->cid);
 
 	switch (req->rcmnd) {
 	case C_TRGT_NEW:
@@ -71,7 +80,7 @@ static void iscsi_adm_request_exec(struct iscsi_adm_req *req, struct iscsi_adm_r
 	case C_TRGT_UPDATE:
 		if (req->u.trgt.type & (1 << key_session))
 			err = config_params_set(req->tid, req->sid,
-					      key_session,
+						key_session,
 					      req->u.trgt.session_partial,
 					      req->u.trgt.session_params);
 
@@ -80,12 +89,12 @@ static void iscsi_adm_request_exec(struct iscsi_adm_req *req, struct iscsi_adm_r
 
 		if (req->u.trgt.type & (1 << key_target))
 			err = config_params_set(req->tid, req->sid, key_target,
-					      req->u.trgt.target_partial,
+						req->u.trgt.target_partial,
 					      req->u.trgt.target_params);
 		break;
 	case C_TRGT_SHOW:
 		err = config_params_get(req->tid, req->sid, key_target,
-				    req->u.trgt.target_params);
+					req->u.trgt.target_params);
 		break;
 
 	case C_SESS_NEW:
@@ -94,7 +103,7 @@ static void iscsi_adm_request_exec(struct iscsi_adm_req *req, struct iscsi_adm_r
 		break;
 	case C_SESS_SHOW:
 		err = config_params_get(req->tid, req->sid, key_session,
-				    req->u.trgt.session_params);
+					req->u.trgt.session_params);
 		break;
 
 	case C_CONN_NEW:
@@ -110,12 +119,12 @@ static void iscsi_adm_request_exec(struct iscsi_adm_req *req, struct iscsi_adm_r
 
 	case C_ACCT_NEW:
 		err = config_account_add(req->tid, req->u.acnt.auth_dir,
-					req->u.acnt.u.user.name,
+					 req->u.acnt.u.user.name,
 					req->u.acnt.u.user.pass, NULL, 0);
 		break;
 	case C_ACCT_DEL:
 		err = config_account_del(req->tid, req->u.acnt.auth_dir,
-					req->u.acnt.u.user.name, 0);
+					 req->u.acnt.u.user.name, 0);
 		break;
 	case C_ACCT_LIST:
 		*rsp_data = malloc(req->u.acnt.u.list.alloc_len);
@@ -128,7 +137,7 @@ static void iscsi_adm_request_exec(struct iscsi_adm_req *req, struct iscsi_adm_r
 		memset(*rsp_data, 0x0, *rsp_data_sz);
 
 		err = config_account_list(req->tid, req->u.acnt.auth_dir,
-					 &req->u.acnt.u.list.count,
+					  &req->u.acnt.u.list.count,
 					 &req->u.acnt.u.list.overflow,
 					 *rsp_data, *rsp_data_sz);
 		break;
@@ -136,7 +145,7 @@ static void iscsi_adm_request_exec(struct iscsi_adm_req *req, struct iscsi_adm_r
 		break;
 	case C_ACCT_SHOW:
 		err = config_account_query(req->tid, req->u.acnt.auth_dir,
-					  req->u.acnt.u.user.name,
+					   req->u.acnt.u.user.name,
 					  req->u.acnt.u.user.pass);
 		break;
 	default:
@@ -161,7 +170,8 @@ int iscsi_adm_request_handle(int accept_fd)
 
 	memset(&rsp, 0, sizeof(rsp));
 	len = sizeof(addr);
-	if ((fd = accept(accept_fd, (struct sockaddr *) &addr, &len)) < 0) {
+	fd = accept(accept_fd, (struct sockaddr *)&addr, &len);
+	if (fd < 0) {
 		if (errno == EINTR)
 			err = -EINTR;
 		else
@@ -171,7 +181,8 @@ int iscsi_adm_request_handle(int accept_fd)
 	}
 
 	len = sizeof(cred);
-	if ((err = getsockopt(fd, SOL_SOCKET, SO_PEERCRED, (void *) &cred, &len)) < 0) {
+	err = getsockopt(fd, SOL_SOCKET, SO_PEERCRED, (void *)&cred, &len);
+	if (err < 0) {
 		rsp.err = -EPERM;
 		goto send;
 	}
@@ -181,7 +192,8 @@ int iscsi_adm_request_handle(int accept_fd)
 		goto send;
 	}
 
-	if ((err = read(fd, &req, sizeof(req))) != sizeof(req)) {
+	err = read(fd, &req, sizeof(req));
+	if (err != sizeof(req)) {
 		if (err >= 0)
 			err = -EIO;
 		goto out;

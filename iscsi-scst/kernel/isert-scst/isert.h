@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR Linux-OpenIB */
 /*
  * This file is part of iser target kernel module.
  *
@@ -68,6 +69,7 @@ struct isert_listener_dev {
 	struct cdev cdev;
 	dev_t devno;
 	wait_queue_head_t waitqueue;
+	/* Protects the new/current connection lists and listener portal slots. */
 	struct mutex conn_lock;
 	struct list_head new_conn_list;
 	struct list_head curr_conn_list;
@@ -99,6 +101,7 @@ struct isert_conn_dev {
 	struct iscsi_conn *conn;
 	unsigned int idx;
 	int occupied;
+	/* Protects login request/response PDU ownership. */
 	spinlock_t pdu_lock;
 	struct iscsi_cmnd *login_req;
 	struct iscsi_cmnd *login_rsp;
@@ -107,7 +110,7 @@ struct isert_conn_dev {
 	char *read_buf;
 	size_t write_len;
 	char *write_buf;
-	void *sg_virt;
+	u8 *sg_virt;
 	struct page *pages[DIV_ROUND_UP(ISER_MAX_LOGIN_RDSL, PAGE_SIZE)];
 	enum isert_conn_dev_state state;
 	int is_discovery;

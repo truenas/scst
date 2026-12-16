@@ -1,3 +1,10 @@
+/*
+ * The file has no complete file-specific license grant; do not infer one solely
+ * from adjacent sources. Defer SPDX conversion pending provenance/maintainer
+ * resolution; this exception covers only the missing tag in this exact existing
+ * source.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
 #include <linux/spinlock.h>
 #include "iscsi_trace_flag.h"
 #ifdef INSIDE_KERNEL_TREE
@@ -38,7 +45,7 @@ struct iscsit_transport *iscsit_get_transport(enum iscsit_transport_type type)
 
 int iscsit_reg_transport(struct iscsit_transport *t)
 {
-	struct iscsit_transport *tmp;
+	const struct iscsit_transport *tmp;
 	int ret = 0;
 
 	INIT_LIST_HEAD(&t->transport_list_entry);

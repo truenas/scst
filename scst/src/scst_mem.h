@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  *  scst_mem.h
  *
@@ -15,6 +16,7 @@
  *  GNU General Public License for more details.
  */
 
+#include <linux/kref.h>
 #include <linux/scatterlist.h>
 #include <linux/workqueue.h>
 
@@ -64,17 +66,24 @@ struct sgv_pool_cache_acc {
 /*
  * SGV pool allocation functions
  */
+/*
+ * The declaration continues through the conditional Grsecurity no_const
+ * attribute and its semicolon. A blank line after the closing brace would split
+ * one declaration.
+ */
+/* checkpatch-suppress-begin LINE_SPACING ; See the contract above. */
 struct sgv_pool_alloc_fns {
 	struct page *(*alloc_pages_fn)(struct scatterlist *sg, gfp_t gfp_mask,
-		void *priv);
+				       void *priv);
 	void (*free_pages_fn)(struct scatterlist *sg, int sg_count,
-		void *priv);
+			      void *priv);
 }
 #ifdef CONSTIFY_PLUGIN
 /* Avoid that the Grsecurity gcc constify_plugin constifies this structure. */
 __attribute__((no_const))
 #endif
 ;
+/* checkpatch-suppress-end LINE_SPACING */
 
 /*
  * SGV pool
@@ -113,7 +122,7 @@ struct sgv_pool {
 	atomic_t big_alloc, big_pages, big_merged;
 	atomic_t other_alloc, other_pages, other_merged;
 
-	atomic_t sgv_pool_ref;
+	struct kref sgv_pool_ref;
 
 	int max_caches;
 
@@ -133,14 +142,8 @@ struct sgv_pool {
 
 extern bool scst_force_global_sgv_pool;
 
-static inline struct scatterlist *sgv_pool_sg(struct sgv_pool_obj *obj)
-{
-	return obj->sg_entries;
-}
-
 int __init scst_sgv_pools_init(unsigned long mem_hwmark, unsigned long mem_lwmark);
 void scst_sgv_pools_deinit(void);
-
 
 void scst_sgv_pool_use_norm(struct scst_tgt_dev *tgt_dev);
 void scst_sgv_pool_use_norm_clust(struct scst_tgt_dev *tgt_dev);

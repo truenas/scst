@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR Linux-OpenIB
 /*
  * Copyright (c) 2006 - 2009 Mellanox Technology Inc.  All rights reserved.
  * Copyright (C) 2008 - 2018 Bart Van Assche <bvanassche@acm.org>.
@@ -59,14 +60,17 @@
 
 /* Name of this kernel module. */
 #define DRV_NAME		"ib_srpt"
+/*
+ * The release updater and SRPT build recipes extract the first quoted version
+ * fragment; the separate literal suffix is part of that tooling contract.
+ */
+/* checkpatch-suppress STRING_FRAGMENTS ; See the contract above. */
 #define DRV_VERSION		"3.11.0-pre" "#" __stringify(OFED_FLAVOR)
 #define DRV_RELDATE		"29 December 2025"
 #if defined(CONFIG_SCST_DEBUG) || defined(CONFIG_SCST_TRACING)
 /* Flags to be used in SCST debug tracing statements. */
 #define DEFAULT_SRPT_TRACE_FLAGS (TRACE_OUT_OF_MEM | TRACE_MINOR \
 				  | TRACE_MGMT | TRACE_SPECIAL)
-/* Name of the entry that will be created under /proc/scsi_tgt/ib_srpt. */
-#define SRPT_PROC_TRACE_LEVEL_NAME	"trace_level"
 #endif
 
 #define DEFAULT_SRPT_ID_STRING	"SCST SRP target"
@@ -146,7 +150,7 @@ static struct ib_client srpt_client;
 static struct scst_tgt_template srpt_template;
 static struct workqueue_struct *srpt_wq;
 static struct net *srpt_net_ns;
-static struct rdma_cm_id *rdma_cm_id;
+static struct rdma_cm_id *srpt_listen_id;
 
 static void srpt_unmap_sg_to_ib_sge(struct srpt_rdma_ch *ch,
 				    struct srpt_send_ioctx *ioctx);
@@ -577,12 +581,14 @@ static void srpt_mad_send_handler(struct ib_mad_agent *mad_agent,
  * @send_buf: Not used.
  * @mad_wc: Work completion reporting that a MAD has been received.
  */
+/* checkpatch-suppress-begin PARENTHESIS_ALIGNMENT ; Conditional MAD callback parameters. */
 static void srpt_mad_recv_handler(struct ib_mad_agent *mad_agent,
 #ifdef MAD_HANDLER_TAKES_SEND_BUF
 				  struct ib_mad_send_buf *send_buf,
 #endif
 				  struct ib_mad_recv_wc *mad_wc)
 {
+/* checkpatch-suppress-end PARENTHESIS_ALIGNMENT */
 	struct srpt_port *sport = (struct srpt_port *)mad_agent->context;
 	struct ib_ah *ah;
 	struct ib_mad_send_buf *rsp;
@@ -721,9 +727,15 @@ static int srpt_refresh_port(struct srpt_port *sport)
 #endif
 							 );
 		if (IS_ERR(sport->mad_agent)) {
+			/*
+			 * Keep numeric error output on supported kernels without the %pe
+			 * formatter.
+			 */
+			/* coccinelle-suppress-begin ptr_err_to_pe ; See the contract above. */
 			pr_err("%s-%d: MAD agent registration failed (%ld). Note: this is expected if SR-IOV is enabled.\n",
 			       dev_name(&sport->sdev->device->dev), sport->port,
 			       PTR_ERR(sport->mad_agent));
+			/* coccinelle-suppress-end ptr_err_to_pe */
 			sport->mad_agent = NULL;
 		}
 	}
@@ -753,11 +765,11 @@ static void srpt_unregister_mad_agent(struct srpt_device *sdev)
 	struct ib_port_modify port_modify = {
 		.clr_port_cap_mask = IB_PORT_DEVICE_MGMT_SUP,
 	};
-	struct srpt_port *sport;
 	int i;
 
 	for (i = 1; i <= sdev->device->phys_port_cnt; i++) {
-		sport = &sdev->port[i - 1];
+		struct srpt_port *sport = &sdev->port[i - 1];
+
 		WARN_ON(sport->port != i);
 		if (ib_modify_port(sdev->device, i, 0, &port_modify) < 0)
 			pr_err("disabling MAD processing failed.\n");
@@ -945,7 +957,12 @@ static int srpt_post_recv(struct srpt_device *sdev, struct srpt_rdma_ch *ch,
 {
 	struct ib_sge list;
 	struct ib_recv_wr wr;
-	BAD_WR_MODIFIER struct ib_recv_wr *bad_wr;
+	/*
+	 * BAD_WR_MODIFIER is const or empty, selected by the RDMA conftest. This
+	 * is a pointer declaration, not multiplication.
+	 */
+	/* checkpatch-suppress SPACING ; See the contract above. */
+	struct ib_recv_wr BAD_WR_MODIFIER *bad_wr;
 
 	BUG_ON(!sdev);
 	wr.wr_id = encode_wr_id(SRPT_RECV, ioctx->ioctx.index);
@@ -982,6 +999,12 @@ static int srpt_post_send(struct srpt_rdma_ch *ch,
 {
 	struct ib_sge list;
 	struct ib_send_wr wr;
+	/*
+	 * BAD_WR_MODIFIER is const or empty, selected by the RDMA conftest. This
+	 * line is part of the consecutive local declarations, not the first
+	 * statement.
+	 */
+	/* checkpatch-suppress LINE_SPACING ; See the contract above. */
 	BAD_WR_MODIFIER struct ib_send_wr *bad_wr;
 	struct srpt_device *sdev = ch->sport->sdev;
 	int ret;
@@ -1124,7 +1147,7 @@ static int srpt_get_desc_tbl(struct srpt_recv_ioctx *recv_ioctx,
 		return 0;
 	} else if (fmt == SRP_DATA_DESC_INDIRECT) {
 		struct srp_indirect_buf *idb = srpt_get_desc_buf(srp_cmd);
-		struct srp_direct_buf *db;
+		const struct srp_direct_buf *db;
 
 		ioctx->n_rbuf = be32_to_cpu(idb->table_desc.len) / sizeof(*db);
 
@@ -1142,7 +1165,7 @@ static int srpt_get_desc_tbl(struct srpt_recv_ioctx *recv_ioctx,
 		if (ioctx->n_rbuf == 1) {
 			ioctx->rbufs = &ioctx->single_rbuf;
 		} else {
-			ioctx->rbufs = kmalloc_objs(*db, ioctx->n_rbuf,
+			ioctx->rbufs = kmalloc_objs(*ioctx->rbufs, ioctx->n_rbuf,
 						    GFP_ATOMIC);
 			if (!ioctx->rbufs) {
 				ioctx->n_rbuf = 0;
@@ -1156,9 +1179,9 @@ static int srpt_get_desc_tbl(struct srpt_recv_ioctx *recv_ioctx,
 		return 0;
 	} else if (fmt == SRP_DATA_DESC_IMM) {
 		struct srp_imm_buf *imm_buf = srpt_get_desc_buf(srp_cmd);
-		void *data = (void *)srp_cmd + imm_data_offset;
-		uint32_t len = be32_to_cpu(imm_buf->len);
-		uint32_t req_size = imm_data_offset + len;
+		void *data = (u8 *)srp_cmd + imm_data_offset;
+		u32 len = be32_to_cpu(imm_buf->len);
+		u32 req_size = imm_data_offset + len;
 
 		if (req_size > srp_max_req_size) {
 			pr_err("Immediate data (length %d + %d) exceeds request size %d\n",
@@ -1191,10 +1214,9 @@ static int srpt_get_desc_tbl(struct srpt_recv_ioctx *recv_ioctx,
 	} else if (fmt != 0) {
 		pr_err("Unsupported data format %d\n\n", fmt);
 		return -EINVAL;
-	} else {
-		*data_len = 0;
-		return 0;
 	}
+	*data_len = 0;
+	return 0;
 }
 
 /**
@@ -1466,7 +1488,7 @@ static void srpt_handle_send_err_comp(struct srpt_rdma_ch *ch, u64 wr_id,
 {
 	u32 index = idx_from_wr_id(wr_id);
 	struct srpt_send_ioctx *ioctx = ch->ioctx_ring[index];
-	struct scst_cmd *cmd = &ioctx->cmd;
+	const struct scst_cmd *cmd = &ioctx->cmd;
 	enum srpt_command_state state = ioctx->state;
 	int wr_avail_delta = 1;
 
@@ -1510,7 +1532,7 @@ static void srpt_handle_send_comp(struct srpt_rdma_ch *ch,
 				  struct srpt_send_ioctx *ioctx,
 				  enum scst_exec_context context)
 {
-	struct scst_cmd *cmd = &ioctx->cmd;
+	const struct scst_cmd *cmd = &ioctx->cmd;
 	int wr_avail_delta = 1;
 
 	switch (srpt_set_cmd_state(ioctx, SRPT_STATE_DONE)) {
@@ -1623,14 +1645,14 @@ static void srpt_handle_rdma_err_comp(struct srpt_rdma_ch *ch,
  * section 6.9 in the SRP r16a document for the format of an SRP_RSP
  * response. See also SPC-2 for more information about sense data.
  */
-static int srpt_build_cmd_rsp(struct srpt_rdma_ch *ch,
+static int srpt_build_cmd_rsp(const struct srpt_rdma_ch *ch,
 			      struct srpt_send_ioctx *ioctx, u64 tag,
 			      int status, const u8 *sense_data,
 			      int sense_data_len)
 {
 	struct scst_cmd *cmd = &ioctx->cmd;
 	struct srp_rsp *srp_rsp;
-	int resid, max_sense_len;
+	int resid;
 
 	/*
 	 * The lowest bit of all SAM-3 status codes is zero (see also
@@ -1651,14 +1673,14 @@ static int srpt_build_cmd_rsp(struct srpt_rdma_ch *ch,
 		if (scst_cmd_get_data_direction(cmd) & SCST_DATA_READ) {
 			if (resid > 0)
 				srp_rsp->flags |= SRP_RSP_FLAG_DIUNDER;
-			else if (resid < 0)
+			else
 				srp_rsp->flags |= SRP_RSP_FLAG_DIOVER;
 			srp_rsp->data_in_res_cnt = cpu_to_be32(abs(resid));
 		}
 		if (scst_cmd_get_data_direction(cmd) & SCST_DATA_WRITE) {
 			if (resid > 0)
 				srp_rsp->flags |= SRP_RSP_FLAG_DOUNDER;
-			else if (resid < 0)
+			else
 				srp_rsp->flags |= SRP_RSP_FLAG_DOOVER;
 			srp_rsp->data_out_res_cnt = cpu_to_be32(abs(resid));
 		}
@@ -1667,6 +1689,8 @@ static int srpt_build_cmd_rsp(struct srpt_rdma_ch *ch,
 	if (!scst_sense_valid(sense_data)) {
 		sense_data_len = 0;
 	} else {
+		int max_sense_len;
+
 		BUILD_BUG_ON(sizeof(*srp_rsp) >= MIN_MAX_RSP_SIZE);
 		max_sense_len = ch->max_ti_iu_len - sizeof(*srp_rsp);
 		if (sense_data_len > max_sense_len) {
@@ -1742,7 +1766,8 @@ static int srpt_handle_cmd(struct srpt_rdma_ch *ch,
 
 	BUG_ON(!send_ioctx);
 
-	srp_cmd = recv_ioctx->ioctx.buf + recv_ioctx->ioctx.offset;
+	srp_cmd = (struct srp_cmd *)((u8 *)recv_ioctx->ioctx.buf +
+				   recv_ioctx->ioctx.offset);
 
 	cmd = &send_ioctx->cmd;
 	ret = scst_rx_cmd_prealloced(cmd, ch->sess, (u8 *)&srp_cmd->lun,
@@ -1823,7 +1848,8 @@ static void srpt_handle_tsk_mgmt(struct srpt_rdma_ch *ch,
 
 	srpt_set_cmd_state(send_ioctx, SRPT_STATE_MGMT);
 
-	srp_tsk = recv_ioctx->ioctx.buf + recv_ioctx->ioctx.offset;
+	srp_tsk = (struct srp_tsk_mgmt *)((u8 *)recv_ioctx->ioctx.buf +
+					recv_ioctx->ioctx.offset);
 
 	pr_debug("recv_tsk_mgmt= %d for task_tag= %lld using tag= %lld ch= %p sess= %p\n",
 		 srp_tsk->tsk_mgmt_func, srp_tsk->task_tag, srp_tsk->tag,
@@ -1902,7 +1928,7 @@ srpt_handle_new_iu(struct srpt_rdma_ch *ch,
 		   enum scst_exec_context context)
 {
 	struct srpt_send_ioctx *send_ioctx = NULL;
-	struct srp_cmd *srp_cmd;
+	const struct srp_cmd *srp_cmd;
 	u8 opcode;
 
 	BUG_ON(!ch);
@@ -1916,7 +1942,8 @@ srpt_handle_new_iu(struct srpt_rdma_ch *ch,
 				   recv_ioctx->ioctx.offset + srp_max_req_size,
 				   DMA_FROM_DEVICE);
 
-	srp_cmd = recv_ioctx->ioctx.buf + recv_ioctx->ioctx.offset;
+	srp_cmd = (struct srp_cmd *)((u8 *)recv_ioctx->ioctx.buf +
+				   recv_ioctx->ioctx.offset);
 	opcode = srp_cmd->opcode;
 	if (opcode == SRP_CMD || opcode == SRP_TSK_MGMT) {
 		send_ioctx = srpt_get_send_ioctx(ch);
@@ -2036,7 +2063,7 @@ static void srpt_process_send_completion(struct ib_cq *cq,
 					 struct srpt_rdma_ch *ch,
 					 struct ib_wc *wc)
 {
-	uint32_t index;
+	u32 index;
 	enum srpt_opcode opcode;
 
 	index = idx_from_wr_id(wc->wr_id);
@@ -2068,10 +2095,10 @@ static void srpt_process_send_completion(struct ib_cq *cq,
 			pr_info("RDMA t %d for idx %u failed with status %d.%s\n",
 				opcode, index, wc->status,
 				wc->status == IB_WC_RETRY_EXC_ERR ?
-				" If this has not been triggered by a cable pull, please consider to increase the subnet timeout parameter on the IB switch." :
-				wc->status == IB_WC_WR_FLUSH_ERR ?
-				" If this has not been triggered by a cable pull, please check the involved IB HCA's and cables." :
-				"");
+				" If this has not been triggered by a cable pull, please consider to increase the subnet timeout parameter on the IB switch."
+				: wc->status == IB_WC_WR_FLUSH_ERR ?
+				" If this has not been triggered by a cable pull, please check the involved IB HCA's and cables."
+				: "");
 			srpt_handle_rdma_err_comp(ch, ch->ioctx_ring[index],
 						  opcode, srpt_xmt_rsp_context);
 		} else if (opcode == SRPT_RDMA_ZEROLENGTH_WRITE) {
@@ -2135,7 +2162,7 @@ static void srpt_completion(struct ib_cq *cq, void *ctx)
 {
 	struct srpt_rdma_ch *ch = ctx;
 
-	queue_work_on(raw_smp_processor_id(), srpt_wq, &ch->compl);
+	queue_work_on(raw_smp_processor_id(), srpt_wq, &ch->completion);
 }
 
 static void srpt_free_ch(struct kref *kref)
@@ -2157,7 +2184,7 @@ static void srpt_unreg_ch(struct srpt_rdma_ch *ch)
 	struct srpt_device *sdev = sport->sdev;
 
 	WARN_ON_ONCE(ch->state != CH_DISCONNECTED);
-	flush_work(&ch->compl);
+	flush_work(&ch->completion);
 
 	srpt_free_ioctx_ring((struct srpt_ioctx **)ch->ioctx_recv_ring,
 			     sdev, ch->rq_size,
@@ -2179,7 +2206,7 @@ static void srpt_unreg_ch(struct srpt_rdma_ch *ch)
 	 */
 	mutex_lock(&sport->mutex);
 	list_del_rcu(&ch->list);
-	wake_up(&sport->ch_releaseQ);
+	wake_up(&sport->ch_release_waitq);
 	mutex_unlock(&sport->mutex);
 
 	kref_put(&ch->kref, srpt_free_ch);
@@ -2189,6 +2216,11 @@ static void srpt_unreg_ch(struct srpt_rdma_ch *ch)
  * Called by scst_unregister_session() after the last command associated with
  * a session has finished.
  */
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=sess */
 static void srpt_unreg_sess(struct scst_session *sess)
 {
 	srpt_unreg_ch(scst_sess_get_tgt_priv(sess));
@@ -2204,7 +2236,7 @@ static void srpt_unregister_ch(struct srpt_rdma_ch *ch)
 
 static void srpt_do_compl_work(struct work_struct *work)
 {
-	struct srpt_rdma_ch *ch = container_of(work, typeof(*ch), compl);
+	struct srpt_rdma_ch *ch = container_of(work, typeof(*ch), completion);
 	enum { poll_budget = 256 };
 	int n;
 
@@ -2488,9 +2520,14 @@ out:
 /*
  * srpt_is_target_enabled - Report whether a target is enabled.
  */
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_tgt */
 static bool srpt_is_target_enabled(struct scst_tgt *scst_tgt)
 {
-	struct srpt_port *sport = scst_tgt_get_tgt_priv(scst_tgt);
+	const struct srpt_port *sport = scst_tgt_get_tgt_priv(scst_tgt);
 
 	return sport && sport->enabled;
 }
@@ -2523,6 +2560,8 @@ static u16 srpt_next_comp_vector(struct srpt_port *sport)
  * @req: SRP login request.
  * @src_addr: GID (IB/CM) or IP address (RDMA/CM) of the port that submitted
  * the login request.
+ *
+ * Exactly one of ib_cm_id and rdma_cm_id must be provided.
  *
  * Ownership of the cm_id is transferred to the target session if this
  * function returns zero. Otherwise the caller remains the owner of cm_id.
@@ -2621,9 +2660,9 @@ static int srpt_cm_req_recv(struct srpt_device *const sdev,
 	ch->rq_size = min(MAX_SRPT_RQ_SIZE, scst_get_max_lun_commands(NULL, 0));
 	spin_lock_init(&ch->spinlock);
 	ch->state = CH_CONNECTING;
-	INIT_WORK(&ch->compl, srpt_do_compl_work);
+	INIT_WORK(&ch->completion, srpt_do_compl_work);
 	INIT_LIST_HEAD(&ch->cmd_wait_list);
-	ch->max_rsp_size = max_t(uint32_t, srp_max_rsp_size, MIN_MAX_RSP_SIZE);
+	ch->max_rsp_size = max_t(u32, srp_max_rsp_size, MIN_MAX_RSP_SIZE);
 
 	ch->rsp_buf_cache = kmem_cache_create("srpt-rsp-buf", ch->max_rsp_size,
 					      512, 0, NULL);
@@ -2646,7 +2685,7 @@ static int srpt_cm_req_recv(struct srpt_device *const sdev,
 		list_add_tail(&ch->ioctx_ring[i]->free_list, &ch->free_list);
 	}
 	if (!sdev->use_srq) {
-		u16 imm_data_offset = req->req_flags & SRP_IMMED_REQUESTED ?
+		u16 imm_data_offset = (req->req_flags & SRP_IMMED_REQUESTED) ?
 			be16_to_cpu(req->imm_data_offset) : 0;
 		u16 alignment_offset;
 		u32 req_sz;
@@ -2827,10 +2866,10 @@ free_rsp_cache:
 	kmem_cache_destroy(ch->rsp_buf_cache);
 
 free_ch:
-	if (rdma_cm_id)
-		rdma_cm_id->context = NULL;
-	else
+	if (ib_cm_id)
 		ib_cm_id->context = NULL;
+	else
+		rdma_cm_id->context = NULL;
 	kfree(ch);
 	ch = NULL;
 
@@ -2872,7 +2911,7 @@ out:
 
 static int srpt_ib_cm_req_recv(struct ib_cm_id *cm_id,
 			       const struct ib_cm_req_event_param *param,
-			       void *private_data)
+			       const void *private_data)
 {
 	char sgid[40];
 
@@ -2933,7 +2972,7 @@ static int srpt_rdma_cm_req_recv(struct rdma_cm_id *cm_id,
 	memcpy(req.target_port_id, req_rdma->target_port_id, 16);
 	req.imm_data_offset	= req_rdma->imm_data_offset;
 
-	inet_ntop(&cm_id->route.addr.src_addr, src_addr, sizeof(src_addr));
+	inet_ntop(&cm_id->route.addr.dst_addr, src_addr, sizeof(src_addr));
 
 	return srpt_cm_req_recv(sdev, NULL, cm_id, cm_id->port_num,
 				path_rec ? path_rec->pkey : 0, &req, src_addr);
@@ -2945,12 +2984,13 @@ static void srpt_cm_rej_recv(struct srpt_rdma_ch *ch,
 			     u8 private_data_len)
 {
 	char *priv = NULL;
-	int i;
 
 	if (private_data_len) {
 		priv = kmalloc(private_data_len * 3 + 1, GFP_KERNEL);
 
 		if (priv) {
+			int i;
+
 			for (i = 0; i < private_data_len; i++)
 				sprintf(priv + 3 * i, " %02x", private_data[i]);
 		}
@@ -2965,8 +3005,6 @@ static void srpt_check_timeout(struct srpt_rdma_ch *ch)
 {
 	struct ib_qp_attr attr;
 	struct ib_qp_init_attr iattr;
-	uint64_t T_tr_ns, max_compl_time_ms;
-	uint64_t T_tr_ms;
 
 	if (ib_query_qp(ch->qp, &attr, IB_QP_TIMEOUT, &iattr) < 0) {
 		pr_err("Querying QP attributes failed\n");
@@ -2980,6 +3018,9 @@ static void srpt_check_timeout(struct srpt_rdma_ch *ch)
 	 */
 	WARN_ON(attr.timeout >= (1 << 5));
 	if (attr.timeout) {
+		u64 T_tr_ns, max_compl_time_ms;
+		u64 T_tr_ms;
+
 		T_tr_ns = 1ULL << (12 + attr.timeout);
 		max_compl_time_ms = attr.retry_cnt * 4 * T_tr_ns;
 		do_div(max_compl_time_ms, 1000000);
@@ -3019,7 +3060,7 @@ static void srpt_cm_rtu_recv(struct srpt_rdma_ch *ch)
 
 	/*
 	 * Note: calling srpt_close_ch() if the transition to the LIVE state
-	 * fails is not necessary since that means that that function has
+	 * fails is not necessary since that means that the function has
 	 * already been invoked from another thread.
 	 */
 	if (!srpt_set_ch_state(ch, CH_LIVE))
@@ -3146,6 +3187,11 @@ static int srpt_map_sg_to_ib_sge(struct srpt_rdma_ch *ch,
 				 struct scst_cmd *cmd)
 {
 	struct srpt_device *sdev = ch->sport->sdev;
+	/*
+	 * Older ib_sg_dma_len/address implementations require a mutable RDMA device;
+	 * their current macro forms ignore this argument.
+	 */
+	/* cppcheck-suppress constVariablePointer symbolName=dev */
 	struct ib_device *dev __maybe_unused = sdev->device;
 	struct scatterlist *sg, *cur_sg;
 	int sg_cnt;
@@ -3158,9 +3204,10 @@ static int srpt_map_sg_to_ib_sge(struct srpt_rdma_ch *ch,
 	u32 rsize;
 	u32 tsize;
 	u32 dma_len;
+	u32 max_sge;
 	int count;
 	int i, j, k;
-	int max_sge, nsge;
+	int nsge;
 
 	max_sge = ch->max_send_sge;
 	dir = scst_cmd_get_data_direction(cmd);
@@ -3173,7 +3220,7 @@ static int srpt_map_sg_to_ib_sge(struct srpt_rdma_ch *ch,
 	if (dir == SCST_DATA_WRITE) {
 		scst_cmd_get_write_fields(cmd, &sg, &sg_cnt);
 		WARN_ON(!sg);
-		max_sge = min(max_sge, ch->sport->sdev->dev_attr.max_sge_rd);
+		max_sge = min_t(u32, max_sge, ch->sport->sdev->dev_attr.max_sge_rd);
 	} else {
 		sg = scst_cmd_get_sg(cmd);
 		sg_cnt = scst_cmd_get_sg_cnt(cmd);
@@ -3335,9 +3382,6 @@ free_mem:
 static void srpt_unmap_sg_to_ib_sge(struct srpt_rdma_ch *ch,
 				    struct srpt_send_ioctx *ioctx)
 {
-	struct scatterlist *sg;
-	scst_data_direction dir;
-
 	EXTRACHECKS_BUG_ON(!ch);
 	EXTRACHECKS_BUG_ON(!ioctx);
 
@@ -3352,6 +3396,9 @@ static void srpt_unmap_sg_to_ib_sge(struct srpt_rdma_ch *ch,
 	ioctx->n_rdma = 0;
 
 	if (ioctx->mapped_sg_count) {
+		struct scatterlist *sg;
+		scst_data_direction dir;
+
 		EXTRACHECKS_WARN_ON(ioctx
 				    != scst_cmd_get_tgt_priv(&ioctx->cmd));
 		sg = ioctx->sg;
@@ -3610,6 +3657,11 @@ static void srpt_pending_cmd_timeout(struct scst_cmd *cmd)
  * Called by the SCST core to transfer data from the initiator to the target
  * (SCST_DATA_WRITE). Must not block.
  */
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=cmd */
 static int srpt_rdy_to_xfer(struct scst_cmd *cmd)
 {
 	struct srpt_send_ioctx *ioctx = scst_cmd_get_tgt_priv(cmd);
@@ -3731,11 +3783,16 @@ out:
  *
  * Must not block.
  */
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=mcmnd */
 static void srpt_tsk_mgmt_done(struct scst_mgmt_cmd *mcmnd)
 {
 	struct srpt_rdma_ch *ch;
 	struct srpt_send_ioctx *ioctx;
-	int rsp_len;
+	int rsp_len, status;
 
 	ioctx = scst_mgmt_cmd_get_tgt_priv(mcmnd);
 	BUG_ON(!ioctx);
@@ -3752,8 +3809,9 @@ static void srpt_tsk_mgmt_done(struct scst_mgmt_cmd *mcmnd)
 	WARN_ON(ioctx->state == SRPT_STATE_DONE);
 
 	ioctx->req_lim_delta = srpt_inc_req_lim(ch);
+	status = scst_mgmt_cmd_get_status(mcmnd);
 	rsp_len = srpt_build_tskmgmt_rsp(ch, ioctx,
-					 scst_to_srp_tsk_mgmt_status(scst_mgmt_cmd_get_status(mcmnd)),
+					 scst_to_srp_tsk_mgmt_status(status),
 					 ioctx->tsk_mgmt.tag);
 	/*
 	 * Note: the srpt_post_send() call below sends the task management
@@ -3773,14 +3831,19 @@ static void srpt_tsk_mgmt_done(struct scst_mgmt_cmd *mcmnd)
  *
  * See also SPC-3, section 7.5.4.5, TransportID for initiator ports using SRP.
  */
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=sess */
 static int srpt_get_initiator_port_transport_id(struct scst_tgt *tgt, struct scst_session *sess,
-						uint8_t **transport_id)
+						u8 **transport_id)
 {
-	struct srpt_rdma_ch *ch;
+	const struct srpt_rdma_ch *ch;
 	struct spc_rdma_transport_id {
-		uint8_t protocol_identifier;
-		uint8_t reserved[7];
-		uint8_t i_port_id[16];
+		u8 protocol_identifier;
+		u8 reserved[7];
+		u8 i_port_id[16];
 	};
 	struct spc_rdma_transport_id *tr_id;
 	int res = SCSI_TRANSPORTID_PROTOCOLID_SRP;
@@ -3803,7 +3866,7 @@ static int srpt_get_initiator_port_transport_id(struct scst_tgt *tgt, struct scs
 	memcpy(tr_id->i_port_id, ch->nexus->i_port_id,
 	       sizeof(tr_id->i_port_id));
 
-	*transport_id = (uint8_t *)tr_id;
+	*transport_id = (u8 *)tr_id;
 
 out:
 	return res;
@@ -3814,6 +3877,11 @@ out:
  *
  * Called by the SCST core. May be called in IRQ context.
  */
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=cmd */
 static void srpt_on_free_cmd(struct scst_cmd *cmd)
 {
 	struct srpt_send_ioctx *ioctx;
@@ -3829,6 +3897,11 @@ static void srpt_refresh_port_work(struct work_struct *work)
 	srpt_refresh_port(sport);
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=sess */
 static int srpt_close_session(struct scst_session *sess)
 {
 	struct srpt_rdma_ch *ch = scst_sess_get_tgt_priv(sess);
@@ -3872,7 +3945,7 @@ static int srpt_release_sport(struct srpt_port *sport)
 	__srpt_close_all_ch(sport);
 	mutex_unlock(&sport->mutex);
 
-	while (wait_event_timeout(sport->ch_releaseQ,
+	while (wait_event_timeout(sport->ch_release_waitq,
 				  srpt_ch_list_empty(sport), 5 * HZ) <= 0) {
 		pr_info("%s: waiting for session unregistration ...\n",
 			sport->scst_tgt->tgt_name);
@@ -3924,7 +3997,12 @@ static int srpt_release(struct scst_tgt *scst_tgt)
  * This function is called from scst_pres.c, the code that implements
  * persistent reservation support.
  */
-static uint16_t srpt_get_scsi_transport_version(struct scst_tgt *scst_tgt)
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_tgt */
+static u16 srpt_get_scsi_transport_version(struct scst_tgt *scst_tgt)
 {
 	return 0x0940; /* SRP */
 }
@@ -3932,7 +4010,7 @@ static uint16_t srpt_get_scsi_transport_version(struct scst_tgt *scst_tgt)
 static ssize_t show_comp_v_mask(struct kobject *kobj,
 				struct kobj_attribute *attr, char *buf)
 {
-	struct scst_tgt *scst_tgt = container_of(kobj, struct scst_tgt,
+	const struct scst_tgt *scst_tgt = container_of(kobj, struct scst_tgt,
 						 tgt_kobj);
 	struct srpt_port *sport = scst_tgt_get_tgt_priv(scst_tgt);
 	int res = -E_TGT_PRIV_NOT_YET_SET;
@@ -3955,7 +4033,7 @@ static ssize_t store_comp_v_mask(struct kobject *kobj,
 				 struct kobj_attribute *attr, const char *buf,
 				 size_t count)
 {
-	struct scst_tgt *scst_tgt = container_of(kobj, struct scst_tgt,
+	const struct scst_tgt *scst_tgt = container_of(kobj, struct scst_tgt,
 						 tgt_kobj);
 	struct srpt_port *sport = scst_tgt_get_tgt_priv(scst_tgt);
 	struct srpt_device *sdev;
@@ -3993,7 +4071,7 @@ static struct kobj_attribute srpt_show_comp_v_mask_attr =
 static ssize_t srpt_show_device(struct kobject *kobj,
 				struct kobj_attribute *attr, char *buf)
 {
-	struct scst_tgt *scst_tgt = container_of(kobj, struct scst_tgt,
+	const struct scst_tgt *scst_tgt = container_of(kobj, struct scst_tgt,
 						 tgt_kobj);
 	struct srpt_port *sport = scst_tgt_get_tgt_priv(scst_tgt);
 	struct srpt_device *sdev;
@@ -4019,7 +4097,7 @@ static struct kobj_attribute srpt_device_attr =
 static ssize_t srpt_show_link_layer(struct kobject *kobj,
 				    struct kobj_attribute *attr, char *buf)
 {
-	struct scst_tgt *scst_tgt = container_of(kobj, struct scst_tgt,
+	const struct scst_tgt *scst_tgt = container_of(kobj, struct scst_tgt,
 						 tgt_kobj);
 	struct srpt_port *sport = scst_tgt_get_tgt_priv(scst_tgt);
 	const char *lln = "Unknown";
@@ -4050,7 +4128,7 @@ static struct kobj_attribute srpt_link_layer_attr =
 
 static ssize_t show_port_id(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	struct scst_tgt *scst_tgt = container_of(kobj, struct scst_tgt, tgt_kobj);
+	const struct scst_tgt *scst_tgt = container_of(kobj, struct scst_tgt, tgt_kobj);
 	struct srpt_port *sport = scst_tgt_get_tgt_priv(scst_tgt);
 	ssize_t res = -E_TGT_PRIV_NOT_YET_SET;
 
@@ -4073,7 +4151,7 @@ out:
 static ssize_t store_port_id(struct kobject *kobj, struct kobj_attribute *attr,
 			     const char *buf, size_t count)
 {
-	struct scst_tgt *scst_tgt = container_of(kobj, struct scst_tgt,
+	const struct scst_tgt *scst_tgt = container_of(kobj, struct scst_tgt,
 						 tgt_kobj);
 	struct srpt_port *sport = scst_tgt_get_tgt_priv(scst_tgt);
 	const char *end;
@@ -4105,7 +4183,7 @@ static struct kobj_attribute srpt_port_id_attr =
 static ssize_t show_login_info(struct kobject *kobj,
 			       struct kobj_attribute *attr, char *buf)
 {
-	struct scst_tgt *scst_tgt = container_of(kobj, struct scst_tgt,
+	const struct scst_tgt *scst_tgt = container_of(kobj, struct scst_tgt,
 						 tgt_kobj);
 	struct srpt_port *sport = scst_tgt_get_tgt_priv(scst_tgt);
 	ssize_t res = -E_TGT_PRIV_NOT_YET_SET;
@@ -4145,7 +4223,7 @@ static const struct attribute *srpt_tgt_attrs[] = {
 static ssize_t show_req_lim(struct kobject *kobj,
 			    struct kobj_attribute *attr, char *buf)
 {
-	struct scst_session *sess;
+	const struct scst_session *sess;
 	struct srpt_rdma_ch *ch;
 
 	sess = container_of(kobj, struct scst_session, sess_kobj);
@@ -4159,7 +4237,7 @@ static ssize_t show_req_lim(struct kobject *kobj,
 static ssize_t show_req_lim_delta(struct kobject *kobj,
 				  struct kobj_attribute *attr, char *buf)
 {
-	struct scst_session *sess;
+	const struct scst_session *sess;
 	struct srpt_rdma_ch *ch;
 
 	sess = container_of(kobj, struct scst_session, sess_kobj);
@@ -4173,8 +4251,8 @@ static ssize_t show_req_lim_delta(struct kobject *kobj,
 static ssize_t show_ch_state(struct kobject *kobj, struct kobj_attribute *attr,
 			     char *buf)
 {
-	struct scst_session *sess;
-	struct srpt_rdma_ch *ch;
+	const struct scst_session *sess;
+	const struct srpt_rdma_ch *ch;
 
 	sess = container_of(kobj, struct scst_session, sess_kobj);
 	ch = scst_sess_get_tgt_priv(sess);
@@ -4187,7 +4265,7 @@ static ssize_t show_ch_state(struct kobject *kobj, struct kobj_attribute *attr,
 static ssize_t show_comp_vector(struct kobject *kobj,
 				struct kobj_attribute *attr, char *buf)
 {
-	struct scst_session *sess;
+	const struct scst_session *sess;
 	struct srpt_rdma_ch *ch;
 
 	sess = container_of(kobj, struct scst_session, sess_kobj);
@@ -4238,12 +4316,12 @@ static struct scst_tgt_template srpt_template = {
 };
 
 /* Note: the caller must have zero-initialized *@sport. */
-static void srpt_init_sport(struct srpt_port *sport, struct ib_device *ib_dev)
+static void srpt_init_sport(struct srpt_port *sport, const struct ib_device *ib_dev)
 {
 	int i;
 
 	INIT_LIST_HEAD(&sport->nexus_list);
-	init_waitqueue_head(&sport->ch_releaseQ);
+	init_waitqueue_head(&sport->ch_release_waitq);
 	mutex_init(&sport->mutex);
 	strscpy(sport->port_id, DEFAULT_SRPT_ID_STRING,
 		sizeof(sport->port_id));
@@ -4293,6 +4371,10 @@ static int srpt_add_one(struct ib_device *device)
 	sdev->mr = ib_get_dma_mr(sdev->pd, IB_ACCESS_LOCAL_WRITE);
 	if (IS_ERR(sdev->mr)) {
 		ret = PTR_ERR(sdev->mr);
+		/*
+		 * Keep numeric error output on supported kernels without the %pe formatter.
+		 */
+		/* coccinelle-suppress ptr_err_to_pe ; See the contract above. */
 		pr_err("ib_get_dma_mr() failed: %ld\n", PTR_ERR(sdev->mr));
 		goto err_pd;
 	}
@@ -4316,8 +4398,14 @@ static int srpt_add_one(struct ib_device *device)
 		ERR_PTR(-EOPNOTSUPP);
 	if (IS_ERR(sdev->srq)) {
 		if (use_srq)
+			/*
+			 * Keep numeric error output on supported kernels without the %pe
+			 * formatter.
+			 */
+			/* coccinelle-suppress-begin ptr_err_to_pe ; See the contract above. */
 			pr_debug("ib_create_srq() failed: %ld\n",
 				 PTR_ERR(sdev->srq));
+			/* coccinelle-suppress-end ptr_err_to_pe */
 
 		/* SRQ disabled or not supported. */
 		sdev->use_srq = false;
@@ -4589,15 +4677,15 @@ static int __init srpt_init_module(void)
 		struct sockaddr_in addr;
 
 #if !RDMA_CREATE_ID_TAKES_NET_ARG
-		rdma_cm_id = rdma_create_id(srpt_rdma_cm_handler, NULL,
-					    RDMA_PS_TCP, IB_QPT_RC);
+		srpt_listen_id = rdma_create_id(srpt_rdma_cm_handler, NULL,
+						RDMA_PS_TCP, IB_QPT_RC);
 #else
-		rdma_cm_id = rdma_create_id(srpt_net_ns, srpt_rdma_cm_handler,
-					    NULL, RDMA_PS_TCP, IB_QPT_RC);
+		srpt_listen_id = rdma_create_id(srpt_net_ns, srpt_rdma_cm_handler,
+						NULL, RDMA_PS_TCP, IB_QPT_RC);
 #endif
-		if (IS_ERR(rdma_cm_id)) {
-			ret = PTR_ERR(rdma_cm_id);
-			rdma_cm_id = NULL;
+		if (IS_ERR(srpt_listen_id)) {
+			ret = PTR_ERR(srpt_listen_id);
+			srpt_listen_id = NULL;
 			pr_err("RDMA/CM ID creation failed\n");
 			goto drop_ns;
 		}
@@ -4606,14 +4694,14 @@ static int __init srpt_init_module(void)
 		memset(&addr, 0, sizeof(addr));
 		addr.sin_family = AF_INET;
 		addr.sin_port = cpu_to_be16(rdma_cm_port);
-		ret = rdma_bind_addr(rdma_cm_id, (void *)&addr);
+		ret = rdma_bind_addr(srpt_listen_id, (void *)&addr);
 		if (ret) {
 			pr_err("Binding RDMA/CM ID to port %u failed\n",
 			       rdma_cm_port);
 			goto destroy_id;
 		}
 
-		ret = rdma_listen(rdma_cm_id, 128);
+		ret = rdma_listen(srpt_listen_id, 128);
 		if (ret) {
 			pr_err("rdma_listen() failed\n");
 			goto destroy_id;
@@ -4623,8 +4711,8 @@ static int __init srpt_init_module(void)
 	return 0;
 
 destroy_id:
-	if (rdma_cm_id)
-		rdma_destroy_id(rdma_cm_id);
+	if (srpt_listen_id)
+		rdma_destroy_id(srpt_listen_id);
 
 drop_ns:
 #if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
@@ -4647,8 +4735,8 @@ out:
 
 static void __exit srpt_cleanup_module(void)
 {
-	if (rdma_cm_id)
-		rdma_destroy_id(rdma_cm_id);
+	if (srpt_listen_id)
+		rdma_destroy_id(srpt_listen_id);
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
 	kobj_ns_drop(KOBJ_NS_TYPE_NET, srpt_net_ns);

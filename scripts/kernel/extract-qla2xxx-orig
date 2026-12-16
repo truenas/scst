@@ -1,0 +1,34 @@
+#!/bin/bash
+
+# Run from the newer QLogic source directory; caches stay in the caller's cwd.
+# shellcheck source=./kernel-functions
+source "$(dirname "$0")/kernel-functions" || exit $?
+
+#########################
+# Argument verification #
+#########################
+
+full_kver="$1"
+
+if [ "${full_kver}" = "" ]; then
+  echo "Error: missing kernel version argument."
+  exit 1
+fi
+
+krel=${full_kver/^*}
+
+mkdir -p qla2xxx-orig
+cd qla2xxx-orig || exit $?
+download_and_extract_kernel_tree "${full_kver}" || exit $?
+
+touch "linux-${krel}"/drivers/scsi/qla2xxx/*
+rm -rf "${krel}"
+mkdir -p "${krel}/include/trace/events"
+
+mv "linux-${krel}"/drivers/scsi/qla2xxx/* "${krel}"
+if [ -e "linux-${krel}"/include/trace/events/qla.h ]; then
+    touch "linux-${krel}"/include/trace/events/qla.h
+    mv "linux-${krel}"/include/trace/events/qla.h "${krel}/include/trace/events"
+fi
+rm -rf "linux-${krel}"
+cd ..

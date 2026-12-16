@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  Copyright (C) 2002 - 2003 Ardis Technologies <roman@ardistech.com>
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
@@ -34,7 +35,7 @@ struct connection *conn_alloc(void)
 	int i;
 
 	conn = malloc(sizeof(*conn));
-	if (conn == NULL)
+	if (!conn)
 		goto out;
 
 	memset(conn, 0, sizeof(*conn));
@@ -59,24 +60,27 @@ void conn_free(struct connection *conn)
 	if (conn->auth_method == AUTH_CHAP)
 		free(conn->auth.chap.challenge);
 	free(conn);
-	return;
 }
 
 void conn_pass_to_kern(struct connection *conn, int fd)
 {
 	int err;
 
+	/*
+	 * This is the standard inttypes.h integer-format macro, whose portable
+	 * spelling is defined by the C library.
+	 */
+	/* checkpatch-suppress-symbol CAMELCASE symbolName=PRIx64 ; See the contract above. */
 	log_debug(1, "fd %d, cid %u, stat_sn %u, exp_stat_sn %u sid %" PRIx64,
-		fd, conn->cid, conn->stat_sn, conn->exp_stat_sn, conn->sid.id64);
+		  fd, conn->cid, conn->stat_sn, conn->exp_stat_sn, conn->sid.id64);
 
 	err = kernel_conn_create(conn->tid, conn->sess->sid.id64, conn->cid,
-			      conn->stat_sn, conn->exp_stat_sn, fd);
+				 conn->stat_sn, conn->exp_stat_sn, fd);
 
 	if (err == 0)
 		conn->passed_to_kern = 1;
 
 	/* We don't need to return err, because we are going to close conn anyway */
-	return;
 }
 
 void conn_read_pdu(struct connection *conn)
@@ -84,7 +88,6 @@ void conn_read_pdu(struct connection *conn)
 	conn->iostate = IOSTATE_READ_BHS;
 	conn->buffer = (void *)&conn->req.bhs;
 	conn->rwsize = BHS_SIZE;
-	return;
 }
 
 void conn_write_pdu(struct connection *conn)
@@ -93,7 +96,6 @@ void conn_write_pdu(struct connection *conn)
 	memset(&conn->rsp, 0, sizeof(conn->rsp));
 	conn->buffer = (void *)&conn->rsp.bhs;
 	conn->rwsize = BHS_SIZE;
-	return;
 }
 
 void conn_free_rsp_buf_list(struct connection *conn)
@@ -107,7 +109,6 @@ void conn_free_rsp_buf_list(struct connection *conn)
 
 	conn->rsp.datasize = 0;
 	conn->rsp.data = NULL;
-	return;
 }
 
 void conn_free_pdu(struct connection *conn)
@@ -122,5 +123,4 @@ void conn_free_pdu(struct connection *conn)
 		conn->rsp.ahs = NULL;
 	}
 	conn_free_rsp_buf_list(conn);
-	return;
 }

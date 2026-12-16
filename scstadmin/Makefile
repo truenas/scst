@@ -151,7 +151,7 @@ test:
 dist-gzip:
 	name=$(shell basename $$PWD) &&					\
 	mkdir $${name}-$(VERSION) &&					\
-	{ ../scripts/list-source-files | tar -T- -cf- |			\
+	{ ../scripts/source/list-source-files | tar -T- -cf- |			\
 	  tar -C $${name}-$(VERSION) -xf-; } &&				\
 	rm -f $${name}-$(VERSION).tar.bz2 &&				\
 	tar -cjf $${name}-$(VERSION).tar.bz2 $${name}-$(VERSION) &&	\
@@ -181,6 +181,6 @@ extraclean:
 	cd $(SCSTADMIN_DIR) && $(MAKE) $@
 
 release-archive:
-	../scripts/generate-release-archive scstadmin "$$(sed -n 's/^my \$$Version[[:blank:]]*=[[:blank:]]*'"'"'SCST Configurator v\([^'"'"']*\)'"'"'.*/\1/p' scstadmin.sysfs/scstadmin)"
+	../scripts/release/generate-release-archive scstadmin "$$(sed -n 's/^my \$$Version[[:blank:]]*=[[:blank:]]*'"'"'SCST Configurator v\([^'"'"']*\)'"'"'.*/\1/p' scstadmin.sysfs/scstadmin)"
 
 .PHONY: all install uninstall perl-module clean distclean extraclean

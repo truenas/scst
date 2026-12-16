@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  chap.c - support for (mutual) CHAP authentication.
  *
@@ -78,7 +79,7 @@ static inline int decode_hex_digit(char c)
 
 static void decode_hex_string(char *hex_string, u8 *intnum, int intlen)
 {
-	char *ptr;
+	const char *ptr;
 	int j;
 
 	j = strlen(hex_string);
@@ -107,20 +108,19 @@ static u8 decode_base64_digit(char base64)
 	default:
 		if ((base64 >= 'A') && (base64 <= 'Z'))
 			return base64 - 'A';
-		else if ((base64 >= 'a') && (base64 <= 'z'))
+		if ((base64 >= 'a') && (base64 <= 'z'))
 			return 26 + (base64 - 'a');
-		else if ((base64 >= '0') && (base64 <= '9'))
+		if ((base64 >= '0') && (base64 <= '9'))
 			return 52 + (base64 - '0');
-		else
-			//XXX This return value should be unsigned; and anyway
-			//XXX in case of a bad character in the string, our
-			//XXX caller (sometimes) checks for 65, not 255 or -1
-			return -1;
+		//XXX This return value should be unsigned; and anyway
+		//XXX in case of a bad character in the string, our
+		//XXX caller (sometimes) checks for 65, not 255 or -1
+		return -1;
 	}
 }
 
 /* Base64 decoding, taken from UNH-iSCSI "Base64StringToInteger()" */
-static void decode_base64_string(char *string, u8 *intnum, int int_len)
+static void decode_base64_string(const char *string, u8 *intnum, int int_len)
 {
 	int len;
 	int count;
@@ -128,7 +128,7 @@ static void decode_base64_string(char *string, u8 *intnum, int int_len)
 	u8 num[4];
 	int octets;
 
-	if ((string == NULL) || (intnum == NULL))
+	if (!string || !intnum)
 		return;
 	len = strlen(string);
 	if (len == 0)
@@ -142,7 +142,7 @@ static void decode_base64_string(char *string, u8 *intnum, int int_len)
 		num[1] = decode_base64_digit(string[count + 1]);
 		num[2] = decode_base64_digit(string[count + 2]);
 		num[3] = decode_base64_digit(string[count + 3]);
-		if ((num[0] == 65) || (num[1] == 65) || (num[2] == 65) || (num[3] == 65))
+		if (num[0] == 65 || num[1] == 65 || num[2] == 65 || num[3] == 65)
 			return;
 		count += 4;
 		octets =
@@ -158,7 +158,7 @@ static void decode_base64_string(char *string, u8 *intnum, int int_len)
 	num[3] = decode_base64_digit(string[count + 3]);
 	//XXX Check for the special "bad character in string" value here like above?
 	//XXX Also check the string for missing/incorrect padding?
-	if ((num[0] == 64) || (num[1] == 64))
+	if (num[0] == 64 || num[1] == 64)
 		return;
 	if (num[2] == 64) {
 		if (num[3] != 64)
@@ -176,7 +176,7 @@ static void decode_base64_string(char *string, u8 *intnum, int int_len)
 	}
 }
 
-static inline void encode_hex_string(u8 *intnum, long length, char *string)
+static inline void encode_hex_string(const u8 *intnum, long length, char *string)
 {
 	int i;
 	char *strptr;
@@ -187,9 +187,9 @@ static inline void encode_hex_string(u8 *intnum, long length, char *string)
 }
 
 /* Base64 encoding, taken from UNH iSCSI "IntegerToBase64String()" */
-static void encode_base64_string(u8 *intnum, long length, char *string)
+static void encode_base64_string(const u8 *intnum, long length, char *string)
 {
-	int count, octets, strptr, delta;
+	int count, strptr, delta;
 	static const char base64code[] = { 'A', 'B', 'C', 'D', 'E', 'F', 'G',
 					   'H', 'I', 'J', 'K', 'L', 'M', 'N',
 					   'O', 'P', 'Q', 'R', 'S', 'T', 'U',
@@ -201,14 +201,15 @@ static void encode_base64_string(u8 *intnum, long length, char *string)
 					   '4', '5', '6', '7', '8', '9', '+',
 					   '/', '=' };
 
-	if ((!intnum) || (!string) || (!length))
+	if (!intnum || !string || !length)
 		return;
 
 	count = 0;
-	octets = 0;
 	strptr = 0;
 
 	while ((delta = (length - count)) > 2) {
+		int octets;
+
 		octets = (intnum[count] << 16) | (intnum[count + 1] << 8) | intnum[count + 2];
 		string[strptr] = base64code[(octets & 0xfc0000) >> 18];
 		string[strptr + 1] = base64code[(octets & 0x03f000) >> 12];
@@ -225,7 +226,8 @@ static void encode_base64_string(u8 *intnum, long length, char *string)
 		strptr += 4;
 	} else if (delta == 2) {
 		string[strptr] = base64code[(intnum[count] & 0xfc) >> 2];
-		string[strptr + 1] = base64code[((intnum[count] & 0x03) << 4) | ((intnum[count + 1] & 0xf0) >> 4)];
+		string[strptr + 1] = base64code[((intnum[count] & 0x03) << 4) |
+					      ((intnum[count + 1] & 0xf0) >> 4)];
 		string[strptr + 2] = base64code[(intnum[count + 1] & 0x0f) << 2];
 		string[strptr + 3] = base64code[64];
 		strptr += 4;
@@ -233,7 +235,7 @@ static void encode_base64_string(u8 *intnum, long length, char *string)
 	string[strptr] = '\0';
 }
 
-static inline int chap_check_encoding_format(char *encoded)
+static inline int chap_check_encoding_format(const char *encoded)
 {
 	int encoding_fmt;
 
@@ -252,7 +254,7 @@ static inline int chap_check_encoding_format(char *encoded)
 	return encoding_fmt;
 }
 
-static int chap_alloc_decode_buffer(char *encoded, u8 **decode_buf, int encoding_fmt)
+static int chap_alloc_decode_buffer(const char *encoded, u8 **decode_buf, int encoding_fmt)
 {
 	int i;
 	int decode_len = 0;
@@ -260,9 +262,9 @@ static int chap_alloc_decode_buffer(char *encoded, u8 **decode_buf, int encoding
 	i = strlen(encoded);
 	i -= 2;
 
-	if (encoding_fmt == HEX_FORMAT)
+	if (encoding_fmt == HEX_FORMAT) {
 		decode_len = (i - 1) / 2 + 1;
-	else if (encoding_fmt == BASE64_FORMAT) {
+	} else if (encoding_fmt == BASE64_FORMAT) {
 		if (i % 4)
 			return CHAP_INITIATOR_ERROR;
 
@@ -287,29 +289,29 @@ static int chap_decode_string(char *encoded, u8 *decode_buf, int buf_len, int en
 {
 	if (encoding_fmt == HEX_FORMAT) {
 		if ((strlen(encoded) - 2) > (2 * buf_len)) {
-			log_error("%s(%d) BUG? "
-				  " buf[%d] !sufficient to decode string[%d]",
-				  __func__, __LINE__, buf_len, (int) strlen(encoded));
+			log_error("%s(%d) BUG?  buf[%d] !sufficient to decode string[%d]",
+				  __func__, __LINE__, buf_len, (int)strlen(encoded));
 			return CHAP_TARGET_ERROR;
 		}
 		decode_hex_string(encoded + 2, decode_buf, buf_len);
 
 	} else if (encoding_fmt == BASE64_FORMAT) {
 		if ((strlen(encoded) - 2) > ((buf_len - 1) / 3 + 1) * 4) {
-			log_error("%s(%d) BUG? "
-				  " buf[%d] !sufficient to decode string[%d]",
-				  __func__, __LINE__, buf_len, (int) strlen(encoded));
+			log_error("%s(%d) BUG?  buf[%d] !sufficient to decode string[%d]",
+				  __func__, __LINE__, buf_len, (int)strlen(encoded));
 			return CHAP_TARGET_ERROR;
 		}
 		decode_base64_string(encoded + 2, decode_buf, buf_len);
 
-	} else
+	} else {
 		return CHAP_INITIATOR_ERROR;
+	}
 
 	return 0;
 }
 
-static inline void chap_encode_string(u8 *intnum, int buf_len, char *encode_buf, int encoding_fmt)
+static inline void chap_encode_string(const u8 *intnum, int buf_len, char *encode_buf,
+				      int encoding_fmt)
 {
 	encode_buf[0] = '0';
 	if (encoding_fmt == HEX_FORMAT) {
@@ -322,7 +324,7 @@ static inline void chap_encode_string(u8 *intnum, int buf_len, char *encode_buf,
 }
 
 static inline void chap_calc_digest_md5(char chap_id, const char *secret, int secret_len,
-	const u8 *challenge, int challenge_len, u8 *digest)
+					const u8 *challenge, int challenge_len, u8 *digest)
 {
 	struct md5_ctx ctx;
 
@@ -334,7 +336,7 @@ static inline void chap_calc_digest_md5(char chap_id, const char *secret, int se
 }
 
 static inline void chap_calc_digest_sha1(char chap_id, const char *secret, int secret_len,
-	const u8 *challenge, int challenge_len, u8 *digest)
+					 const u8 *challenge, int challenge_len, u8 *digest)
 {
 	struct sha1_ctx ctx;
 
@@ -411,17 +413,33 @@ chap_calc_digest_sha3_256(char chap_id, const char *secret, int secret_len,
  * To generate challenge for CHAP, use stronger random number generator as
  * opposed to simple rand().
  */
-static int chap_rand(void)
+static int chap_rand(unsigned int *value)
 {
-	int fd;
-	int r;
+	unsigned char *p = (unsigned char *)value;
+	size_t left = sizeof(*value);
+	int fd, err = 0;
 
 	fd = open("/dev/urandom", O_RDONLY);
-	assert(fd != -1);
-	if (read(fd, &r, sizeof(r)) < sizeof(r)) {
+	if (fd < 0)
+		return -errno;
+	while (left) {
+		ssize_t count = read(fd, p, left);
+
+		if (count < 0) {
+			if (errno == EINTR)
+				continue;
+			err = -errno;
+			break;
+		}
+		if (count == 0) {
+			err = -EIO;
+			break;
+		}
+		p += count;
+		left -= count;
 	}
 	close(fd);
-	return r;
+	return err;
 }
 
 static int chap_initiator_auth_create_challenge(struct connection *conn)
@@ -429,6 +447,7 @@ static int chap_initiator_auth_create_challenge(struct connection *conn)
 	char *value, *p;
 	char text[CHAP_CHALLENGE_MAX * 2 + 8];
 	static int chap_id;
+	unsigned int random;
 	int i;
 
 	value = text_key_find(conn, "CHAP_A");
@@ -452,7 +471,6 @@ static int chap_initiator_auth_create_challenge(struct connection *conn)
 			conn->auth_state = CHAP_AUTH_STATE_CHALLENGE;
 			break;
 		}
-
 	}
 	if (!p)
 		return CHAP_INITIATOR_ERROR;
@@ -467,17 +485,31 @@ static int chap_initiator_auth_create_challenge(struct connection *conn)
 	 * wise, or should we rather always use the max. allowed length of
 	 * 1024 for the (unencoded) challenge?
 	 */
-	conn->auth.chap.challenge_size = (chap_rand() % (CHAP_CHALLENGE_MAX / 2)) + CHAP_CHALLENGE_MAX / 2;
+	if (chap_rand(&random) < 0)
+		return CHAP_TARGET_ERROR;
+	/*
+	 * chap_rand returns a negative errno on open or read failure, and succeeds only
+	 * after filling the entire value.
+	 * clang-suppress core.UndefinedBinaryOperatorResult: The left operand of '%' is
+	 * a garbage value
+	 */
+	conn->auth.chap.challenge_size = random % (CHAP_CHALLENGE_MAX / 2) + CHAP_CHALLENGE_MAX / 2;
 
 	conn->auth.chap.challenge = malloc(conn->auth.chap.challenge_size);
 	if (!conn->auth.chap.challenge)
 		return CHAP_TARGET_ERROR;
 
 	p = text;
-	strcpy(p, "0x");
+	memcpy(p, "0x", sizeof("0x"));
 	p += 2;
 	for (i = 0; i < conn->auth.chap.challenge_size; i++) {
-		conn->auth.chap.challenge[i] = chap_rand();
+		if (chap_rand(&random) < 0) {
+			free(conn->auth.chap.challenge);
+			conn->auth.chap.challenge = NULL;
+			conn->auth.chap.challenge_size = 0;
+			return CHAP_TARGET_ERROR;
+		}
+		conn->auth.chap.challenge[i] = random;
 		sprintf(p, "%.2hhx", conn->auth.chap.challenge[i]);
 		p += 2;
 	}
@@ -500,7 +532,8 @@ static int chap_initiator_auth_check_response(struct connection *conn)
 		goto out;
 	}
 
-	if (!(value = text_key_find(conn, "CHAP_N"))) {
+	value = text_key_find(conn, "CHAP_N");
+	if (!value) {
 		retval = CHAP_INITIATOR_ERROR;
 		goto out;
 	}
@@ -517,12 +550,14 @@ static int chap_initiator_auth_check_response(struct connection *conn)
 		goto out;
 	}
 
-	if (!(value = text_key_find(conn, "CHAP_R"))) {
+	value = text_key_find(conn, "CHAP_R");
+	if (!value) {
 		retval = CHAP_INITIATOR_ERROR;
 		goto out;
 	}
 
-	if ((encoding_format = chap_check_encoding_format(value)) < 0) {
+	encoding_format = chap_check_encoding_format(value);
+	if (encoding_format < 0) {
 		retval = CHAP_INITIATOR_ERROR;
 		goto out;
 	}
@@ -534,6 +569,7 @@ static int chap_initiator_auth_check_response(struct connection *conn)
 	case CHAP_DIGEST_ALG_SHA1:
 		digest_len = CHAP_SHA1_DIGEST_LEN;
 		break;
+	/* NOLINTNEXTLINE(bugprone-branch-clone) SHA-256 and SHA3-256 have equal digest lengths. */
 	case CHAP_DIGEST_ALG_SHA256:
 		digest_len = CHAP_SHA256_DIGEST_LEN;
 		break;
@@ -619,11 +655,12 @@ static int chap_target_auth_create_response(struct connection *conn)
 	char chap_id, *value, *response = NULL;
 	u8 *challenge = NULL, *digest = NULL;
 	int encoding_format, response_len;
-	struct iscsi_attr *user;
+	const struct iscsi_attr *user;
 	int challenge_len = 0, digest_len = 0, retval = 0;
 	int res;
 
-	if (!(value = text_key_find(conn, "CHAP_I"))) {
+	value = text_key_find(conn, "CHAP_I");
+	if (!value) {
 		/* Initiator doesn't want target auth!? */
 		conn->state = STATE_SECURITY_DONE;
 		retval = 0;
@@ -632,21 +669,23 @@ static int chap_target_auth_create_response(struct connection *conn)
 	chap_id = strtol(value, &value, 10);
 
 	user = account_get_first(conn->tid, ISCSI_USER_DIR_OUTGOING);
-	if (user == NULL) {
+	if (!user) {
 		log_warning("CHAP target auth.: no outgoing credentials configured%s",
 			    conn->tid ? "." : " for discovery.");
 		retval = CHAP_AUTH_ERROR;
 		goto out;
 	}
 
-	if (!(value = text_key_find(conn, "CHAP_C"))) {
+	value = text_key_find(conn, "CHAP_C");
+	if (!value) {
 		log_warning("CHAP target auth.: got no challenge from initiator %s",
 			    conn->initiator);
 		retval = CHAP_INITIATOR_ERROR;
 		goto out;
 	}
 
-	if ((encoding_format = chap_check_encoding_format(value)) < 0) {
+	encoding_format = chap_check_encoding_format(value);
+	if (encoding_format < 0) {
 		retval = CHAP_INITIATOR_ERROR;
 		goto out;
 	}
@@ -672,6 +711,7 @@ static int chap_target_auth_create_response(struct connection *conn)
 	case CHAP_DIGEST_ALG_SHA1:
 		digest_len = CHAP_SHA1_DIGEST_LEN;
 		break;
+	/* NOLINTNEXTLINE(bugprone-branch-clone) SHA-256 and SHA3-256 have equal digest lengths. */
 	case CHAP_DIGEST_ALG_SHA256:
 		digest_len = CHAP_SHA256_DIGEST_LEN;
 		break;
@@ -722,11 +762,13 @@ static int chap_target_auth_create_response(struct connection *conn)
 	switch (conn->auth.chap.digest_alg) {
 	case CHAP_DIGEST_ALG_MD5:
 		chap_calc_digest_md5(chap_id, ISCSI_USER_PASS(user),
-			strlen(ISCSI_USER_PASS(user)), challenge, challenge_len, digest);
+				     strlen(ISCSI_USER_PASS(user)), challenge, challenge_len,
+				     digest);
 		break;
 	case CHAP_DIGEST_ALG_SHA1:
 		chap_calc_digest_sha1(chap_id, ISCSI_USER_PASS(user),
-			strlen(ISCSI_USER_PASS(user)), challenge, challenge_len, digest);
+				      strlen(ISCSI_USER_PASS(user)), challenge, challenge_len,
+				      digest);
 		break;
 	case CHAP_DIGEST_ALG_SHA256:
 		res = chap_calc_digest_sha256(chap_id, ISCSI_USER_PASS(user),
@@ -776,6 +818,12 @@ int cmnd_exec_auth_chap(struct connection *conn)
 		res = chap_initiator_auth_check_response(conn);
 		if (res < 0)
 			break;
+		/*
+		 * This userspace switch uses the compiler-recognized fallthrough
+		 * comment without requiring the kernel-only fallthrough macro or
+		 * a newer compiler attribute.
+		 */
+		/* checkpatch-suppress PREFER_FALLTHROUGH ; See the contract above. */
 		/* fall through */
 	case CHAP_AUTH_STATE_RESPONSE:
 		res = chap_target_auth_create_response(conn);

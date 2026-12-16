@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Userspace and shared ABI headers require portable fixed-width integer types.
+ */
+/* checkpatch-suppress-file PREFER_KERNEL_TYPES ; See the contract above. */
 /*
  *  Copyright (C) 2002 - 2003 Ardis Technologies <roman@ardistech.com>
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
@@ -41,6 +46,7 @@
 #include "iscsi_adm.h"
 
 static char *server_addresses[ADDR_MAX];
+static char *listen_address_list;
 uint16_t server_port = ISCSI_LISTEN_PORT;
 
 struct pollfd poll_array[POLL_MAX];
@@ -54,7 +60,7 @@ struct iscsi_init_params iscsi_init_params;
 
 static const char program_name[] = "iscsi-scstd";
 
-static struct option const long_options[] = {
+static const struct option long_options[] = {
 	{"config", required_argument, 0, 'c'},
 	{"foreground", no_argument, 0, 'f'},
 	{"debug", required_argument, 0, 'd'},
@@ -71,22 +77,19 @@ int init_report_pipe[2];
 
 static void usage(int status)
 {
-	if (status != 0)
+	if (status != 0) {
 		fprintf(stderr, "Try `%s --help' for more information.\n", program_name);
-	else {
+	} else {
 		printf("Usage: %s [OPTION]\n", program_name);
-		printf("\
-iSCSI target daemon.\n\
-  -c, --config=[path]     Execute in the config file.\n");
-		printf("\
-  -f, --foreground           make the program run in the foreground\n\
-  -d, --debug debuglevel     print debugging information\n\
-  -u, --uid=uid              run as uid, default is current user\n\
-  -g, --gid=gid              run as gid, default is current user group\n\
-  -a, --address=address ...  listen on specified space-separated list of local address instead of all\n\
-  -p, --port=port            listen on specified port instead of 3260\n\
-  -h, --help                 display this help and exit\n\
-");
+		printf("iSCSI target daemon.\n"
+		       "  -c, --config=[path]     Execute in the config file.\n");
+		printf("  -f, --foreground           make the program run in the foreground\n"
+		       "  -d, --debug debuglevel     print debugging information\n"
+		       "  -u, --uid=uid              run as uid, default is current user\n"
+		       "  -g, --gid=gid              run as gid, default is current user group\n"
+		       "  -a, --address=address ...  listen on specified space-separated list of local address instead of all\n"
+		       "  -p, --port=port            listen on specified port instead of 3260\n"
+		       "  -h, --help                 display this help and exit\n");
 	}
 	exit(1);
 }
@@ -103,7 +106,7 @@ static void create_listen_socket(struct pollfd *array)
 {
 	struct addrinfo hints, *res, *res0;
 	char servname[64];
-	int i, k, sock, opt, rc;
+	int i, k, opt;
 
 	memset(servname, 0, sizeof(servname));
 	snprintf(servname, sizeof(servname), "%d", server_port);
@@ -115,13 +118,15 @@ static void create_listen_socket(struct pollfd *array)
 	i = 0;
 	for (k = 0; k < ADDR_MAX; k++) {
 		char *server_address;
+		int rc;
 
 		server_address = server_addresses[k];
-		if (k > 0 && server_address == NULL)
+		if (k > 0 && !server_address)
 			break;
 
 		if (i == LISTEN_MAX) {
-			log_error("Cannot handle address %s! Too many were specified.", server_address);
+			log_error("Cannot handle address %s! Too many were specified.",
+				  server_address);
 			exit(1);
 		}
 
@@ -133,6 +138,8 @@ static void create_listen_socket(struct pollfd *array)
 		}
 
 		for (res = res0; res && i < LISTEN_MAX; res = res->ai_next) {
+			int sock;
+
 			sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
 			if (sock < 0) {
 				log_error("Unable to create server socket (%s) %d %d %d!",
@@ -149,7 +156,7 @@ static void create_listen_socket(struct pollfd *array)
 					    strerror(errno));
 			opt = 1;
 			if (res->ai_family == AF_INET6 &&
-				setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt))) {
+			    setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt))) {
 				log_error("Unable to restrict IPv6 socket (%s)", strerror(errno));
 				close(sock);
 				continue;
@@ -162,7 +169,8 @@ static void create_listen_socket(struct pollfd *array)
 			}
 
 			if (listen(sock, INCOMING_MAX)) {
-				log_error("Unable to listen to server socket (%s)!", strerror(errno));
+				log_error("Unable to listen to server socket (%s)!",
+					  strerror(errno));
 				close(sock);
 				continue;
 			}
@@ -240,10 +248,10 @@ static int uncork_transmit_iser(int fd)
 
 static void create_iser_listen_socket(struct pollfd *array)
 {
-	struct addrinfo hints, *res, *res0;
+	struct addrinfo hints, *res0;
+	const struct addrinfo *res;
 	char servname[64];
-	char *server_address;
-	int rc, i, k;
+	int i, k;
 	int iser_fd;
 	struct isert_addr_info info;
 
@@ -271,20 +279,24 @@ static void create_iser_listen_socket(struct pollfd *array)
 
 	i = 0;
 	for (k = 0; k < ADDR_MAX; k++) {
+		char *server_address;
+		int rc;
+
 		server_address = server_addresses[k];
 
-		if (k > 0 && server_address == NULL)
+		if (k > 0 && !server_address)
 			break;
 
 		if (i == ISERT_MAX_PORTALS) {
-			log_error("iSER: Cannot handle address %s! Too many were specified.", server_address);
+			log_error("iSER: Cannot handle address %s! Too many were specified.",
+				  server_address);
 			exit(1);
 		}
 
 		rc = getaddrinfo(server_address, servname, &hints, &res0);
 		if (rc != 0) {
 			log_error("iSER: Unable to get address info[%s] (%s)!",
-				server_address, get_error_str(rc));
+				  server_address, get_error_str(rc));
 			exit(1);
 		}
 
@@ -295,7 +307,7 @@ static void create_iser_listen_socket(struct pollfd *array)
 			rc = ioctl(iser_fd, SET_LISTEN_ADDR, &info);
 			if (rc != 0) {
 				log_error("iSER: Unable to set listen address (%s)!",
-					strerror(errno));
+					  strerror(errno));
 			}
 			++i;
 		}
@@ -319,7 +331,7 @@ static int iser_getsockname(int fd, struct sockaddr *name, socklen_t *namelen)
 	memcpy(name, &addr.addr, addr.addr_len);
 	*namelen = addr.addr_len;
 
-	return ret;
+	return 0;
 }
 
 static int iser_is_discovery(int fd)
@@ -344,7 +356,7 @@ static void iser_accept(int fd)
 	conn_fd = open(buff, O_RDWR);
 	if (conn_fd == -1) {
 		log_error("open(iser_connection) %s failed: %s\n",
-			buff, strerror(errno));
+			  buff, strerror(errno));
 		goto out;
 	}
 
@@ -356,12 +368,12 @@ static void iser_accept(int fd)
 	}
 
 	ret = getnameinfo((struct sockaddr *)&addr, sizeof(addr), target_portal,
-			 sizeof(target_portal), target_portal_port,
+			  sizeof(target_portal), target_portal_port,
 			 sizeof(target_portal_port),
 			 NI_NUMERICHOST | NI_NUMERICSERV);
 	if (ret != 0) {
 		log_error("Target portal getnameinfo() failed: %s!",
-			get_error_str(ret));
+			  get_error_str(ret));
 		goto out_close;
 	}
 
@@ -377,7 +389,7 @@ static void iser_accept(int fd)
 		goto out_close;
 
 	conn->target_portal = strdup(target_portal);
-	if (conn->target_portal == NULL) {
+	if (!conn->target_portal) {
 		log_error("Unable to duplicate target portal %s", target_portal);
 		goto out_free;
 	}
@@ -436,7 +448,8 @@ static void accept_connection(int listen)
 	char target_portal[ISCSI_PORTAL_LEN], target_portal_port[NI_MAXSERV];
 
 	namesize = sizeof(from);
-	if ((fd = accept(listen, &from.sa, &namesize)) < 0) {
+	fd = accept(listen, &from.sa, &namesize);
+	if (fd < 0) {
 		switch (errno) {
 		case EINTR:
 		case EAGAIN:
@@ -451,7 +464,7 @@ static void accept_connection(int listen)
 			break;
 		default:
 			log_error("accept(incoming_socket) failed: %s",
-				strerror(errno));
+				  strerror(errno));
 			exit(1);
 		}
 		goto out;
@@ -465,25 +478,25 @@ static void accept_connection(int listen)
 	}
 
 	rc = getnameinfo(&to.sa, sizeof(to), target_portal, sizeof(target_portal),
-		target_portal_port, sizeof(target_portal_port),
+			 target_portal_port, sizeof(target_portal_port),
 		NI_NUMERICHOST | NI_NUMERICSERV);
 	if (rc != 0) {
 		log_error("Target portal getnameinfo() failed: %s!",
-			get_error_str(rc));
+			  get_error_str(rc));
 		goto out_close;
 	}
 
 	rc = getnameinfo(&from.sa, sizeof(from), initiator_addr,
-		 sizeof(initiator_addr), initiator_port,
+			 sizeof(initiator_addr), initiator_port,
 		 sizeof(initiator_port), NI_NUMERICHOST | NI_NUMERICSERV);
 	if (rc != 0) {
 		log_error("Initiator getnameinfo() failed: %s!",
-			get_error_str(rc));
+			  get_error_str(rc));
 		goto out_close;
 	}
 
 	log_info("Connect from %s:%s to %s:%s", initiator_addr, initiator_port,
-		target_portal, target_portal_port);
+		 target_portal, target_portal_port);
 
 	if (conn_blocked) {
 		log_warning("Connection refused due to blocking\n");
@@ -495,7 +508,7 @@ static void accept_connection(int listen)
 		goto out_close;
 
 	conn->target_portal = strdup(target_portal);
-	if (conn->target_portal == NULL) {
+	if (!conn->target_portal) {
 		log_error("Unable to duplicate target portal %s", target_portal);
 		goto out_free;
 	}
@@ -540,17 +553,18 @@ again:
 	switch (conn->iostate) {
 	case IOSTATE_READ_BHS:
 	case IOSTATE_READ_AHS_DATA:
-	      read_again:
+read_again:
 		errno = 0;	/* for the log_debug() */
 		res = read(pollfd->fd, conn->buffer, conn->rwsize);
 		if (res <= 0) {
 			log_debug(1, "read(%u, %p, %u) returned %d, errno=%u",
-			      pollfd->fd, conn->buffer, conn->rwsize, res, errno);
+				  pollfd->fd, conn->buffer, conn->rwsize, res, errno);
 			if (res == 0 || (errno != EINTR && errno != EAGAIN)) {
 				conn->state = STATE_DROP;
 				goto out;
-			} else if (errno == EINTR)
+			} else if (errno == EINTR) {
 				goto read_again;
+			}
 			break;
 		}
 		conn->rwsize -= res;
@@ -567,9 +581,8 @@ again:
 					      conn->req.bhs.datalength[2]);
 			conn->rwsize = (conn->req.ahssize + conn->req.datasize + 3) & -4;
 			if (conn->rwsize > INCOMING_BUFSIZE) {
-				log_warning("Recv PDU with invalid size %d "
-					"(max: %d)", conn->rwsize,
-					INCOMING_BUFSIZE);
+				log_warning("Recv PDU with invalid size %d (max: %d)", conn->rwsize,
+					    INCOMING_BUFSIZE);
 				conn->state = STATE_DROP;
 				goto out;
 			}
@@ -587,6 +600,12 @@ again:
 				conn->req.data = conn->buffer + conn->req.ahssize;
 				goto read_again;
 			}
+			/*
+			 * This userspace switch uses the compiler-recognized
+			 * fallthrough comment without requiring the kernel-only
+			 * fallthrough macro or a newer compiler attribute.
+			 */
+			/* checkpatch-suppress PREFER_FALLTHROUGH ; See the contract above. */
 			/* fall-through */
 
 		case IOSTATE_READ_AHS_DATA:
@@ -608,17 +627,18 @@ again:
 	case IOSTATE_WRITE_BHS:
 	case IOSTATE_WRITE_AHS:
 	case IOSTATE_WRITE_DATA:
-	      write_again:
+write_again:
 		conn->cork_transmit(pollfd->fd);
 		res = write(pollfd->fd, conn->buffer, conn->rwsize);
 		if (res < 0) {
 			log_debug(1, "write(%u, %p, %u) returned %d, errno=%u",
-			      pollfd->fd, conn->buffer, conn->rwsize, res, errno);
+				  pollfd->fd, conn->buffer, conn->rwsize, res, errno);
 			if (errno != EINTR && errno != EAGAIN) {
 				conn->state = STATE_DROP;
 				goto out;
-			} else if (errno == EINTR)
+			} else if (errno == EINTR) {
 				goto write_again;
+			}
 			break;
 		}
 
@@ -635,6 +655,12 @@ again:
 				conn->rwsize = conn->rsp.ahssize;
 				goto write_again;
 			}
+			/*
+			 * This userspace switch uses the compiler-recognized
+			 * fallthrough comment without requiring the kernel-only
+			 * fallthrough macro or a newer compiler attribute.
+			 */
+			/* checkpatch-suppress PREFER_FALLTHROUGH ; See the contract above. */
 			/* fall-through */
 		case IOSTATE_WRITE_AHS:
 			if (conn->rsp.datasize) {
@@ -646,11 +672,17 @@ again:
 				o = conn->rwsize & 3;
 				if (o) {
 					for (o = 4 - o; o; o--)
-						*((u8 *) conn->buffer + conn->rwsize++) =
+						*((u8 *)conn->buffer + conn->rwsize++) =
 						    0;
 				}
 				goto write_again;
 			}
+			/*
+			 * This userspace switch uses the compiler-recognized
+			 * fallthrough comment without requiring the kernel-only
+			 * fallthrough macro or a newer compiler attribute.
+			 */
+			/* checkpatch-suppress PREFER_FALLTHROUGH ; See the contract above. */
 			/* fall-through */
 		case IOSTATE_WRITE_DATA:
 			conn->uncork_transmit(pollfd->fd);
@@ -679,7 +711,7 @@ again:
 		break;
 	default:
 		log_error("illegal iostate %d for port %d!\n", conn->iostate,
-			pollfd->fd);
+			  pollfd->fd);
 		exit(1);
 	}
 out:
@@ -725,28 +757,17 @@ static void event_loop(void)
 			if (errno == EINTR)
 				continue;
 			else if (errno == EINVAL)
-				log_error("%s: poll() failed with EINVAL. Should "
-					"you increase RLIMIT_NOFILE (ulimit -n)? "
-					"Or upgrade your kernel? Kernels below 2.6.19 "
-					"have a bug, which doesn't allow poll() "
-					"to work with >256 file descriptors. See "
-					"http://sourceforge.net/mailarchive/forum.php?"
-					"thread_name=9392A06CB0FDC847B3A530B3DC174E7B0"
-					"55F1EF3%40mse10be1.mse10.exchange.ms&forum_"
-					"name=scst-devel for more details. Alternatively, "
-					"you can decrease iscsi_scstd.c::INCOMING_MAX "
-					"constant to a lower value, e.g. 128, then "
-					"recompile and reinstall the user space part "
-					"of iSCSI-SCST.", __func__);
+				log_error("%s: poll() EINVAL; increase RLIMIT_NOFILE",
+					  __func__);
 			else
 				log_error("%s: poll() failed: %s", __func__,
-					strerror(errno));
+					  strerror(errno));
 			exit(1);
 		}
 
 		for (i = 0; i < LISTEN_MAX; i++) {
-			if (poll_array[POLL_LISTEN + i].revents
-			    && incoming_cnt < INCOMING_MAX)
+			if (poll_array[POLL_LISTEN + i].revents &&
+			    incoming_cnt < INCOMING_MAX)
 				accept_connection(poll_array[POLL_LISTEN + i].fd);
 		}
 
@@ -771,6 +792,7 @@ static void event_loop(void)
 		for (i = 0; i < INCOMING_MAX; i++) {
 			struct connection *conn = incoming[i];
 			struct pollfd *pollfd = &poll_array[POLL_INCOMING + i];
+			struct session *sess;
 
 			if (!conn || !pollfd->revents)
 				continue;
@@ -779,39 +801,38 @@ static void event_loop(void)
 
 			event_conn(conn, pollfd);
 
-			if ((conn->state == STATE_CLOSE) ||
-			    (conn->state == STATE_EXIT) ||
-			    (conn->state == STATE_DROP)) {
-				struct session *sess = conn->sess;
+			if (conn->state != STATE_CLOSE &&
+			    conn->state != STATE_EXIT &&
+			    conn->state != STATE_DROP)
+				continue;
 
-				log_debug(1, "closing conn %p state=0x%x fd=%u",
-					  conn, conn->state, pollfd->fd);
-				conn_free_pdu(conn);
-				close(pollfd->fd);
-				pollfd->fd = -1;
-				incoming[i] = NULL;
-				incoming_cnt--;
-				if (conn->state != STATE_CLOSE) {
-					if (conn->passed_to_kern) {
-						kernel_conn_destroy(conn->tid,
-							conn->sess->sid.id64,
-							conn->cid);
-					} else {
-						/*
-						 * Check if session could not be established,
-						 * but sessions count was already incremented
-						 */
-						if (!sess && conn->sessions_count_incremented)
-							conn->target->sessions_count--;
-						log_debug(1, "conn %p freed (sess %p, empty %d)",
-							conn, sess,
-							sess ? list_empty(&sess->conn_list) : -1);
-						conn_free(conn);
-						if (sess && list_empty(&sess->conn_list))
-							session_free(sess);
-					}
-				}
+			sess = conn->sess;
+			log_debug(1, "closing conn %p state=0x%x fd=%u",
+				  conn, conn->state, pollfd->fd);
+			conn_free_pdu(conn);
+			close(pollfd->fd);
+			pollfd->fd = -1;
+			incoming[i] = NULL;
+			incoming_cnt--;
+			if (conn->state == STATE_CLOSE)
+				continue;
+
+			if (conn->passed_to_kern) {
+				kernel_conn_destroy(conn->tid, conn->sess->sid.id64, conn->cid);
+				continue;
 			}
+
+			/*
+			 * The count may have been incremented before session
+			 * establishment failed.
+			 */
+			if (!sess && conn->sessions_count_incremented)
+				conn->target->sessions_count--;
+			log_debug(1, "conn %p freed (sess %p, empty %d)",
+				  conn, sess, sess ? list_empty(&sess->conn_list) : -1);
+			conn_free(conn);
+			if (sess && list_empty(&sess->conn_list))
+				session_free(sess);
 		}
 	}
 }
@@ -832,10 +853,10 @@ static void init_max_params(void)
 	/* QueuedCommands */
 	target_keys[key_queued_cmnds].local_def = min((int)target_keys[key_queued_cmnds].local_def,
 						      iscsi_init_params.max_queued_cmds);
-	target_keys[key_queued_cmnds].max = min((int)target_keys[key_queued_cmnds].max,
-						iscsi_init_params.max_queued_cmds);
-	target_keys[key_queued_cmnds].min = min((int)target_keys[key_queued_cmnds].min,
-						iscsi_init_params.max_queued_cmds);
+	target_keys[key_queued_cmnds].max = min_t(int, target_keys[key_queued_cmnds].max,
+						  iscsi_init_params.max_queued_cmds);
+	target_keys[key_queued_cmnds].min = min_t(int, target_keys[key_queued_cmnds].min,
+						  iscsi_init_params.max_queued_cmds);
 
 	/* MaxRecvDataSegmentLength */
 	session_keys[key_max_recv_data_length].local_def = iscsi_init_params.max_data_seg_len;
@@ -854,8 +875,6 @@ static void init_max_params(void)
 		min((int)session_keys[key_first_burst_length].local_def,
 		    iscsi_init_params.max_data_seg_len);
 	session_keys[key_first_burst_length].max = iscsi_init_params.max_data_seg_len;
-
-	return;
 }
 
 static void suspend_logins(int sig)
@@ -873,11 +892,10 @@ static void resume_logins(int sig)
 int main(int argc, char **argv)
 {
 	int ch, longindex;
-	char *config = NULL;
+	const char *config = NULL;
 	uid_t uid = 0;
 	gid_t gid = 0;
 	int err;
-
 
 	if (pipe(init_report_pipe) == -1) {
 		perror("pipe failed");
@@ -893,6 +911,7 @@ int main(int argc, char **argv)
 	 */
 	struct sigaction act = (struct sigaction) { .sa_handler = SIG_IGN };
 	int rc = sigaction(SIGPIPE, &act, NULL);
+
 	assert(rc == 0);
 
 	act = (struct sigaction) { .sa_handler = suspend_logins };
@@ -921,23 +940,29 @@ int main(int argc, char **argv)
 			gid = strtoul(optarg, NULL, 0);
 			break;
 		case 'a': {
-			char *server_address, *token;
+			char *token, *saveptr;
 			int i = 0;
 
-			server_address = strdup(optarg);
-			if (server_address == NULL) {
+			free(listen_address_list);
+			listen_address_list = strdup(optarg);
+			if (!listen_address_list) {
 				perror("strdup failed");
 				exit(-1);
 			}
 
-			token = strtok(server_address, " ");
+			memset(server_addresses, 0, sizeof(server_addresses));
+			token = strtok_r(listen_address_list, " ", &saveptr);
+			if (!token) {
+				fprintf(stderr, "Empty listen address list\n");
+				exit(EXIT_FAILURE);
+			}
 
 			while ((i < ADDR_MAX) && token) {
 				log_debug(0, "Address to listen: %s\n", token);
 				server_addresses[i] = token;
 
 				i++;
-				token = strtok(NULL, " ");
+				token = strtok_r(NULL, " ", &saveptr);
 			}
 
 			break;
@@ -958,27 +983,29 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if ((ctrl_fd = kernel_open()) < 0)
+	ctrl_fd = kernel_open();
+	if (ctrl_fd < 0)
 		exit(-1);
 
 	init_max_params();
 
-	if ((nl_fd = nl_open()) < 0) {
+	nl_fd = nl_open();
+	if (nl_fd < 0) {
 		perror("netlink open failed");
 		exit(-1);
-	};
+	}
 
 	err = kernel_attr_add(NULL, ISCSI_ISNS_SERVER_ATTR_NAME,
-			S_IRUSR|S_IRGRP|S_IROTH|S_IWUSR, 0);
+			      0644, 0);
 	if (err != 0)
 		exit(err);
 
 	err = kernel_attr_add(NULL, ISCSI_ENABLED_ATTR_NAME,
-			S_IRUSR|S_IRGRP|S_IROTH|S_IWUSR, 0);
+			      0644, 0);
 	if (err != 0)
 		exit(err);
 	err = kernel_attr_add(NULL, ISCSI_ISNS_ENTITY_ATTR_NAME,
-			S_IRUSR|S_IRGRP|S_IROTH|S_IWUSR, 0);
+			      0644, 0);
 	if (err != 0)
 		exit(err);
 	err = kernel_attr_add(NULL, ISCSI_LINK_LOCAL_ATTR_NAME, 0644, 0);
@@ -988,7 +1015,8 @@ int main(int argc, char **argv)
 	if (err != 0)
 		exit(err);
 
-	if ((ipc_fd = iscsi_adm_request_listen()) < 0) {
+	ipc_fd = iscsi_adm_request_listen();
+	if (ipc_fd < 0) {
 		perror("Opening AF_LOCAL socket failed");
 		exit(-1);
 	}
@@ -999,7 +1027,7 @@ int main(int argc, char **argv)
 		pid_t pid;
 		int fd;
 
-		fd = open("/run/iscsi-scstd.pid", O_WRONLY|O_CREAT, 0644);
+		fd = open("/run/iscsi-scstd.pid", O_WRONLY | O_CREAT, 0644);
 		if (fd < 0) {
 			log_error("unable to create pid file");
 			exit(1);

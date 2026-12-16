@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  Copyright (C) 2002 - 2003 Ardis Technologies <roman@ardistech.com>
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
@@ -32,7 +33,7 @@ int logins_suspended;
 
 static u32 ttt;
 
-static u32 get_next_ttt(struct connection *conn __attribute__((unused)))
+static u32 get_next_ttt(void)
 {
 	ttt += 1;
 	return (ttt == ISCSI_RESERVED_TAG) ? ++ttt : ttt;
@@ -50,12 +51,13 @@ static struct iscsi_key login_keys[] = {
 	{ .name = NULL,},
 };
 
-char *text_key_find(struct connection *conn, const char *searchKey)
+char *text_key_find(struct connection *conn, const char *search_key)
 {
-	char *data, *key, *value;
+	char *data, *value;
+	const char *key;
 	int keylen, datasize;
 
-	keylen = strlen(searchKey);
+	keylen = strlen(search_key);
 	data = conn->req.data;
 	datasize = conn->req.datasize;
 
@@ -74,8 +76,8 @@ char *text_key_find(struct connection *conn, const char *searchKey)
 		data++;
 		datasize--;
 
-		if (keylen == value - key - 1
-		     && !strncasecmp(key, searchKey, keylen))
+		if (keylen == value - key - 1 &&
+		    !strncasecmp(key, search_key, keylen))
 			return value;
 	}
 }
@@ -85,7 +87,8 @@ static char *next_key(char **data, int *datasize, char **value)
 	char *key, *p, *q;
 	int size = *datasize;
 
-	key = p = *data;
+	p = *data;
+	key = p;
 	for (; size > 0 && *p != '='; p++, size--)
 		;
 	if (!size)
@@ -108,7 +111,7 @@ static char *next_key(char **data, int *datasize, char **value)
 }
 
 static struct buf_segment *conn_alloc_buf_segment(struct connection *conn,
-						   size_t sz)
+						  size_t sz)
 {
 	struct buf_segment *seg = malloc(sizeof(*seg) + sz);
 
@@ -153,7 +156,7 @@ void text_key_add(struct connection *conn, const char *key, const char *value)
 		switch (stage) {
 		case 0:
 			sz = min_t(int, data_sz - seg->len, keylen - off);
-			strncpy(seg->data + seg->len, key + off, sz);
+			memcpy(seg->data + seg->len, key + off, sz);
 			if (sz == data_sz - seg->len) {
 				off += sz;
 				if (keylen - off == 0) {
@@ -173,7 +176,7 @@ void text_key_add(struct connection *conn, const char *key, const char *value)
 			break;
 		case 2:
 			sz = min_t(int, data_sz - seg->len, valuelen - off);
-			strncpy(seg->data + seg->len, value + off, sz);
+			memcpy(seg->data + seg->len, value + off, sz);
 			off += sz;
 			if (valuelen - off == 0) {
 				off = 0;
@@ -193,7 +196,7 @@ void text_key_add(struct connection *conn, const char *key, const char *value)
 	}
 }
 
-static void text_key_add_reject(struct connection *conn, char *key)
+static void text_key_add_reject(struct connection *conn, const char *key)
 {
 	text_key_add(conn, key, "Reject");
 }
@@ -206,7 +209,6 @@ static void login_rsp_ini_err(struct connection *conn, int status_detail)
 	rsp->status_class = ISCSI_STATUS_INITIATOR_ERR;
 	rsp->status_detail = status_detail;
 	conn->state = STATE_EXIT;
-	return;
 }
 
 static void login_rsp_tgt_err(struct connection *conn, int status_detail)
@@ -217,25 +219,25 @@ static void login_rsp_tgt_err(struct connection *conn, int status_detail)
 	rsp->status_class = ISCSI_STATUS_TARGET_ERR;
 	rsp->status_detail = status_detail;
 	conn->state = STATE_EXIT;
-	return;
 }
 
 static void text_scan_security(struct connection *conn)
 {
-	char *key, *value, *data, *nextValue;
+	char *value, *data, *next_value;
+	const char *key;
 	int datasize;
 
 	data = conn->req.data;
 	datasize = conn->req.datasize;
 
 	while ((key = next_key(&data, &datasize, &value))) {
-		if (!(params_index_by_name(key, login_keys) < 0))
+		if (!(params_index_by_name(key, login_keys) < 0)) {
 			;
-		else if (!strcmp(key, "AuthMethod")) {
+		} else if (!strcmp(key, "AuthMethod")) {
 			do {
-				nextValue = strchr(value, ',');
-				if (nextValue)
-					*nextValue++ = 0;
+				next_value = strchr(value, ',');
+				if (next_value)
+					*next_value++ = 0;
 
 				if (!strcmp(value, "None")) {
 					if (!accounts_empty(conn->tid, ISCSI_USER_DIR_INCOMING))
@@ -250,16 +252,16 @@ static void text_scan_security(struct connection *conn)
 					text_key_add(conn, key, "CHAP");
 					break;
 				}
-			} while ((value = nextValue));
+			} while ((value = next_value));
 
 			if (conn->auth_method == AUTH_UNKNOWN)
 				text_key_add_reject(conn, key);
-		} else
+		} else {
 			text_key_add(conn, key, "NotUnderstood");
+		}
 	}
 	if (conn->auth_method == AUTH_UNKNOWN)
 		login_rsp_ini_err(conn, ISCSI_STATUS_AUTH_FAILED);
-	return;
 }
 
 #define ISCSI_SESS_REINSTATEMENT	1
@@ -280,40 +282,42 @@ static int login_check_reinstatement(struct connection *conn)
 	 * reinstatement, if necessary, will be done in the kernel.
 	 */
 
-	sBUG_ON(conn->sess != NULL);
+	sBUG_ON(conn->sess);
 
 	session = session_find_name(conn->tid, conn->initiator, req->sid);
-	if (session != NULL) {
+	if (session) {
 		if (req->sid.id.tsih == 0) {
 			/* Kernel will do session reinstatement */
-			log_debug(1, "Session sid %#" PRIx64 " reinstatement "
-				"detected (tid %d, initiator %s)", req->sid.id64,
+			log_debug(1,
+				  "Session sid %#" PRIx64
+				  " reinstatement detected (tid %d, initiator %s)",
+				  req->sid.id64,
 				conn->tid, conn->initiator);
 			res = ISCSI_SESS_REINSTATEMENT;
 		} else if (req->sid.id.tsih != session->sid.id.tsih) {
 			log_error("TSIH for existing session sid %#" PRIx64
-				") doesn't match (tid %d, initiator %s, sid requested "
-				"%#" PRIx64, session->sid.id64, conn->tid,
+				") doesn't match (tid %d, initiator %s, sid requested %#" PRIx64,
+				  session->sid.id64,
+				  conn->tid,
 				conn->initiator, req->sid.id64);
 			/* Fail the login */
 			login_rsp_ini_err(conn, ISCSI_STATUS_SESSION_NOT_FOUND);
 			res = -1;
 			goto out;
 		} else {
-			struct connection *c = conn_find(session, conn->cid);
+			const struct connection *c = conn_find(session, conn->cid);
 
-			if (c != NULL) {
+			if (c) {
 				/* Kernel will do connection reinstatement */
-				log_debug(1, "Conn %x reinstatement "
-					"detected (tid %d, sid %#" PRIx64
+				log_debug(1, "Conn %x reinstatement detected (tid %d, sid %#" PRIx64
 					"initiator %s)", conn->cid, conn->tid,
 					req->sid.id64, conn->initiator);
 				conn->sess = session;
 				list_add_tail(&conn->clist, &session->conn_list);
 				res = ISCSI_CONN_REINSTATEMENT;
 			} else {
-				log_error("Only a single connection supported "
-					"(initiator %s)", conn->initiator);
+				log_error("Only a single connection supported (initiator %s)",
+					  conn->initiator);
 				/* Fail the login */
 				login_rsp_ini_err(conn, ISCSI_STATUS_TOO_MANY_CONN);
 				res = -1;
@@ -322,18 +326,19 @@ static int login_check_reinstatement(struct connection *conn)
 		}
 	} else {
 		if (req->sid.id.tsih != 0) {
-			log_error("Requested TSIH not 0 (TSIH %d, tid %d, "
-				"initiator %s, sid requisted %#" PRIx64 ")",
-				req->sid.id.tsih, conn->tid, conn->initiator,
-				req->sid.id64);
+			/* checkpatch-suppress LONG_LINE ; Keep the diagnostic string searchable. */
+			log_error("Requested TSIH not 0 (TSIH %d, tid %d, initiator %s, sid requisted %#" PRIx64 ")",
+				  req->sid.id.tsih, conn->tid, conn->initiator,
+				  req->sid.id64);
 			/* Fail the login */
 			login_rsp_ini_err(conn, ISCSI_STATUS_SESSION_NOT_FOUND);
 			res = -1;
 			goto out;
-		} else
-			log_debug(1, "New session sid %#" PRIx64 "(tid %d, "
-				"initiator %s)", req->sid.id64,
+		} else {
+			log_debug(1, "New session sid %#" PRIx64 "(tid %d, initiator %s)",
+				  req->sid.id64,
 				conn->tid, conn->initiator);
+		}
 	}
 
 out:
@@ -349,11 +354,13 @@ static void text_scan_login(struct connection *conn)
 	datasize = conn->req.datasize;
 
 	while ((key = next_key(&data, &datasize, &value))) {
-		if (!(params_index_by_name(key, login_keys) < 0))
-			;
-		else if (!strcmp(key, "AuthMethod"))
-			;
-		else if (!((idx = params_index_by_name(key, session_keys)) < 0)) {
+		if (params_index_by_name(key, login_keys) >= 0)
+			continue;
+		if (!strcmp(key, "AuthMethod"))
+			continue;
+
+		idx = params_index_by_name(key, session_keys);
+		if (idx >= 0) {
 			unsigned int val;
 			char buf[32];
 
@@ -364,7 +371,7 @@ static void text_scan_login(struct connection *conn)
 			if (idx == key_max_recv_data_length) {
 				conn->session_params[idx].key_state = KEY_STATE_DONE;
 				idx = key_max_xmit_data_length;
-			};
+			}
 
 			if (params_str_to_val(session_keys, idx, value, &val) < 0) {
 				if (conn->session_params[idx].key_state == KEY_STATE_START) {
@@ -414,7 +421,7 @@ static void text_scan_login(struct connection *conn)
 				if (val != conn->session_params[idx].val) {
 					login_rsp_ini_err(conn, ISCSI_STATUS_INIT_ERR);
 					log_warning("%s %u %u\n", key,
-						val, conn->session_params[idx].val);
+						    val, conn->session_params[idx].val);
 					goto out;
 				}
 				conn->session_params[idx].key_state = KEY_STATE_DONE;
@@ -423,8 +430,9 @@ static void text_scan_login(struct connection *conn)
 			case KEY_STATE_DONE:
 				break;
 			}
-		} else
+		} else {
 			text_key_add(conn, key, "NotUnderstood");
+		}
 	}
 
 out:
@@ -440,14 +448,14 @@ static int text_check_params(struct connection *conn)
 	for (i = 0, cnt = 0; session_keys[i].name; i++) {
 		if (p[i].val != session_keys[i].rfc_def) {
 			if (p[i].key_state == KEY_STATE_START) {
-				log_debug(1, "Key %s was not negotiated, use RFC "
-					"defined default %d",  session_keys[i].name,
+				log_debug(1, "Key %s was not negotiated, use RFC defined default %d",
+					  session_keys[i].name,
 					session_keys[i].rfc_def);
 				p[i].val = session_keys[i].rfc_def;
 				continue;
 			} else if (p[i].key_state == KEY_STATE_DONE_ADDED) {
 				log_debug(1, "Key %s was already added, val %d",
-					session_keys[i].name, p[i].val);
+					  session_keys[i].name, p[i].val);
 				continue;
 			}
 			switch (conn->state) {
@@ -487,7 +495,7 @@ static int init_conn_session_params(struct connection *conn)
 	struct target *target;
 
 	target = target_find_by_id(conn->tid);
-	if (target == NULL) {
+	if (!target) {
 		log_error("target %d not found", conn->tid);
 		res = -ENOENT;
 		goto out;
@@ -502,7 +510,6 @@ out:
 
 static bool valid_ascii_name_char(char ch)
 {
-
 	/*
 	 * From rtf3722
 	 *
@@ -578,26 +585,26 @@ static bool valid_utf8_name_char(long ch)
 
 	/* C.2.1 ASCII control characters */
 	if ((ch >= 0x0000 && ch <= 0x001F) ||		/* CONTROL CHARACTERS */
-	    (ch == 0x007F)) {				/* DELETE */
+	    ch == 0x007F) {				/* DELETE */
 		log_error("Invalid UTF-8: %lX (ASCII control characters)", ch);
 		return false;
 	}
 
 	/* C.2.2 Non-ASCII control characters */
 	if ((ch >= 0x0080 && ch <= 0x009F) ||		/* CONTROL CHARACTERS */
-	    (ch == 0x06DD) ||				/* ARABIC END OF AYAH */
-	    (ch == 0x070F) ||				/* SYRIAC ABBREVIATION MARK */
-	    (ch == 0x180E) ||				/* MONGOLIAN VOWEL SEPARATOR */
-	    (ch == 0x200C) ||				/* ZERO WIDTH NON-JOINER */
-	    (ch == 0x200D) ||				/* ZERO WIDTH JOINER */
-	    (ch == 0x2028) ||				/* LINE SEPARATOR */
-	    (ch == 0x2029) ||				/* PARAGRAPH SEPARATOR */
-	    (ch == 0x2060) ||				/* WORD JOINER */
-	    (ch == 0x2061) ||				/* FUNCTION APPLICATION */
-	    (ch == 0x2062) ||				/* INVISIBLE TIMES */
-	    (ch == 0x2063) ||				/* INVISIBLE SEPARATOR */
-	    (ch >= 0x206A && (ch <= 0x206F)) ||		/* [CONTROL CHARACTERS] */
-	    (ch == 0xFEFF) ||				/* ZERO WIDTH NO-BREAK SPACE */
+	    ch == 0x06DD ||				/* ARABIC END OF AYAH */
+	    ch == 0x070F ||				/* SYRIAC ABBREVIATION MARK */
+	    ch == 0x180E ||				/* MONGOLIAN VOWEL SEPARATOR */
+	    ch == 0x200C ||				/* ZERO WIDTH NON-JOINER */
+	    ch == 0x200D ||				/* ZERO WIDTH JOINER */
+	    ch == 0x2028 ||				/* LINE SEPARATOR */
+	    ch == 0x2029 ||				/* PARAGRAPH SEPARATOR */
+	    ch == 0x2060 ||				/* WORD JOINER */
+	    ch == 0x2061 ||				/* FUNCTION APPLICATION */
+	    ch == 0x2062 ||				/* INVISIBLE TIMES */
+	    ch == 0x2063 ||				/* INVISIBLE SEPARATOR */
+	    (ch >= 0x206A && ch <= 0x206F) ||		/* [CONTROL CHARACTERS] */
+	    ch == 0xFEFF ||				/* ZERO WIDTH NO-BREAK SPACE */
 	    (ch >= 0xFFF9 && ch <= 0xFFFC) ||		/* [CONTROL CHARACTERS] */
 	    (ch >= 0x1D173 && ch <= 0x1D17A)) {		/* [MUSICAL CONTROL CHARACTERS] */
 		log_error("Invalid UTF-8: %lX (Non-ASCII control characters)", ch);
@@ -642,11 +649,11 @@ static bool valid_utf8_name_char(long ch)
 	}
 
 	/* C.6 Inappropriate for plain text */
-	if ((ch == 0xFFF9) ||				/* INTERLINEAR ANNOTATION ANCHOR */
-	    (ch == 0xFFFA) ||				/* INTERLINEAR ANNOTATION SEPARATOR */
-	    (ch == 0xFFFB) ||				/* INTERLINEAR ANNOTATION TERMINATOR */
-	    (ch == 0xFFFC) ||				/* OBJECT REPLACEMENT CHARACTER */
-	    (ch == 0xFFFD)) {				/* REPLACEMENT CHARACTER */
+	if (ch == 0xFFF9 ||				/* INTERLINEAR ANNOTATION ANCHOR */
+	    ch == 0xFFFA ||				/* INTERLINEAR ANNOTATION SEPARATOR */
+	    ch == 0xFFFB ||				/* INTERLINEAR ANNOTATION TERMINATOR */
+	    ch == 0xFFFC ||				/* OBJECT REPLACEMENT CHARACTER */
+	    ch == 0xFFFD) {				/* REPLACEMENT CHARACTER */
 		log_error("Invalid UTF-8: %lX (Inappropriate for plain text)", ch);
 		return false;
 	}
@@ -679,7 +686,7 @@ static bool valid_utf8_name_char(long ch)
 	}
 
 	/* C.9 Tagging characters */
-	if ((ch == 0xE0001) ||				/* LANGUAGE TAG */
+	if (ch == 0xE0001 ||				/* LANGUAGE TAG */
 	    (ch >= 0xE0020 && ch <= 0xE007F)) {		/* [TAGGING CHARACTERS] */
 		log_error("Invalid UTF-8: %lX (Tagging characters)", ch);
 		return false;
@@ -789,7 +796,8 @@ static bool name_chars_are_valid(const char *name)
 static void login_start(struct connection *conn)
 {
 	struct iscsi_login_req_hdr *req = (struct iscsi_login_req_hdr *)&conn->req.bhs;
-	char *name, *session_type, *target_name;
+	char *name, *target_name;
+	const char *session_type;
 
 	conn->cid = be16_to_cpu(req->cid);
 	conn->sid.id64 = req->sid.id64;
@@ -806,7 +814,7 @@ static void login_start(struct connection *conn)
 	}
 
 	conn->initiator = strdup(name);
-	if (conn->initiator == NULL) {
+	if (!conn->initiator) {
 		log_error("Unable to duplicate initiator's name %s", name);
 		login_rsp_tgt_err(conn, ISCSI_STATUS_NO_RESOURCES);
 		return;
@@ -850,7 +858,7 @@ static void login_start(struct connection *conn)
 		}
 
 		target = target_find_by_name(target_name);
-		if (target == NULL) {
+		if (!target) {
 			login_rsp_ini_err(conn, ISCSI_STATUS_TGT_NOT_FOUND);
 			return;
 		}
@@ -860,7 +868,7 @@ static void login_start(struct connection *conn)
 		/* We may "leak" here if we have an iSCSI event on the wrong time */
 		if (!iscsi_enabled) {
 			log_info("Connect from %s to disabled iSCSI-SCST refused",
-				name);
+				 name);
 			login_rsp_tgt_err(conn, 0);
 			conn->state = STATE_DROP;
 			return;
@@ -868,7 +876,7 @@ static void login_start(struct connection *conn)
 
 		if (!target->tgt_enabled) {
 			log_info("Connect from %s to disabled target %s refused",
-				name, target_name);
+				 name, target_name);
 			login_rsp_tgt_err(conn, 0);
 			conn->state = STATE_DROP;
 			return;
@@ -880,8 +888,8 @@ static void login_start(struct connection *conn)
 		    !target_portal_allowed(target, conn->target_portal,
 							conn->initiator) ||
 		    !isns_scn_access_allowed(conn->tid, name)) {
-			log_info("Initiator %s not allowed to connect to "
-				"target %s", name, target_name);
+			log_info("Initiator %s not allowed to connect to target %s",
+				 name, target_name);
 			login_rsp_ini_err(conn, ISCSI_STATUS_TGT_NOT_FOUND);
 			return;
 		}
@@ -891,7 +899,7 @@ static void login_start(struct connection *conn)
 				(struct iscsi_login_rsp_hdr *)&conn->rsp.bhs;
 
 			log_debug(1, "Redirecting target %s login to %s:%d",
-				target->name, target->redirect.addr,
+				  target->name, target->redirect.addr,
 				target->redirect.port);
 
 			rsp->status_class = ISCSI_STATUS_REDIRECT;
@@ -910,20 +918,19 @@ static void login_start(struct connection *conn)
 		}
 
 		rc = login_check_reinstatement(conn);
-		if (rc < 0)
+		if (rc < 0) {
 			return;
-		else if (rc == ISCSI_SESS_REINSTATEMENT) {
+		} else if (rc == ISCSI_SESS_REINSTATEMENT) {
 			target->sessions_count++;
 			conn->sessions_count_incremented = 1;
 		} else if (rc != ISCSI_CONN_REINSTATEMENT) {
-			if ((target->target_params[key_max_sessions] == 0) ||
-			    (target->sessions_count < target->target_params[key_max_sessions])) {
+			if (target->target_params[key_max_sessions] == 0 ||
+			    target->sessions_count < target->target_params[key_max_sessions]) {
 				target->sessions_count++;
 				conn->sessions_count_incremented = 1;
 			} else {
-				log_warning("Initiator %s not allowed to connect to "
-					"target %s - max sessions limit "
-					"reached (%d)",	name, target_name,
+				log_warning("Initiator %s not allowed to connect to target %s - max sessions limit reached (%d)",
+					    name, target_name,
 					target->target_params[key_max_sessions]);
 				login_rsp_tgt_err(conn, ISCSI_STATUS_NO_RESOURCES);
 				conn->state = STATE_EXIT;
@@ -933,13 +940,12 @@ static void login_start(struct connection *conn)
 		if (target->alias)
 			text_key_add(conn, "TargetAlias", target->alias);
 		log_debug(1, "target %s, sessions_count %d", target_name,
-			target->sessions_count);
+			  target->sessions_count);
 	}
 
 	conn->exp_cmd_sn = be32_to_cpu(req->cmd_sn);
 	log_debug(1, "exp_cmd_sn %u, cmd_sn %u", conn->exp_cmd_sn, req->cmd_sn);
 	text_key_add(conn, "TargetPortalGroupTag", "1");
-	return;
 }
 
 static int login_finish(struct connection *conn)
@@ -1020,7 +1026,7 @@ static int cmnd_exec_auth(struct connection *conn)
 	return res;
 }
 
-static bool on_internal_portal(struct connection *conn)
+static bool on_internal_portal(const struct connection *conn)
 {
 	if (!internal_portal)
 		return false;
@@ -1029,14 +1035,15 @@ static bool on_internal_portal(struct connection *conn)
 		char *portals = strdup(internal_portal);
 
 		if (portals) {
-			char *portal = strtok(portals, " ");
+			char *saveptr;
+			const char *portal = strtok_r(portals, " ", &saveptr);
 
-			while (portal != NULL) {
+			while (portal) {
 				if (!strcmp(portal, conn->target_portal)) {
 					free(portals);
 					return true;
 				}
-				portal = strtok(NULL, " ");
+				portal = strtok_r(NULL, " ", &saveptr);
 			}
 			free(portals);
 		}
@@ -1048,7 +1055,7 @@ static bool on_internal_portal(struct connection *conn)
 
 static void cmnd_exec_login(struct connection *conn)
 {
-	struct iscsi_login_req_hdr *req = (struct iscsi_login_req_hdr *)&conn->req.bhs;
+	const struct iscsi_login_req_hdr *req = (struct iscsi_login_req_hdr *)&conn->req.bhs;
 	struct iscsi_login_rsp_hdr *rsp = (struct iscsi_login_rsp_hdr *)&conn->rsp.bhs;
 	int stay = 0, nsg_disagree = 0;
 
@@ -1081,6 +1088,12 @@ static void cmnd_exec_login(struct connection *conn)
 			login_start(conn);
 			if (rsp->status_class)
 				return;
+			/*
+			 * This userspace switch uses the compiler-recognized
+			 * fallthrough comment without requiring the kernel-only
+			 * fallthrough macro or a newer compiler attribute.
+			 */
+			/* checkpatch-suppress PREFER_FALLTHROUGH ; See the contract above. */
 			/* else fall through */
 		case STATE_SECURITY:
 			text_scan_security(conn);
@@ -1119,7 +1132,7 @@ static void cmnd_exec_login(struct connection *conn)
 			if (rsp->status_class)
 				return;
 			if (!accounts_empty(conn->tid, ISCSI_USER_DIR_INCOMING) &&
-				!on_internal_portal(conn))
+			    !on_internal_portal(conn))
 				goto auth_err;
 			if (rsp->status_class)
 				return;
@@ -1162,7 +1175,8 @@ static void cmnd_exec_login(struct connection *conn)
 			switch (conn->state) {
 			case STATE_SECURITY:
 			case STATE_SECURITY_DONE:
-				if ((nsg_disagree = text_check_params(conn))) {
+				nsg_disagree = text_check_params(conn);
+				if (nsg_disagree) {
 					conn->state = STATE_LOGIN;
 					nsg = ISCSI_FLG_NSG_LOGIN;
 					break;
@@ -1202,8 +1216,7 @@ static void cmnd_exec_login(struct connection *conn)
 	 */
 	if (!list_empty(&conn->rsp_buf_list) &&
 	    !list_length_is_one(&conn->rsp_buf_list)) {
-		log_error("Target error: \'key=value\' pairs spanning several "
-			  "Login PDUs are not implemented, yet\n");
+		log_error("Target error: \'key=value\' pairs spanning several Login PDUs are not implemented, yet\n");
 		goto target_err;
 	}
 
@@ -1233,13 +1246,13 @@ target_err:
 tgt_no_mem:
 	rsp->flags = 0;
 	login_rsp_tgt_err(conn, ISCSI_STATUS_NO_RESOURCES);
-	return;
 }
 
 static int text_scan_text(struct connection *conn)
 {
 	int res = 0;
-	char *key, *value, *data;
+	char *value, *data;
+	const char *key;
 	int datasize;
 
 	data = conn->req.data;
@@ -1247,13 +1260,12 @@ static int text_scan_text(struct connection *conn)
 
 	while ((key = next_key(&data, &datasize, &value))) {
 		if (!strcmp(key, "SendTargets")) {
-			if (value[0] == '\0')
+			if (value[0] == '\0') {
 				value = conn->sess->target->name;
-			else if (strcasecmp(value, "All") == 0) {
+			} else if (strcasecmp(value, "All") == 0) {
 				if (conn->session_type != SESSION_DISCOVERY) {
-					log_error("SendTargets=All allowed only in "
-						"Discovery session, rejecting "
-						"(initiator %s)", conn->initiator);
+					log_error("SendTargets=All allowed only in Discovery session, rejecting (initiator %s)",
+						  conn->initiator);
 					cmnd_reject(conn, ISCSI_REASON_PROTOCOL_ERROR);
 					res = -EINVAL;
 					goto out;
@@ -1262,8 +1274,9 @@ static int text_scan_text(struct connection *conn)
 
 			target_list_build(conn,
 					  strcmp(value, "All") ? value : NULL);
-		} else
+		} else {
 			text_key_add(conn, key, "NotUnderstood");
+		}
 	}
 
 out:
@@ -1293,12 +1306,11 @@ static void cmnd_exec_text(struct connection *conn)
 			goto out;
 		if (!list_empty(&conn->rsp_buf_list) &&
 		    !list_length_is_one(&conn->rsp_buf_list))
-			conn->ttt = get_next_ttt(conn);
+			conn->ttt = get_next_ttt();
 		else
 			conn->ttt = ISCSI_RESERVED_TAG;
 	} else if (list_empty(&conn->rsp_buf_list) || conn->ttt != req->ttt) {
-		log_error("Rejecting unexpected text request. TTT recv %#x, "
-			  "expected %#x; %stext segments queued\n",
+		log_error("Rejecting unexpected text request. TTT recv %#x, expected %#x; %stext segments queued\n",
 			  req->ttt, conn->ttt, list_empty(&conn->rsp_buf_list) ?
 			  "no " : "");
 		cmnd_reject(conn, ISCSI_REASON_INVALID_PDU_FIELD);
@@ -1323,7 +1335,7 @@ out:
 
 static void cmnd_exec_logout(struct connection *conn)
 {
-	struct iscsi_logout_req_hdr *req = (struct iscsi_logout_req_hdr *)&conn->req.bhs;
+	const struct iscsi_logout_req_hdr *req = (struct iscsi_logout_req_hdr *)&conn->req.bhs;
 	struct iscsi_logout_rsp_hdr *rsp = (struct iscsi_logout_rsp_hdr *)&conn->rsp.bhs;
 
 	memset(rsp, 0, BHS_SIZE);
@@ -1343,7 +1355,7 @@ int cmnd_execute(struct connection *conn)
 {
 	int res = 1;
 	struct buf_segment *seg;
-	struct iscsi_login_rsp_hdr *login_rsp;
+	const struct iscsi_login_rsp_hdr *login_rsp;
 
 	switch (conn->req.bhs.opcode & ISCSI_OPCODE_MASK) {
 	case ISCSI_OP_LOGIN_CMD:
@@ -1352,7 +1364,7 @@ int cmnd_execute(struct connection *conn)
 			break;
 		}
 		cmnd_exec_login(conn);
-		login_rsp = (struct iscsi_login_rsp_hdr *) &conn->rsp.bhs;
+		login_rsp = (struct iscsi_login_rsp_hdr *)&conn->rsp.bhs;
 		if (login_rsp->status_class && login_rsp->status_class != ISCSI_STATUS_REDIRECT)
 			conn_free_rsp_buf_list(conn);
 		break;
@@ -1414,7 +1426,6 @@ void cmnd_finish(struct connection *conn)
 		conn->state = STATE_LOGIN;
 		break;
 	case STATE_SECURITY_FULL:
-		/* fall through */
 	case STATE_LOGIN_FULL:
 		if (conn->session_type == SESSION_NORMAL)
 			conn->state = STATE_KERNEL;

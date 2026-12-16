@@ -248,6 +248,7 @@ EndUsage
 use Cwd qw(abs_path);
 use File::Basename;
 use File::Spec;
+use Fcntl qw(O_NOFOLLOW O_NONBLOCK S_ISREG);
 
 BEGIN {
 	my $site_lib = '%INSTALLSITELIB%';
@@ -1576,10 +1577,25 @@ sub writeConfiguration {
 	my $nonkey = shift;
 	my $errorString;
 
-	my $io = new IO::File $CONFIGFILE, O_CREAT|O_WRONLY|O_TRUNC;
+	# A saved configuration can contain authentication secrets. Protect an
+	# existing file before truncating it or writing any of the new contents.
+	my $io = new IO::File $CONFIGFILE,
+		O_CREAT|O_WRONLY|O_NOFOLLOW|O_NONBLOCK, 0600;
 
 	if (!$io) {
 		print "Failed to save configuration to file '$CONFIGFILE': $!\n";
+		return 1;
+	}
+
+	my @st = stat($io);
+	if (!@st || !S_ISREG($st[2]) || $st[4] != $>) {
+		print "Configuration output must be a regular file owned by the current user.\n";
+		close $io;
+		return 1;
+	}
+	if (!chmod(0600, $io) || !truncate($io, 0)) {
+		print "Failed to prepare configuration file '$CONFIGFILE': $!\n";
+		close $io;
 		return 1;
 	}
 
@@ -2010,9 +2026,10 @@ sub writeConfiguration {
 		}
 	}
 
-	$io->flush;
-	$io->sync;
-	close $io;
+	if (!$io->flush || !$io->sync || !close($io)) {
+		print "Failed to save configuration file '$CONFIGFILE': $!\n";
+		return 1;
+	}
 
 	return 0;
 }
@@ -2838,9 +2855,15 @@ sub applyConfigEnableTargets {
 						$changes++;
 					}
 				} else {
-					if ($driver ne 'copy_manager') {
+					next if ($driver eq 'copy_manager');
+					next if (!defined($$t_attributes{'enabled'}) ||
+						 !$$t_attributes{'enabled'}->{'value'});
+					if ($deletions) {
 						setTargetAttribute($driver, $target, 'enabled', 0);
 						$changes++;
+					} else {
+						print "\t-> Driver/target '$driver/$target' is enabled ".
+						  "but not in configuration. Use -force to disable it.\n";
 					}
 				}
 			}
@@ -3848,7 +3871,7 @@ sub listDriverAttributes {
 
 		($attributes, $errorString) = $SCST->targetCreateAttributes($driver);
 		return TRUE if issueWarning($errorString);
-		return TRUE if (!scalar keys %{$attributes});
+		return FALSE if (!scalar keys %{$attributes});
 
 		print "\n\tTarget CREATE attributes available:\n";
 		print "\t-----------------------------------\n";
@@ -4530,7 +4553,7 @@ sub setDriverAttributes {
 					removeDriverDynamicAttribute($driver, $attribute, $value);
 					$changes++;
 				} else {
-					print "\t-> Driver dynamic attribute '$attribute' with value '$value' ".
+					print "\t-> Driver dynamic attribute '$attribute' ".
 					  "is not in configuration. Use -force to remove it.\n";
 				}
 			}
@@ -4552,8 +4575,7 @@ sub addDriverDynamicAttributes {
 
 	foreach my $attribute (keys %{$attributes}) {
 		if (defined($$existing{$attribute}->{$$attributes{$attribute}})) {
-			my $value = $$attributes{$attribute};
-			print "\t-> Attribute/value '$attribute/$value' already exists for driver '$driver'.\n";
+			print "\t-> Value for dynamic attribute '$attribute' already exists for driver '$driver'.\n";
 			next;
 		}
 
@@ -4568,7 +4590,7 @@ sub addDriverDynamicAttribute {
 	my $attribute = shift;
 	my $value = shift;
 
-	print "\t-> Adding driver attribute '$attribute' with value '$value' for driver '$driver': ";
+	print "\t-> Adding driver attribute '$attribute' for driver '$driver': ";
 	my $rc = $SCST->addDriverDynamicAttribute($driver, $attribute, $value);
 	print "done.\n";
 
@@ -4589,8 +4611,7 @@ sub removeDriverDynamicAttributes {
 
 	foreach my $attribute (keys %{$attributes}) {
 		if (!defined($$existing{$attribute}->{$$attributes{$attribute}})) {
-			my $value = $$attributes{$attribute};
-			print "\t-> Attribute/value '$attribute/$value' doesn't exist for driver '$driver'.\n";
+			print "\t-> Value for dynamic attribute '$attribute' doesn't exist for driver '$driver'.\n";
 			next;
 		}
 
@@ -4607,7 +4628,7 @@ sub removeDriverDynamicAttribute {
 
 	return TRUE if (!$SCST->driverIsVirtualCapable($driver));
 
-	print "\t-> Removing dynamic attribute '$attribute' with value '$value' for driver '$driver': ";
+	print "\t-> Removing dynamic attribute '$attribute' for driver '$driver': ";
 	my $rc = $SCST->removeDriverDynamicAttribute($driver, $attribute, $value);
 	print "done.\n";
 
@@ -4708,7 +4729,7 @@ sub setTargetAttributes {
 					removeTargetDynamicAttribute($driver, $target, $attribute, $value);
 					$changes++;
 				} else {
-					print "\t-> Target dynamic attribute '$attribute' with value '$value' ".
+					print "\t-> Target dynamic attribute '$attribute' ".
 					  "is not in configuration. Use -force to remove it.\n";
 				}
 			}
@@ -4731,8 +4752,7 @@ sub addTargetDynamicAttributes {
 
 	foreach my $attribute (keys %{$attributes}) {
 		if (defined($$existing{$attribute}->{$$attributes{$attribute}})) {
-			my $value = $$attributes{$attribute};
-			print "\t-> Attribute/value '$attribute/$value' already exists for driver/target ".
+			print "\t-> Value for dynamic attribute '$attribute' already exists for driver/target ".
 			  "'$driver/$target'.\n";
 			next;
 		}
@@ -4749,7 +4769,7 @@ sub addTargetDynamicAttribute {
 	my $attribute = shift;
 	my $value = shift;
 
-	print "\t-> Adding target attribute '$attribute' with value '$value' ".
+	print "\t-> Adding target attribute '$attribute' ".
 	  "for driver/target '$driver/$target': ";
 	my $rc = $SCST->addTargetDynamicAttribute($driver, $target, $attribute, $value);
 	print "done.\n";
@@ -4772,8 +4792,7 @@ sub removeTargetDynamicAttributes {
 
 	foreach my $attribute (keys %{$attributes}) {
 		if (!defined($$existing{$attribute}->{$$attributes{$attribute}})) {
-			my $value = $$attributes{$attribute};
-			print "\t-> Attribute/value '$attribute/$value' doesn't exist for driver/target ".
+			print "\t-> Value for dynamic attribute '$attribute' doesn't exist for driver/target ".
 			  "'$driver/$target'.\n";
 			next;
 		}
@@ -4792,7 +4811,7 @@ sub removeTargetDynamicAttribute {
 
 	return TRUE if (!$SCST->driverIsVirtualCapable($driver));
 
-	print "\t-> Removing dynamic attribute '$attribute' with value '$value' for driver/target '$driver/$target': ";
+	print "\t-> Removing dynamic attribute '$attribute' for driver/target '$driver/$target': ";
 	my $rc = $SCST->removeTargetDynamicAttribute($driver, $target, $attribute, $value);
 	print "done.\n";
 

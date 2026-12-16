@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  Copyright (C) 2002 - 2003 Ardis Technologies <roman@ardistech.com>
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
@@ -24,7 +25,7 @@
 #include "iscsid.h"
 
 int log_daemon = 1;
-int log_level = 0;
+int log_level;
 
 void log_init(void)
 {
@@ -36,7 +37,7 @@ static void dolog_nofunc(int prio, const char *fmt, va_list ap)
 {
 	if (log_daemon) {
 		int len = strlen(fmt);
-		char f[len+1+1];
+		char f[len + 1 + 1];
 
 		if (fmt[len] != '\n')
 			sprintf(f, "%s\n", fmt);
@@ -63,7 +64,7 @@ static void dolog(int prio, const char *func, int line, const char *fmt, va_list
 
 	if (log_daemon) {
 		int len = strlen(func) + strlen(fmt);
-		char f[len+1+1];
+		char f[len + 1 + 1];
 
 		if (fmt[len] != '\n')
 			sprintf(f, "%s:%d: %s %s\n", func, line,

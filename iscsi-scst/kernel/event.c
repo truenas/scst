@@ -1,4 +1,11 @@
 /*
+ * The existing GPL notice does not name a version; do not invent an only/or-
+ * later version grant. Defer SPDX conversion pending provenance/maintainer
+ * resolution; this exception covers only the missing tag in this exact existing
+ * source.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
+/*
  *  Event notification code.
  *
  *  Copyright (C) 2005 FUJITA Tomonori <tomof@acm.org>
@@ -49,7 +56,7 @@ static inline void netlink_ack_backport(struct sk_buff *in_skb,
 static struct sock *nl;
 static u32 iscsid_pid;
 
-static int event_recv_msg(struct sk_buff *skb, struct nlmsghdr *nlh)
+static void event_recv_msg(struct sk_buff *skb)
 {
 	u32 pid;
 
@@ -57,13 +64,10 @@ static int event_recv_msg(struct sk_buff *skb, struct nlmsghdr *nlh)
 	WARN_ON(pid == 0);
 
 	iscsid_pid = pid;
-
-	return 0;
 }
 
 static void event_recv_skb(struct sk_buff *skb)
 {
-	int err;
 	struct nlmsghdr	*nlh;
 	u32 rlen;
 
@@ -74,10 +78,8 @@ static void event_recv_skb(struct sk_buff *skb)
 		rlen = NLMSG_ALIGN(nlh->nlmsg_len);
 		if (rlen > skb->len)
 			rlen = skb->len;
-		err = event_recv_msg(skb, nlh);
-		if (err)
-			netlink_ack(skb, nlh, -err, NULL);
-		else if (nlh->nlmsg_flags & NLM_F_ACK)
+		event_recv_msg(skb);
+		if (nlh->nlmsg_flags & NLM_F_ACK)
 			netlink_ack(skb, nlh, 0, NULL);
 		skb_pull(skb, rlen);
 	}

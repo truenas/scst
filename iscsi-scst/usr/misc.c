@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
  *  Copyright (C) 2007 - 2018 Western Digital Corporation
@@ -41,7 +42,7 @@ static int driver_major(const char *dev)
 
 	devn = -ENOENT;
 	while (fgets(buf, sizeof(buf), f)) {
-		if (sscanf(buf, "%d %s", &devn, devname) == 2 &&
+		if (sscanf(buf, "%d %255s", &devn, devname) == 2 &&
 		    devn > 0 && strcmp(devname, dev) == 0)
 			break;
 		devn = -ENOENT;
@@ -49,8 +50,7 @@ static int driver_major(const char *dev)
 	fclose(f);
 
 	if (devn < 0)
-		printf("cannot find %s in /proc/devices - "
-		     "make sure the module is loaded\n", dev);
+		printf("cannot find %s in /proc/devices - make sure the module is loaded\n", dev);
 
 out:
 	return devn;
@@ -84,7 +84,8 @@ int create_and_open_dev(const char *dev, int readonly)
 	else
 		flags = O_RDWR;
 
-	err = ctlfd = open(devname, flags);
+	ctlfd = open(devname, flags);
+	err = ctlfd;
 	if (ctlfd < 0) {
 		err = -errno;
 		printf("cannot open %s %s\n", devname, strerror(errno));
@@ -103,8 +104,9 @@ void set_non_blocking(int fd)
 		res = fcntl(fd, F_SETFL, res | O_NONBLOCK);
 		if (res)
 			log_warning("unable to set fd flags (%s)!", strerror(errno));
-	} else
+	} else {
 		log_warning("unable to get fd flags (%s)!", strerror(errno));
+	}
 }
 
 void sock_set_keepalive(int sock, int timeout)
@@ -113,18 +115,22 @@ void sock_set_keepalive(int sock, int timeout)
 		int opt = 2;
 
 		if (setsockopt(sock, SOL_TCP, TCP_KEEPCNT, &opt, sizeof(opt)))
-			log_warning("unable to set TCP_KEEPCNT on server socket (%s)!", strerror(errno));
+			log_warning("unable to set TCP_KEEPCNT on server socket (%s)!",
+				    strerror(errno));
 
 		if (setsockopt(sock, SOL_TCP, TCP_KEEPIDLE, &timeout, sizeof(timeout)))
-			log_warning("unable to set TCP_KEEPIDLE on server socket (%s)!", strerror(errno));
+			log_warning("unable to set TCP_KEEPIDLE on server socket (%s)!",
+				    strerror(errno));
 
 		opt = 3;
 		if (setsockopt(sock, SOL_TCP, TCP_KEEPINTVL, &opt, sizeof(opt)))
-			log_warning("unable to set KEEPINTVL on server socket (%s)!", strerror(errno));
+			log_warning("unable to set KEEPINTVL on server socket (%s)!",
+				    strerror(errno));
 
 		opt = 1;
 		if (setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt)))
-			log_warning("unable to set SO_KEEPALIVE on server socket (%s)!", strerror(errno));
+			log_warning("unable to set SO_KEEPALIVE on server socket (%s)!",
+				    strerror(errno));
 	}
 }
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR Linux-OpenIB
 /*
  * isert_rdma.c
  * This file is part of iser target kernel module.
@@ -47,6 +48,7 @@
 #include "iser.h"
 #include "isert.h"
 #include "iser_datamover.h"
+#include "iser_rdma_test.h"
 
 #define ISER_CQ_ENTRIES		(128 * 1024)
 #define ISER_LISTEN_BACKLOG	8
@@ -57,10 +59,10 @@ static void isert_portal_free(struct isert_portal *portal);
 static struct rdma_cm_id *
 isert_setup_id(struct isert_portal *portal);
 
-static int isert_num_recv_posted_on_err(struct ib_recv_wr *first_ib_wr,
+static int isert_num_recv_posted_on_err(const struct ib_recv_wr *first_ib_wr,
 					BAD_WR_MODIFIER struct ib_recv_wr *bad_wr)
 {
-	struct ib_recv_wr *wr;
+	const struct ib_recv_wr *wr;
 	int num_posted = 0;
 
 	for (wr = first_ib_wr; wr && wr != bad_wr; wr = wr->next)
@@ -74,7 +76,12 @@ int isert_post_recv(struct isert_conn *isert_conn,
 		    int num_wr)
 {
 	struct ib_recv_wr *first_ib_wr = &first_wr->recv_wr;
-	BAD_WR_MODIFIER struct ib_recv_wr *bad_wr;
+	/*
+	 * BAD_WR_MODIFIER is const or empty, selected by the RDMA conftest. This
+	 * is a pointer declaration, not multiplication.
+	 */
+	/* checkpatch-suppress SPACING ; See the contract above. */
+	struct ib_recv_wr BAD_WR_MODIFIER *bad_wr;
 	int num_posted;
 	int err;
 
@@ -100,10 +107,10 @@ int isert_post_recv(struct isert_conn *isert_conn,
 	return err;
 }
 
-static int isert_num_send_posted_on_err(struct ib_send_wr *first_ib_wr,
+static int isert_num_send_posted_on_err(const struct ib_send_wr *first_ib_wr,
 					BAD_WR_MODIFIER struct ib_send_wr *bad_wr)
 {
-	struct ib_send_wr *wr;
+	const struct ib_send_wr *wr;
 	int num_posted = 0;
 
 	for (wr = first_ib_wr; wr && wr != bad_wr; wr = wr->next)
@@ -212,10 +219,10 @@ void isert_post_drain(struct isert_conn *isert_conn)
 
 void isert_conn_disconnect(struct isert_conn *isert_conn)
 {
-	int err;
-
 	mutex_lock(&isert_conn->state_mutex);
 	if (isert_conn->state != ISER_CONN_CLOSING) {
+		int err;
+
 		isert_conn->state = ISER_CONN_CLOSING;
 
 		err = rdma_disconnect(isert_conn->cm_id);
@@ -285,7 +292,6 @@ static void isert_rx_pdu_parse_headers(struct isert_cmnd *isert_pdu)
 	u8 *addr = isert_buf->addr;
 	struct isert_hdr *isert_hdr = (struct isert_hdr *)addr;
 	struct iscsi_hdr *bhs = (struct iscsi_hdr *)(addr + sizeof(*isert_hdr));
-	unsigned int data_offset = ISER_HDRS_SZ;
 	unsigned int ahssize;
 
 	TRACE_ENTRY();
@@ -312,12 +318,10 @@ static void isert_rx_pdu_parse_headers(struct isert_cmnd *isert_pdu)
 	iscsi_cmnd_get_length(&iscsi_cmnd->pdu); /* get ahssize and datasize */
 
 	ahssize = isert_pdu->iscsi.pdu.ahssize;
-	if (likely(!ahssize)) {
+	if (likely(!ahssize))
 		isert_pdu->ahs = NULL;
-	} else {
+	else
 		isert_pdu->ahs = addr + ISER_HDRS_SZ;
-		data_offset += ahssize;
-	}
 	iscsi_cmnd->pdu.ahs = isert_pdu->ahs;
 
 	iscsi_cmnd->bufflen = iscsi_cmnd->pdu.datasize;
@@ -425,15 +429,8 @@ static void isert_send_completion_handler(struct isert_wr *wr)
 {
 	struct isert_cmnd *isert_pdu = wr->pdu;
 	struct iscsi_cmnd *iscsi_pdu = &isert_pdu->iscsi;
-	struct iscsi_cmnd *iscsi_req_pdu = iscsi_pdu->parent_req;
-	struct isert_cmnd *isert_req_pdu = container_of(iscsi_req_pdu,
-						    struct isert_cmnd, iscsi);
 
 	TRACE_ENTRY();
-
-	if (iscsi_req_pdu && iscsi_req_pdu->bufflen &&
-	    isert_req_pdu->is_rstag_valid)
-		isert_data_in_sent(iscsi_req_pdu);
 
 	isert_pdu_sent(iscsi_pdu);
 
@@ -462,14 +459,15 @@ static void isert_rdma_wr_completion_handler(struct isert_wr *wr)
 	ib_dma_unmap_sg(ib_dev, isert_buf->sg, isert_buf->sg_cnt,
 			isert_buf->dma_dir);
 	isert_buf->sg_cnt = 0;
-
-	isert_data_in_sent(&wr->pdu->iscsi);
 }
 
-static void isert_handle_wc(struct ib_wc *wc)
+SCST_KUNIT_VISIBLE
+void isert_handle_wc(struct ib_wc *wc)
 {
 	struct isert_wr *wr = _u64_to_ptr(wc->wr_id);
 	struct isert_conn *isert_conn;
+
+	SCST_KUNIT_REDIRECT(isert_handle_wc, wc);
 
 	TRACE_ENTRY();
 
@@ -639,15 +637,25 @@ void isert_sched_conn_free(struct isert_conn *isert_conn)
 	isert_conn_queue_work(&isert_conn->release_work);
 }
 
-static void isert_handle_wc_error(struct ib_wc *wc)
+SCST_KUNIT_VISIBLE
+void isert_handle_wc_error(struct ib_wc *wc)
 {
-	struct isert_wr *wr = _u64_to_ptr(wc->wr_id);
-	struct isert_cmnd *isert_pdu = wr->pdu;
-	struct isert_conn *isert_conn = wr->conn;
-	struct isert_buf *isert_buf = wr->buf;
-	struct isert_device *isert_dev = wr->isert_dev;
-	struct ib_device *ib_dev = isert_dev->ib_dev;
+	struct isert_wr *wr;
+	struct isert_cmnd *isert_pdu;
+	struct isert_conn *isert_conn;
+	struct isert_buf *isert_buf;
+	struct isert_device *isert_dev;
+	struct ib_device *ib_dev;
 	u32 num_sge;
+
+	SCST_KUNIT_REDIRECT(isert_handle_wc_error, wc);
+
+	wr = _u64_to_ptr(wc->wr_id);
+	isert_pdu = wr->pdu;
+	isert_conn = wr->conn;
+	isert_buf = wr->buf;
+	isert_dev = wr->isert_dev;
+	ib_dev = isert_dev->ib_dev;
 
 	TRACE_ENTRY();
 
@@ -714,15 +722,21 @@ static void isert_handle_wc_error(struct ib_wc *wc)
 	TRACE_EXIT();
 }
 
-static int isert_poll_cq(struct isert_cq *cq)
+SCST_KUNIT_VISIBLE
+int isert_poll_cq(struct isert_cq *cq)
 {
 	int err;
-	struct ib_wc *wc, *last_wc;
+	struct ib_wc *wc;
 
 	TRACE_ENTRY();
 
-	do {
+	for (;;) {
+		const struct ib_wc *last_wc;
+
 		err = ib_poll_cq(cq->cq, ARRAY_SIZE(cq->wc), cq->wc);
+		if (err <= 0)
+			break;
+
 		last_wc = &cq->wc[err];
 		for (wc = cq->wc; wc < last_wc; ++wc) {
 			if (likely(wc->status == IB_WC_SUCCESS))
@@ -730,8 +744,7 @@ static int isert_poll_cq(struct isert_cq *cq)
 			else
 				isert_handle_wc_error(wc);
 		}
-
-	} while (err > 0);
+	}
 
 	TRACE_EXIT_RES(err);
 	return err;
@@ -817,12 +830,17 @@ static const char *ib_event_type_str(enum ib_event_type ev_type)
 	}
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=context */
 static void isert_async_evt_handler(struct ib_event *async_ev, void *context)
 {
-	struct isert_cq *cq = context;
-	struct isert_device *isert_dev = cq->dev;
-	struct ib_device *ib_dev = isert_dev->ib_dev;
-	char *dev_name = ib_dev->name;
+	const struct isert_cq *cq = context;
+	const struct isert_device *isert_dev = cq->dev;
+	const struct ib_device *ib_dev = isert_dev->ib_dev;
+	const char *dev_name = ib_dev->name;
 	enum ib_event_type ev_type = async_ev->event;
 	struct isert_conn *isert_conn;
 
@@ -1198,7 +1216,7 @@ static struct isert_conn *isert_conn_create(struct rdma_cm_id *cm_id,
 {
 	struct isert_conn *isert_conn;
 	int err;
-	struct isert_cq *cq;
+	const struct isert_cq *cq;
 
 	TRACE_ENTRY();
 
@@ -1296,7 +1314,7 @@ static void isert_release_kref(struct kref *kref)
 	struct isert_conn *isert_conn =
 		container_of(kref, struct isert_conn, kref);
 	struct isert_device *isert_dev = isert_conn->isert_dev;
-	struct isert_cq *cq = isert_conn->qp->recv_cq->cq_context;
+	const struct isert_cq *cq = isert_conn->qp->recv_cq->cq_context;
 
 	TRACE_ENTRY();
 
@@ -1381,7 +1399,7 @@ static int isert_cm_conn_req_handler(struct rdma_cm_id *cm_id,
 	struct ib_device *ib_dev = cm_id->device;
 	struct isert_device *isert_dev;
 	struct isert_conn *isert_conn;
-	struct rdma_conn_param *ini_conn_param;
+	const struct rdma_conn_param *ini_conn_param;
 	struct rdma_conn_param tgt_conn_param;
 	struct isert_cm_hdr cm_hdr = { 0 };
 	int err;
@@ -1524,8 +1542,7 @@ out:
 	return ret;
 }
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 2, 0) && \
-	(!defined(RHEL_MAJOR) || RHEL_MAJOR -0 < 7)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 2, 0) && !defined(RHEL_MAJOR)
 static const char *const cma_events[] = {
 	[RDMA_CM_EVENT_ADDR_RESOLVED]	 = "address resolved",
 	[RDMA_CM_EVENT_ADDR_ERROR]	 = "address error",
@@ -1568,13 +1585,18 @@ static void isert_portal_reinit_id_work(struct work_struct *w)
 
 	portal->cm_id = isert_setup_id(portal);
 	if (IS_ERR(portal->cm_id)) {
+		/*
+		 * Keep numeric error output on supported kernels without the %pe formatter.
+		 */
+		/* coccinelle-suppress-begin ptr_err_to_pe ; See the contract above. */
 		PRINT_ERROR("Failed to create rdma id, err:%ld\n",
 			    PTR_ERR(portal->cm_id));
+		/* coccinelle-suppress-end ptr_err_to_pe */
 		portal->cm_id = NULL;
 	}
 }
 
-static int isert_cm_evt_listener_handler(struct rdma_cm_id *cm_id,
+static int isert_cm_evt_listener_handler(const struct rdma_cm_id *cm_id,
 					 enum rdma_cm_event_type event)
 {
 	struct isert_portal *portal;
@@ -1767,7 +1789,7 @@ out:
 /* create a portal, after listening starts all events
  * are received in isert_cm_evt_handler()
  */
-struct isert_portal *isert_portal_create(struct sockaddr *sa, size_t addr_len)
+struct isert_portal *isert_portal_create(const struct sockaddr *sa, size_t addr_len)
 {
 	struct isert_portal *portal;
 	struct rdma_cm_id *cm_id;
@@ -1857,13 +1879,12 @@ void isert_portal_release(struct isert_portal *portal)
 			isert_sched_conn_closed(conn);
 	}
 	portal->state = ISERT_PORTAL_INACTIVE;
+	PRINT_INFO("releasing inactive portal %p", portal);
 	isert_portal_free(portal);
 	mutex_unlock(&dev_list_mutex);
-
-	PRINT_INFO("done releasing portal %p", portal);
 }
 
-struct isert_portal *isert_portal_start(struct sockaddr *sa, size_t addr_len)
+struct isert_portal *isert_portal_start(const struct sockaddr *sa, size_t addr_len)
 {
 	return isert_portal_create(sa, addr_len);
 }

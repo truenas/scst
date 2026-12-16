@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  Copyright (C) 2002 - 2003 Ardis Technologies <roman@ardistech.com>
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
@@ -38,7 +39,8 @@ static int session_alloc(u32 tid, struct session **psess)
 		goto out;
 	}
 
-	if (!(session = malloc(sizeof(*session)))) {
+	session = malloc(sizeof(*session));
+	if (!session) {
 		res = -ENOMEM;
 		goto out;
 	}
@@ -60,7 +62,8 @@ struct session *session_find_name(u32 tid, const char *iname, union iscsi_sid si
 	struct session *session;
 	struct target *target;
 
-	if (!(target = target_find_by_id(tid))) {
+	target = target_find_by_id(tid);
+	if (!target) {
 		log_error("Target tid %d not found", tid);
 		return NULL;
 	}
@@ -81,7 +84,8 @@ struct session *session_find_id(u32 tid, u64 sid)
 	struct session *session;
 	struct target *target;
 
-	if (!(target = target_find_by_id(tid)))
+	target = target_find_by_id(tid);
+	if (!target)
 		return NULL;
 
 	log_debug(1, "Searching for sid %#" PRIx64, sid);
@@ -94,18 +98,19 @@ struct session *session_find_id(u32 tid, u64 sid)
 	return NULL;
 }
 
-static bool session_id_exists(u32 tid, u64 sid, struct session *exclude)
+static bool session_id_exists(u32 tid, u64 sid, const struct session *exclude)
 {
 	struct session *session;
 	struct target *target;
 
-	if (!(target = target_find_by_id(tid)))
+	target = target_find_by_id(tid);
+	if (!target)
 		return false;
 
 	log_debug(1, "Searching for sid %#" PRIx64, sid);
 
 	list_for_each_entry(session, &target->sessions_list, slist) {
-		if ((session->sid.id64 == sid) && (session != exclude))
+		if (session->sid.id64 == sid && session != exclude)
 			return true;
 	}
 
@@ -133,7 +138,7 @@ int session_create(struct connection *conn)
 	conn->sess = session;
 
 	conn->sess->initiator = strdup(conn->initiator);
-	if (conn->sess->initiator == NULL) {
+	if (!conn->sess->initiator) {
 		res = -errno;
 		log_error("strdup() failed: %d", res);
 		goto out_free;
@@ -170,7 +175,7 @@ out_free:
 
 void session_free(struct session *session)
 {
-	log_debug(1, "Freeing session sid %#"PRIx64, session->sid.id64);
+	log_debug(1, "Freeing session sid %#" PRIx64, session->sid.id64);
 
 	if (session->target) {
 		struct target *target = session->target;
@@ -179,14 +184,13 @@ void session_free(struct session *session)
 
 		target->sessions_count--;
 		log_debug(1, "target %s, sessions_count %d", target->name,
-			target->sessions_count);
+			  target->sessions_count);
 
 		list_del(&session->slist);
 	}
 
 	free(session->initiator);
 	free(session);
-	return;
 }
 
 struct connection *conn_find(struct session *session, u16 cid)

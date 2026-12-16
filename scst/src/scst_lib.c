@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  scst_lib.c
  *
@@ -21,6 +22,7 @@
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/errno.h>
+#include <linux/fs_struct.h>
 #include <linux/list.h>
 #include <linux/spinlock.h>
 #include <linux/slab.h>
@@ -55,6 +57,15 @@
 #include "scst_priv.h"
 #include "scst_mem.h"
 #include "scst_pres.h"
+#include "scst_lib_priv.h"
+#include "scst_lib_test.h"
+
+#ifndef SCST_KUNIT_ENABLED
+static int scst_alloc_add_tgt_dev(struct scst_session *sess,
+				  struct scst_acg_dev *acg_dev, struct scst_tgt_dev **out_tgt_dev);
+static void scst_free_tgt_dev(struct scst_tgt_dev *tgt_dev);
+static void scst_ext_blocking_done_fn(struct work_struct *work);
+#endif
 
 #undef DEFAULT_SYMBOL_NAMESPACE
 #define DEFAULT_SYMBOL_NAMESPACE	SCST_NAMESPACE
@@ -75,7 +86,7 @@
 static DEFINE_SPINLOCK(scst_global_stpg_list_lock);
 static LIST_HEAD(scst_global_stpg_list);
 
-static void scst_free_acn(struct scst_acn *acn, bool reassign);
+static void scst_free_acn(const struct scst_acn *acn, bool reassign);
 
 struct scsi_io_context {
 	void *data;
@@ -92,22 +103,23 @@ struct scsi_io_context {
 	char sense[SCST_SENSE_BUFFERSIZE];
 #endif
 };
+
 static struct kmem_cache *scsi_io_context_cache;
 static struct workqueue_struct *scst_release_acg_wq;
 
 static int sg_copy(struct scatterlist *dst_sg, struct scatterlist *src_sg,
-	    int nents_to_copy, size_t copy_len);
+		   int nents_to_copy, size_t copy_len);
 
 static void scst_free_descriptors(struct scst_cmd *cmd);
 static bool sg_cmp(struct scatterlist *dst_sg, struct scatterlist *src_sg,
-	    int nents_to_cmp, size_t cmp_len, int *miscompare_offs);
+		   int nents_to_cmp, size_t cmp_len, int *miscompare_offs);
 
 const struct scst_opcode_descriptor scst_op_descr_inquiry = {
 	.od_opcode = INQUIRY,
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 6,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { INQUIRY, 1, 0xFF, 0xFF, 0xFF, SCST_OD_DEFAULT_CONTROL_BYTE },
 };
 EXPORT_SYMBOL(scst_op_descr_inquiry);
@@ -117,7 +129,7 @@ const struct scst_opcode_descriptor scst_op_descr_extended_copy = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 16,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_REG_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_REG_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { EXTENDED_COPY, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 			       0xFF, 0xFF, 0xFF, 0xFF, 0,
 			       SCST_OD_DEFAULT_CONTROL_BYTE },
@@ -129,7 +141,7 @@ const struct scst_opcode_descriptor scst_op_descr_tur = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 6,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { TEST_UNIT_READY, 0, 0, 0, 0, SCST_OD_DEFAULT_CONTROL_BYTE },
 };
 EXPORT_SYMBOL(scst_op_descr_tur);
@@ -139,7 +151,7 @@ const struct scst_opcode_descriptor scst_op_descr_log_select = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 10,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { LOG_SELECT, 3, 0xFF, 0xFF, 0, 0, 0, 0xFF, 0xFF,
 			       SCST_OD_DEFAULT_CONTROL_BYTE },
 };
@@ -150,7 +162,7 @@ const struct scst_opcode_descriptor scst_op_descr_log_sense = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 10,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { LOG_SENSE, 1, 0xFF, 0xFF, 0, 0xFF, 0xFF, 0xFF, 0xFF,
 			       SCST_OD_DEFAULT_CONTROL_BYTE },
 };
@@ -161,7 +173,7 @@ const struct scst_opcode_descriptor scst_op_descr_mode_select6 = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 6,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { MODE_SELECT, 0x11, 0, 0, 0xFF, SCST_OD_DEFAULT_CONTROL_BYTE },
 };
 EXPORT_SYMBOL(scst_op_descr_mode_select6);
@@ -171,7 +183,7 @@ const struct scst_opcode_descriptor scst_op_descr_mode_sense6 = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 6,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { MODE_SENSE, 8, 0xFF, 0xFF, 0xFF, SCST_OD_DEFAULT_CONTROL_BYTE },
 };
 EXPORT_SYMBOL(scst_op_descr_mode_sense6);
@@ -181,7 +193,7 @@ const struct scst_opcode_descriptor scst_op_descr_mode_select10 = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 10,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { MODE_SELECT_10, 0x11, 0, 0, 0, 0, 0, 0xFF, 0xFF,
 			       SCST_OD_DEFAULT_CONTROL_BYTE },
 };
@@ -192,7 +204,7 @@ const struct scst_opcode_descriptor scst_op_descr_mode_sense10 = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 10,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { MODE_SENSE_10, 0x18, 0xFF, 0xFF, 0, 0, 0, 0xFF, 0xFF,
 			       SCST_OD_DEFAULT_CONTROL_BYTE },
 };
@@ -205,8 +217,8 @@ const struct scst_opcode_descriptor scst_op_descr_rtpg = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 12,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
-	.od_cdb_usage_bits = { MAINTENANCE_IN, 0xE0|MI_REPORT_TARGET_PGS, 0, 0,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
+	.od_cdb_usage_bits = { MAINTENANCE_IN, 0xE0 | MI_REPORT_TARGET_PGS, 0, 0,
 			       0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, SCST_OD_DEFAULT_CONTROL_BYTE },
 };
 EXPORT_SYMBOL(scst_op_descr_rtpg);
@@ -218,7 +230,7 @@ const struct scst_opcode_descriptor scst_op_descr_stpg = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 12,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { MAINTENANCE_OUT, MO_SET_TARGET_PGS, 0, 0, 0, 0,
 			       0xFF, 0xFF, 0xFF, 0xFF, 0, SCST_OD_DEFAULT_CONTROL_BYTE },
 };
@@ -229,7 +241,7 @@ const struct scst_opcode_descriptor scst_op_descr_send_diagnostic = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 6,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { SEND_DIAGNOSTIC, 0xF7, 0, 0xFF, 0xFF,
 			       SCST_OD_DEFAULT_CONTROL_BYTE },
 };
@@ -240,7 +252,7 @@ const struct scst_opcode_descriptor scst_op_descr_reserve6 = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 6,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { RESERVE_6, 0, 0, 0, 0, SCST_OD_DEFAULT_CONTROL_BYTE },
 };
 EXPORT_SYMBOL(scst_op_descr_reserve6);
@@ -250,7 +262,7 @@ const struct scst_opcode_descriptor scst_op_descr_release6 = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 6,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { RELEASE_6, 0, 0, 0, 0, SCST_OD_DEFAULT_CONTROL_BYTE },
 };
 EXPORT_SYMBOL(scst_op_descr_release6);
@@ -260,7 +272,7 @@ const struct scst_opcode_descriptor scst_op_descr_reserve10 = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 10,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { RESERVE_10, 0, 0, 0, 0, 0, 0, 0, 0,
 			       SCST_OD_DEFAULT_CONTROL_BYTE },
 };
@@ -271,7 +283,7 @@ const struct scst_opcode_descriptor scst_op_descr_release10 = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 10,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { RELEASE_10, 0, 0, 0, 0, 0, 0, 0, 0,
 			       SCST_OD_DEFAULT_CONTROL_BYTE },
 };
@@ -282,7 +294,7 @@ const struct scst_opcode_descriptor scst_op_descr_pr_in = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 10,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { PERSISTENT_RESERVE_IN, 0x1F, 0, 0, 0, 0, 0, 0xFF, 0xFF,
 			       SCST_OD_DEFAULT_CONTROL_BYTE },
 };
@@ -293,7 +305,7 @@ const struct scst_opcode_descriptor scst_op_descr_pr_out = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 10,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { PERSISTENT_RESERVE_OUT, 0x1F, 0xFF, 0, 0, 0xFF,
 			       0xFF, 0xFF, 0xFF, SCST_OD_DEFAULT_CONTROL_BYTE },
 };
@@ -304,7 +316,7 @@ const struct scst_opcode_descriptor scst_op_descr_report_luns = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 12,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { REPORT_LUNS, 0, 0xFF, 0, 0, 0, 0xFF, 0xFF,
 			       0xFF, 0xFF, 0, SCST_OD_DEFAULT_CONTROL_BYTE },
 };
@@ -315,7 +327,7 @@ const struct scst_opcode_descriptor scst_op_descr_request_sense = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 6,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { REQUEST_SENSE, 1, 0, 0, 0xFF, SCST_OD_DEFAULT_CONTROL_BYTE },
 };
 EXPORT_SYMBOL(scst_op_descr_request_sense);
@@ -327,7 +339,7 @@ const struct scst_opcode_descriptor scst_op_descr_report_supp_tm_fns = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 12,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { MAINTENANCE_IN, MI_REPORT_SUPPORTED_TASK_MANAGEMENT_FUNCTIONS,
 			       0x80, 0, 0, 0, 0xFF, 0xFF, 0xFF,
 			       0xFF, 0, SCST_OD_DEFAULT_CONTROL_BYTE },
@@ -341,7 +353,7 @@ const struct scst_opcode_descriptor scst_op_descr_report_supp_opcodes = {
 	.od_support = 3, /* supported as in the standard */
 	.od_cdb_size = 12,
 	.od_nominal_timeout = SCST_DEFAULT_NOMINAL_TIMEOUT_SEC,
-	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT/HZ,
+	.od_recommended_timeout = SCST_GENERIC_DISK_SMALL_TIMEOUT / HZ,
 	.od_cdb_usage_bits = { MAINTENANCE_IN, MI_REPORT_SUPPORTED_OPERATION_CODES,
 			       0x87, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
 			       0xFF, 0, SCST_OD_DEFAULT_CONTROL_BYTE },
@@ -351,87 +363,87 @@ EXPORT_SYMBOL(scst_op_descr_report_supp_opcodes);
 struct scst_sdbops;
 
 static int get_cdb_info_len_10(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+			       const struct scst_sdbops *sdbops);
 static int get_cdb_info_block_limit(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				    const struct scst_sdbops *sdbops);
 static int get_cdb_info_read_capacity(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				      const struct scst_sdbops *sdbops);
 static int get_cdb_info_serv_act_in(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				    const struct scst_sdbops *sdbops);
 static int get_cdb_info_single(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+			       const struct scst_sdbops *sdbops);
 static int get_cdb_info_read_pos(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				 const struct scst_sdbops *sdbops);
 static int get_cdb_info_prevent_allow_medium_removal(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+						     const struct scst_sdbops *sdbops);
 static int get_cdb_info_start_stop(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				   const struct scst_sdbops *sdbops);
 static int get_cdb_info_len_3_read_elem_stat(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+					     const struct scst_sdbops *sdbops);
 static int get_cdb_info_len_2(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+			      const struct scst_sdbops *sdbops);
 static int get_cdb_info_fmt(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+			    const struct scst_sdbops *sdbops);
 	static int get_cdb_info_verify6(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+					const struct scst_sdbops *sdbops);
 static int get_cdb_info_verify10(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				 const struct scst_sdbops *sdbops);
 static int get_cdb_info_verify12(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				 const struct scst_sdbops *sdbops);
 static int get_cdb_info_verify16(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				 const struct scst_sdbops *sdbops);
 static int get_cdb_info_len_1(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+			      const struct scst_sdbops *sdbops);
 static int get_cdb_info_lba_3_len_1_256_read(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+					     const struct scst_sdbops *sdbops);
 static int get_cdb_info_lba_3_len_1_256_write(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+					      const struct scst_sdbops *sdbops);
 static int get_cdb_info_bidi_lba_4_len_2(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+					 const struct scst_sdbops *sdbops);
 static int get_cdb_info_len_3(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+			      const struct scst_sdbops *sdbops);
 static int get_cdb_info_len_4(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+			      const struct scst_sdbops *sdbops);
 static int get_cdb_info_none(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+			     const struct scst_sdbops *sdbops);
 static int get_cdb_info_lba_2_none(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				   const struct scst_sdbops *sdbops);
 static int get_cdb_info_lba_4_len_2(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				    const struct scst_sdbops *sdbops);
 static int get_cdb_info_read_10(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				const struct scst_sdbops *sdbops);
 static int get_cdb_info_lba_4_len_2_wrprotect(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+					      const struct scst_sdbops *sdbops);
 static int get_cdb_info_lba_4_none(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				   const struct scst_sdbops *sdbops);
 static int get_cdb_info_lba_4_len_4_rdprotect(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+					      const struct scst_sdbops *sdbops);
 static int get_cdb_info_lba_4_len_4_wrprotect(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+					      const struct scst_sdbops *sdbops);
 static int get_cdb_info_read_16(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				const struct scst_sdbops *sdbops);
 static int get_cdb_info_lba_8_len_4_wrprotect(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+					      const struct scst_sdbops *sdbops);
 static int get_cdb_info_lba_8_none(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				   const struct scst_sdbops *sdbops);
 static int get_cdb_info_write_same10(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				     const struct scst_sdbops *sdbops);
 static int get_cdb_info_write_same16(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				     const struct scst_sdbops *sdbops);
 static int get_cdb_info_compare_and_write(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+					  const struct scst_sdbops *sdbops);
 static int get_cdb_info_ext_copy(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				 const struct scst_sdbops *sdbops);
 static int get_cdb_info_apt(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+			    const struct scst_sdbops *sdbops);
 static int get_cdb_info_min(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+			    const struct scst_sdbops *sdbops);
 static int get_cdb_info_mo(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+			   const struct scst_sdbops *sdbops);
 static int get_cdb_info_var_len(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+				const struct scst_sdbops *sdbops);
 static int get_cdb_info_dyn_runtime_attr(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops);
+					 const struct scst_sdbops *sdbops);
 
 /*
  * +=====================================-============-======-
@@ -455,8 +467,8 @@ static int get_cdb_info_dyn_runtime_attr(struct scst_cmd *cmd,
 #define SCST_CDB_NOTSUPP    ' '	/* don't use */
 
 struct scst_sdbops {
-	uint8_t ops;		/* SCSI-2 op codes */
-	uint8_t devkey[16] __nonstring;	/* Key for every device type M,O,V,R
+	u8 ops;		/* SCSI-2 op codes */
+	u8 devkey[16] __nonstring;	/* Key for every device type M,O,V,R
 					 * type_disk      devkey[0]
 					 * type_tape      devkey[1]
 					 * type_printer   devkey[2]
@@ -474,11 +486,11 @@ struct scst_sdbops {
 					 * type_reserv    devkey[E]
 					 * type_reserv    devkey[F]
 					 */
-	uint8_t info_lba_off;	/* LBA offset in cdb */
-	uint8_t info_lba_len;	/* LBA length in cdb */
-	uint8_t info_len_off;	/* length offset in cdb */
-	uint8_t info_len_len;	/* length of length in cdb */
-	uint8_t info_data_direction;
+	u8 info_lba_off;	/* LBA offset in cdb */
+	u8 info_lba_len;	/* LBA length in cdb */
+	u8 info_len_off;	/* length offset in cdb */
+	u8 info_len_len;	/* length of length in cdb */
+	u8 info_data_direction;
 				/*
 				 * init --> target: SCST_DATA_WRITE
 				 * target --> init: SCST_DATA_READ
@@ -486,8 +498,8 @@ struct scst_sdbops {
 				 *		     SCST_DATA_WRITE
 				 */
 	/* If not zero, logarithm base 2 of the maximum data buffer length. */
-	uint8_t log2_max_buf_len;
-	uint32_t info_op_flags;	/* various flags of this opcode */
+	u8 log2_max_buf_len;
+	u32 info_op_flags;	/* various flags of this opcode */
 	const char *info_op_name;/* op code SCSI full name */
 	int (*get_cdb_info)(struct scst_cmd *cmd, const struct scst_sdbops *sdbops);
 };
@@ -536,46 +548,46 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	 .info_op_name = "TEST UNIT READY",
 	 .info_data_direction = SCST_DATA_NONE,
 	 /* Let's be HQ to don't look dead under high load */
-	 .info_op_flags = SCST_SMALL_TIMEOUT|SCST_IMPLICIT_HQ|
-			 SCST_REG_RESERVE_ALLOWED|SCST_WRITE_EXCL_ALLOWED|
+	 .info_op_flags = SCST_SMALL_TIMEOUT | SCST_IMPLICIT_HQ |
+			 SCST_REG_RESERVE_ALLOWED | SCST_WRITE_EXCL_ALLOWED |
 #ifdef CONFIG_SCST_TEST_IO_IN_SIRQ
-			 SCST_TEST_IO_IN_SIRQ_ALLOWED|
+			 SCST_TEST_IO_IN_SIRQ_ALLOWED |
 #endif
 			 SCST_EXCL_ACCESS_ALLOWED,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x01, .devkey = " M              ",
 	 .info_op_name = "REWIND",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_LONG_TIMEOUT|SCST_WRITE_EXCL_ALLOWED,
+	 .info_op_flags = SCST_LONG_TIMEOUT | SCST_WRITE_EXCL_ALLOWED,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x03, .devkey = "MMMMMMMMMMMMMMMM",
 	 .info_op_name = "REQUEST SENSE",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_SMALL_TIMEOUT|SCST_SKIP_UA|SCST_LOCAL_CMD|
-		 SCST_REG_RESERVE_ALLOWED|SCST_WRITE_EXCL_ALLOWED|
+	 .info_op_flags = SCST_SMALL_TIMEOUT | SCST_SKIP_UA | SCST_LOCAL_CMD |
+		 SCST_REG_RESERVE_ALLOWED | SCST_WRITE_EXCL_ALLOWED |
 		 SCST_EXCL_ACCESS_ALLOWED,
 	 .info_len_off = 4, .info_len_len = 1,
 	 .get_cdb_info = get_cdb_info_len_1},
 	{.ops = 0x04, .devkey = "M    O O        ",
 	 .info_op_name = "FORMAT UNIT",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_LONG_TIMEOUT|SCST_WRITE_MEDIUM|SCST_STRICTLY_SERIALIZED,
+	 .info_op_flags = SCST_LONG_TIMEOUT | SCST_WRITE_MEDIUM | SCST_STRICTLY_SERIALIZED,
 	 .get_cdb_info = get_cdb_info_fmt},
 	{.ops = 0x04, .devkey = " O              ",
 	 .info_op_name = "FORMAT MEDIUM",
 	 .info_data_direction = SCST_DATA_WRITE,
-	 .info_op_flags = SCST_LONG_TIMEOUT|SCST_WRITE_MEDIUM|SCST_STRICTLY_SERIALIZED,
+	 .info_op_flags = SCST_LONG_TIMEOUT | SCST_WRITE_MEDIUM | SCST_STRICTLY_SERIALIZED,
 	 .info_len_off = 3, .get_cdb_info = get_cdb_info_len_2},
 	{.ops = 0x04, .devkey = "  O             ",
 	 .info_op_name = "FORMAT",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_WRITE_MEDIUM|SCST_STRICTLY_SERIALIZED,
+	 .info_op_flags = SCST_WRITE_MEDIUM | SCST_STRICTLY_SERIALIZED,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x05, .devkey = "VMVVVV  V       ",
 	 .info_op_name = "READ BLOCK LIMITS",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_SMALL_TIMEOUT|SCST_REG_RESERVE_ALLOWED|
-		SCST_WRITE_EXCL_ALLOWED|SCST_EXCL_ACCESS_ALLOWED,
+	 .info_op_flags = SCST_SMALL_TIMEOUT | SCST_REG_RESERVE_ALLOWED |
+		SCST_WRITE_EXCL_ALLOWED | SCST_EXCL_ACCESS_ALLOWED,
 	 .get_cdb_info = get_cdb_info_block_limit},
 	{.ops = 0x07, .devkey = "        O       ",
 	 .info_op_name = "INITIALIZE ELEMENT STATUS",
@@ -590,9 +602,9 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x08, .devkey = "O               ",
 	 .info_op_name = "READ(6)",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED |
 #ifdef CONFIG_SCST_TEST_IO_IN_SIRQ
-			 SCST_TEST_IO_IN_SIRQ_ALLOWED|
+			 SCST_TEST_IO_IN_SIRQ_ALLOWED |
 #endif
 			 SCST_WRITE_EXCL_ALLOWED,
 	 .info_lba_off = 1, .info_lba_len = 3,
@@ -601,7 +613,7 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x08, .devkey = " MV  O OV       ",
 	 .info_op_name = "READ(6)",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED |
 			 SCST_WRITE_EXCL_ALLOWED,
 	 .info_len_off = 2, .info_len_len = 3,
 	 .get_cdb_info = get_cdb_info_len_3},
@@ -620,9 +632,9 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x0A, .devkey = "O               ",
 	 .info_op_name = "WRITE(6)",
 	 .info_data_direction = SCST_DATA_WRITE,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED |
 #ifdef CONFIG_SCST_TEST_IO_IN_SIRQ
-			  SCST_TEST_IO_IN_SIRQ_ALLOWED|
+			  SCST_TEST_IO_IN_SIRQ_ALLOWED |
 #endif
 			  SCST_WRITE_MEDIUM,
 	 .info_lba_off = 1, .info_lba_len = 3,
@@ -631,7 +643,7 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x0A, .devkey = " M  O  OV       ",
 	 .info_op_name = "WRITE(6)",
 	 .info_data_direction = SCST_DATA_WRITE,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|SCST_WRITE_MEDIUM,
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED | SCST_WRITE_MEDIUM,
 	 .info_len_off = 2, .info_len_len = 3,
 	 .get_cdb_info = get_cdb_info_len_3},
 	{.ops = 0x0A, .devkey = "  M             ",
@@ -660,7 +672,7 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x0B, .devkey = " O              ",
 	 .info_op_name = "SET CAPACITY",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_WRITE_MEDIUM|SCST_STRICTLY_SERIALIZED,
+	 .info_op_flags = SCST_WRITE_MEDIUM | SCST_STRICTLY_SERIALIZED,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x0B, .devkey = "  O             ",
 	 .info_op_name = "SLEW AND PRINT",
@@ -675,12 +687,12 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x0D, .devkey = " VVVVV  V       ",
 	 .info_op_name = "PARTITION",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_LONG_TIMEOUT|SCST_WRITE_MEDIUM,
+	 .info_op_flags = SCST_LONG_TIMEOUT | SCST_WRITE_MEDIUM,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x0F, .devkey = " OVVVV  V       ",
 	 .info_op_name = "READ REVERSE",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED |
 			 SCST_WRITE_EXCL_ALLOWED,
 	 .info_len_off = 12, .info_len_len = 3,
 	 .get_cdb_info = get_cdb_info_len_3},
@@ -697,27 +709,27 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x11, .devkey = "VMVVVV          ",
 	 .info_op_name = "SPACE",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_LONG_TIMEOUT|
+	 .info_op_flags = SCST_LONG_TIMEOUT |
 			 SCST_WRITE_EXCL_ALLOWED,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x12, .devkey = "MMMMMMMMMMMMMMMM",
 	 .info_op_name = "INQUIRY",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_SMALL_TIMEOUT|SCST_IMPLICIT_HQ|SCST_SKIP_UA|
-		SCST_REG_RESERVE_ALLOWED|SCST_WRITE_EXCL_ALLOWED|
+	 .info_op_flags = SCST_SMALL_TIMEOUT | SCST_IMPLICIT_HQ | SCST_SKIP_UA |
+		SCST_REG_RESERVE_ALLOWED | SCST_WRITE_EXCL_ALLOWED |
 		SCST_EXCL_ACCESS_ALLOWED,
 	 .info_len_off = 3, .info_len_len = 2,
 	 .get_cdb_info = get_cdb_info_len_2},
 	{.ops = 0x13, .devkey = " O              ",
 	 .info_op_name = "VERIFY(6)",
 	 .info_data_direction = SCST_DATA_UNKNOWN,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|SCST_WRITE_EXCL_ALLOWED,
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED | SCST_WRITE_EXCL_ALLOWED,
 	 .info_len_off = 2, .info_len_len = 3,
 	 .get_cdb_info = get_cdb_info_verify6},
 	{.ops = 0x14, .devkey = " OOVVV          ",
 	 .info_op_name = "RECOVER BUFFERED DATA",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|SCST_WRITE_EXCL_ALLOWED,
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED | SCST_WRITE_EXCL_ALLOWED,
 	 .info_len_off = 2, .info_len_len = 3,
 	 .get_cdb_info = get_cdb_info_len_3},
 	{.ops = 0x15, .devkey = "OMOOOOOOOOOOOOOO",
@@ -729,21 +741,21 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x16, .devkey = "MMMMMMMMMMMMMMMM",
 	 .info_op_name = "RESERVE(6)",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_SMALL_TIMEOUT|SCST_LOCAL_CMD|SCST_SERIALIZED|
-			 SCST_WRITE_EXCL_ALLOWED|SCST_EXCL_ACCESS_ALLOWED|
+	 .info_op_flags = SCST_SMALL_TIMEOUT | SCST_LOCAL_CMD | SCST_SERIALIZED |
+			 SCST_WRITE_EXCL_ALLOWED | SCST_EXCL_ACCESS_ALLOWED |
 			 SCST_SCSI_ATOMIC/* see comment in scst_cmd_overlap() */,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x17, .devkey = "MMMMMMMMMMMMMMMM",
 	 .info_op_name = "RELEASE(6)",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_SMALL_TIMEOUT|SCST_LOCAL_CMD|SCST_SERIALIZED|
-		SCST_REG_RESERVE_ALLOWED|SCST_WRITE_EXCL_ALLOWED|
+	 .info_op_flags = SCST_SMALL_TIMEOUT | SCST_LOCAL_CMD | SCST_SERIALIZED |
+		SCST_REG_RESERVE_ALLOWED | SCST_WRITE_EXCL_ALLOWED |
 		SCST_EXCL_ACCESS_ALLOWED,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x19, .devkey = " MVVVV          ",
 	 .info_op_name = "ERASE",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_LONG_TIMEOUT|SCST_WRITE_MEDIUM,
+	 .info_op_flags = SCST_LONG_TIMEOUT | SCST_WRITE_MEDIUM,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x1A, .devkey = "OMOOOOOOOOOOOOOO",
 	 .info_op_name = "MODE SENSE(6)",
@@ -811,8 +823,8 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x25, .devkey = "M   MM M        ",
 	 .info_op_name = "READ CAPACITY",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_IMPLICIT_HQ|SCST_REG_RESERVE_ALLOWED|
-		SCST_WRITE_EXCL_ALLOWED|SCST_EXCL_ACCESS_ALLOWED,
+	 .info_op_flags = SCST_IMPLICIT_HQ | SCST_REG_RESERVE_ALLOWED |
+		SCST_WRITE_EXCL_ALLOWED | SCST_EXCL_ACCESS_ALLOWED,
 	 .log2_max_buf_len = 3,
 	 .get_cdb_info = get_cdb_info_read_capacity},
 	{.ops = 0x25, .devkey = "      O         ",
@@ -824,9 +836,9 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x28, .devkey = "M   MMMM        ",
 	 .info_op_name = "READ(10)",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED |
 #ifdef CONFIG_SCST_TEST_IO_IN_SIRQ
-			 SCST_TEST_IO_IN_SIRQ_ALLOWED|
+			 SCST_TEST_IO_IN_SIRQ_ALLOWED |
 #endif
 			 SCST_WRITE_EXCL_ALLOWED,
 	 .info_lba_off = 2, .info_lba_len = 4,
@@ -847,9 +859,9 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x2A, .devkey = "O   MO M        ",
 	 .info_op_name = "WRITE(10)",
 	 .info_data_direction = SCST_DATA_WRITE,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED |
 #ifdef CONFIG_SCST_TEST_IO_IN_SIRQ
-			  SCST_TEST_IO_IN_SIRQ_ALLOWED|
+			  SCST_TEST_IO_IN_SIRQ_ALLOWED |
 #endif
 			  SCST_WRITE_MEDIUM,
 	 .info_lba_off = 2, .info_lba_len = 4,
@@ -870,7 +882,7 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x2B, .devkey = " O              ",
 	 .info_op_name = "LOCATE",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_LONG_TIMEOUT|SCST_WRITE_EXCL_ALLOWED,
+	 .info_op_flags = SCST_LONG_TIMEOUT | SCST_WRITE_EXCL_ALLOWED,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x2B, .devkey = "        O       ",
 	 .info_op_name = "POSITION TO ELEMENT",
@@ -886,7 +898,7 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x2C, .devkey = "V    O O        ",
 	 .info_op_name = "ERASE(10)",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_LONG_TIMEOUT|SCST_WRITE_MEDIUM,
+	 .info_op_flags = SCST_LONG_TIMEOUT | SCST_WRITE_MEDIUM,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x2D, .devkey = "V   O  O        ",
 	 .info_op_name = "READ UPDATED BLOCK",
@@ -896,14 +908,14 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x2E, .devkey = "O   OO O        ",
 	 .info_op_name = "WRITE AND VERIFY(10)",
 	 .info_data_direction = SCST_DATA_WRITE,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|SCST_WRITE_MEDIUM,
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED | SCST_WRITE_MEDIUM,
 	 .info_lba_off = 2, .info_lba_len = 4,
 	 .info_len_off = 7, .info_len_len = 2,
 	 .get_cdb_info = get_cdb_info_lba_4_len_2_wrprotect},
 	{.ops = 0x2F, .devkey = "O   OO O        ",
 	 .info_op_name = "VERIFY(10)",
 	 .info_data_direction = SCST_DATA_UNKNOWN,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|SCST_WRITE_EXCL_ALLOWED,
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED | SCST_WRITE_EXCL_ALLOWED,
 	 .info_lba_off = 2, .info_lba_len = 4,
 	 .info_len_off = 7, .info_len_len = 2,
 	 .get_cdb_info = get_cdb_info_verify10},
@@ -915,7 +927,7 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x34, .devkey = " O              ",
 	 .info_op_name = "READ POSITION",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_SMALL_TIMEOUT|SCST_WRITE_EXCL_ALLOWED,
+	 .info_op_flags = SCST_SMALL_TIMEOUT | SCST_WRITE_EXCL_ALLOWED,
 	 .info_len_off = 7, .info_len_len = 2,
 	 .get_cdb_info = get_cdb_info_read_pos},
 	{.ops = 0x34, .devkey = "      O         ",
@@ -1001,7 +1013,7 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x41, .devkey = "O               ",
 	 .info_op_name = "WRITE SAME(10)",
 	 .info_data_direction = SCST_DATA_WRITE,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|SCST_WRITE_MEDIUM,
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED | SCST_WRITE_MEDIUM,
 	 .info_lba_off = 2, .info_lba_len = 4,
 	 .info_len_off = 7, .info_len_len = 2,
 	 .get_cdb_info = get_cdb_info_write_same10},
@@ -1014,7 +1026,7 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x42, .devkey = "O               ",
 	 .info_op_name = "UNMAP",
 	 .info_data_direction = SCST_DATA_WRITE,
-	 .info_op_flags = SCST_WRITE_MEDIUM|SCST_DESCRIPTORS_BASED,
+	 .info_op_flags = SCST_WRITE_MEDIUM | SCST_DESCRIPTORS_BASED,
 	 .info_len_off = 7, .info_len_len = 2,
 	 .get_cdb_info = get_cdb_info_len_2},
 	{.ops = 0x43, .devkey = "     O          ",
@@ -1026,7 +1038,7 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x44, .devkey = " M              ",
 	 .info_op_name = "REPORT DENSITY SUPPORT",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_REG_RESERVE_ALLOWED|SCST_WRITE_EXCL_ALLOWED|
+	 .info_op_flags = SCST_REG_RESERVE_ALLOWED | SCST_WRITE_EXCL_ALLOWED |
 			SCST_EXCL_ACCESS_ALLOWED,
 	 .info_len_off = 7, .info_len_len = 2,
 	 .get_cdb_info = get_cdb_info_len_2},
@@ -1082,8 +1094,8 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x4D, .devkey = "OOOOOOOOOOOOOOOO",
 	 .info_op_name = "LOG SENSE",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_SMALL_TIMEOUT|SCST_REG_RESERVE_ALLOWED|
-			SCST_WRITE_EXCL_ALLOWED|SCST_EXCL_ACCESS_ALLOWED,
+	 .info_op_flags = SCST_SMALL_TIMEOUT | SCST_REG_RESERVE_ALLOWED |
+			SCST_WRITE_EXCL_ALLOWED | SCST_EXCL_ACCESS_ALLOWED,
 	 .info_len_off = 7, .info_len_len = 2,
 	 .get_cdb_info = get_cdb_info_len_2},
 	{.ops = 0x4E, .devkey = "     O          ",
@@ -1120,7 +1132,7 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x53, .devkey = "O               ",
 	 .info_op_name = "XDWRITEREAD(10)",
 	 .info_data_direction = SCST_DATA_BIDI,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|SCST_WRITE_MEDIUM,
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED | SCST_WRITE_MEDIUM,
 	 .info_lba_off = 2, .info_lba_len = 4,
 	 .info_len_off = 7, .info_len_len = 2,
 	 .get_cdb_info = get_cdb_info_bidi_lba_4_len_2},
@@ -1144,15 +1156,15 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x56, .devkey = "OOOOOOOOOOOOOOOO",
 	 .info_op_name = "RESERVE(10)",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_SMALL_TIMEOUT|SCST_LOCAL_CMD|SCST_SERIALIZED|
-			SCST_WRITE_EXCL_ALLOWED|SCST_EXCL_ACCESS_ALLOWED|
+	 .info_op_flags = SCST_SMALL_TIMEOUT | SCST_LOCAL_CMD | SCST_SERIALIZED |
+			SCST_WRITE_EXCL_ALLOWED | SCST_EXCL_ACCESS_ALLOWED |
 			SCST_SCSI_ATOMIC/* see comment in scst_cmd_overlap() */,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x57, .devkey = "OOOOOOOOOOOOOOOO",
 	 .info_op_name = "RELEASE(10)",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_SMALL_TIMEOUT|SCST_LOCAL_CMD|SCST_SERIALIZED|
-			SCST_REG_RESERVE_ALLOWED|SCST_WRITE_EXCL_ALLOWED|
+	 .info_op_flags = SCST_SMALL_TIMEOUT | SCST_LOCAL_CMD | SCST_SERIALIZED |
+			SCST_REG_RESERVE_ALLOWED | SCST_WRITE_EXCL_ALLOWED |
 			SCST_EXCL_ACCESS_ALLOWED,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x58, .devkey = "     O          ",
@@ -1187,15 +1199,15 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x5E, .devkey = "OOOOO OOOO      ",
 	 .info_op_name = "PERSISTENT RESERVE IN",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_SMALL_TIMEOUT|SCST_LOCAL_CMD|SCST_SERIALIZED|
-			SCST_WRITE_EXCL_ALLOWED|SCST_EXCL_ACCESS_ALLOWED,
+	 .info_op_flags = SCST_SMALL_TIMEOUT | SCST_LOCAL_CMD | SCST_SERIALIZED |
+			SCST_WRITE_EXCL_ALLOWED | SCST_EXCL_ACCESS_ALLOWED,
 	 .info_len_off = 5, .info_len_len = 4,
 	 .get_cdb_info = get_cdb_info_len_4},
 	{.ops = 0x5F, .devkey = "OOOOO OOOO      ",
 	 .info_op_name = "PERSISTENT RESERVE OUT",
 	 .info_data_direction = SCST_DATA_WRITE,
-	 .info_op_flags = SCST_SMALL_TIMEOUT|SCST_LOCAL_CMD|SCST_SERIALIZED|
-			SCST_WRITE_EXCL_ALLOWED|SCST_EXCL_ACCESS_ALLOWED,
+	 .info_op_flags = SCST_SMALL_TIMEOUT | SCST_LOCAL_CMD | SCST_SERIALIZED |
+			SCST_WRITE_EXCL_ALLOWED | SCST_EXCL_ACCESS_ALLOWED,
 	 .info_len_off = 5, .info_len_len = 4,
 	 .get_cdb_info = get_cdb_info_len_4},
 
@@ -1227,14 +1239,14 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x83, .devkey = "O               ", /* implemented only for disks */
 	 .info_op_name = "EXTENDED COPY",
 	 .info_data_direction = SCST_DATA_WRITE,
-	 .info_op_flags = SCST_WRITE_MEDIUM|SCST_CAN_GEN_3PARTY_COMMANDS|
-				SCST_LOCAL_CMD|SCST_DESCRIPTORS_BASED,
+	 .info_op_flags = SCST_WRITE_MEDIUM | SCST_CAN_GEN_3PARTY_COMMANDS |
+				SCST_LOCAL_CMD | SCST_DESCRIPTORS_BASED,
 	 .info_len_off = 10, .info_len_len = 4,
 	 .get_cdb_info = get_cdb_info_ext_copy},
 	{.ops = 0x84, .devkey = "O               ", /* implemented only for disks */
 	 .info_op_name = "RECEIVE COPY RESULT",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_LOCAL_CMD|SCST_WRITE_EXCL_ALLOWED|SCST_EXCL_ACCESS_ALLOWED,
+	 .info_op_flags = SCST_LOCAL_CMD | SCST_WRITE_EXCL_ALLOWED | SCST_EXCL_ACCESS_ALLOWED,
 	 .info_len_off = 10, .info_len_len = 4,
 	 .get_cdb_info = get_cdb_info_len_4},
 	{.ops = 0x85, .devkey = "O    O        O ",
@@ -1246,21 +1258,21 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x86, .devkey = "OOOOOOOOOO      ",
 	 .info_op_name = "ACCESS CONTROL IN",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_REG_RESERVE_ALLOWED|SCST_WRITE_EXCL_ALLOWED|
+	 .info_op_flags = SCST_REG_RESERVE_ALLOWED | SCST_WRITE_EXCL_ALLOWED |
 				SCST_EXCL_ACCESS_ALLOWED,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x87, .devkey = "OOOOOOOOOO      ",
 	 .info_op_name = "ACCESS CONTROL OUT",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_REG_RESERVE_ALLOWED|SCST_WRITE_EXCL_ALLOWED|
+	 .info_op_flags = SCST_REG_RESERVE_ALLOWED | SCST_WRITE_EXCL_ALLOWED |
 				SCST_EXCL_ACCESS_ALLOWED,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x88, .devkey = "M   MMMM        ",
 	 .info_op_name = "READ(16)",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED |
 #ifdef CONFIG_SCST_TEST_IO_IN_SIRQ
-			 SCST_TEST_IO_IN_SIRQ_ALLOWED|
+			 SCST_TEST_IO_IN_SIRQ_ALLOWED |
 #endif
 			 SCST_WRITE_EXCL_ALLOWED,
 	 .info_lba_off = 2, .info_lba_len = 8,
@@ -1269,18 +1281,18 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x89, .devkey = "O               ",
 	 .info_op_name = "COMPARE AND WRITE",
 	 .info_data_direction = SCST_DATA_WRITE,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|
-			  SCST_LOCAL_CMD|
-			  SCST_WRITE_MEDIUM|SCST_SCSI_ATOMIC,
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED |
+			  SCST_LOCAL_CMD |
+			  SCST_WRITE_MEDIUM | SCST_SCSI_ATOMIC,
 	 .info_lba_off = 2, .info_lba_len = 8,
 	 .info_len_off = 13, .info_len_len = 1,
 	 .get_cdb_info = get_cdb_info_compare_and_write},
 	{.ops = 0x8A, .devkey = "O   OO O        ",
 	 .info_op_name = "WRITE(16)",
 	 .info_data_direction = SCST_DATA_WRITE,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED |
 #ifdef CONFIG_SCST_TEST_IO_IN_SIRQ
-			  SCST_TEST_IO_IN_SIRQ_ALLOWED|
+			  SCST_TEST_IO_IN_SIRQ_ALLOWED |
 #endif
 			  SCST_WRITE_MEDIUM,
 	 .info_lba_off = 2, .info_lba_len = 8,
@@ -1301,14 +1313,14 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x8E, .devkey = "O   OO O        ",
 	 .info_op_name = "WRITE AND VERIFY(16)",
 	 .info_data_direction = SCST_DATA_WRITE,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|SCST_WRITE_MEDIUM,
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED | SCST_WRITE_MEDIUM,
 	 .info_lba_off = 2, .info_lba_len = 8,
 	 .info_len_off = 10, .info_len_len = 4,
 	 .get_cdb_info = get_cdb_info_lba_8_len_4_wrprotect},
 	{.ops = 0x8F, .devkey = "O   OO O        ",
 	 .info_op_name = "VERIFY(16)",
 	 .info_data_direction = SCST_DATA_UNKNOWN,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|SCST_WRITE_EXCL_ALLOWED,
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED | SCST_WRITE_EXCL_ALLOWED,
 	 .info_lba_off = 2, .info_lba_len = 8,
 	 .info_len_off = 10, .info_len_len = 4,
 	 .get_cdb_info = get_cdb_info_verify16},
@@ -1328,7 +1340,7 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x91, .devkey = " M              ",
 	 .info_op_name = "SPACE(16)",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_LONG_TIMEOUT|SCST_WRITE_EXCL_ALLOWED,
+	 .info_op_flags = SCST_LONG_TIMEOUT | SCST_WRITE_EXCL_ALLOWED,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x92, .devkey = "O   OO O        ",
 	 .info_op_name = "LOCK UNLOCK CACHE(16)",
@@ -1338,19 +1350,19 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0x92, .devkey = " O              ",
 	 .info_op_name = "LOCATE(16)",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_LONG_TIMEOUT|SCST_WRITE_EXCL_ALLOWED,
+	 .info_op_flags = SCST_LONG_TIMEOUT | SCST_WRITE_EXCL_ALLOWED,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x93, .devkey = "O               ",
 	 .info_op_name = "WRITE SAME(16)",
 	 .info_data_direction = SCST_DATA_WRITE,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|SCST_WRITE_MEDIUM,
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED | SCST_WRITE_MEDIUM,
 	 .info_lba_off = 2, .info_lba_len = 8,
 	 .info_len_off = 10, .info_len_len = 4,
 	 .get_cdb_info = get_cdb_info_write_same16},
 	{.ops = 0x93, .devkey = " M              ",
 	 .info_op_name = "ERASE(16)",
 	 .info_data_direction = SCST_DATA_NONE,
-	 .info_op_flags = SCST_LONG_TIMEOUT|SCST_WRITE_MEDIUM,
+	 .info_op_flags = SCST_LONG_TIMEOUT | SCST_WRITE_MEDIUM,
 	 .get_cdb_info = get_cdb_info_none},
 	{.ops = 0x9E, .devkey = "O               ",
 	 .info_op_name = "SERVICE ACTION IN",
@@ -1362,10 +1374,10 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0xA0, .devkey = "VVVVVVVVVV  M   ",
 	 .info_op_name = "REPORT LUNS",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_SMALL_TIMEOUT|SCST_IMPLICIT_HQ|SCST_SKIP_UA|
-			 SCST_FULLY_LOCAL_CMD|SCST_LOCAL_CMD|
-			 SCST_REG_RESERVE_ALLOWED|
-			 SCST_WRITE_EXCL_ALLOWED|SCST_EXCL_ACCESS_ALLOWED,
+	 .info_op_flags = SCST_SMALL_TIMEOUT | SCST_IMPLICIT_HQ | SCST_SKIP_UA |
+			 SCST_FULLY_LOCAL_CMD | SCST_LOCAL_CMD |
+			 SCST_REG_RESERVE_ALLOWED |
+			 SCST_WRITE_EXCL_ALLOWED | SCST_EXCL_ACCESS_ALLOWED,
 	 .info_len_off = 6, .info_len_len = 4,
 	 .get_cdb_info = get_cdb_info_len_4},
 	{.ops = 0xA1, .devkey = "O    O        O ",
@@ -1382,7 +1394,7 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0xA2, .devkey = "OO   O          ",
 	 .info_op_name = "SECURITY PROTOCOL IN",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_REG_RESERVE_ALLOWED|SCST_WRITE_EXCL_ALLOWED,
+	 .info_op_flags = SCST_REG_RESERVE_ALLOWED | SCST_WRITE_EXCL_ALLOWED,
 	 .info_len_off = 6, .info_len_len = 4,
 	 .get_cdb_info = get_cdb_info_len_4},
 	{.ops = 0xA3, .devkey = "     O          ",
@@ -1438,9 +1450,9 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0xA8, .devkey = "O   OO O        ",
 	 .info_op_name = "READ(12)",
 	 .info_data_direction = SCST_DATA_READ,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED |
 #ifdef CONFIG_SCST_TEST_IO_IN_SIRQ
-			 SCST_TEST_IO_IN_SIRQ_ALLOWED|
+			 SCST_TEST_IO_IN_SIRQ_ALLOWED |
 #endif
 			 SCST_WRITE_EXCL_ALLOWED,
 	 .info_lba_off = 2, .info_lba_len = 4,
@@ -1454,9 +1466,9 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0xAA, .devkey = "O   OO O        ",
 	 .info_op_name = "WRITE(12)",
 	 .info_data_direction = SCST_DATA_WRITE,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED |
 #ifdef CONFIG_SCST_TEST_IO_IN_SIRQ
-			  SCST_TEST_IO_IN_SIRQ_ALLOWED|
+			  SCST_TEST_IO_IN_SIRQ_ALLOWED |
 #endif
 			  SCST_WRITE_MEDIUM,
 	 .info_lba_off = 2, .info_lba_len = 4,
@@ -1493,14 +1505,14 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 	{.ops = 0xAE, .devkey = "O   OO O        ",
 	 .info_op_name = "WRITE AND VERIFY(12)",
 	 .info_data_direction = SCST_DATA_WRITE,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|SCST_WRITE_MEDIUM,
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED | SCST_WRITE_MEDIUM,
 	 .info_lba_off = 2, .info_lba_len = 4,
 	 .info_len_off = 6, .info_len_len = 4,
 	 .get_cdb_info = get_cdb_info_lba_4_len_4_wrprotect},
 	{.ops = 0xAF, .devkey = "O   OO O        ",
 	 .info_op_name = "VERIFY(12)",
 	 .info_data_direction = SCST_DATA_UNKNOWN,
-	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|SCST_WRITE_EXCL_ALLOWED,
+	 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED | SCST_WRITE_EXCL_ALLOWED,
 	 .info_lba_off = 2, .info_lba_len = 4,
 	 .info_len_off = 6, .info_len_len = 4,
 	 .get_cdb_info = get_cdb_info_verify12},
@@ -1636,28 +1648,30 @@ static const struct scst_sdbops scst_scsi_op_table[] = {
 #define SCST_CDB_TBL_SIZE	(ARRAY_SIZE(scst_scsi_op_table))
 
 static void scst_del_tgt_dev(struct scst_tgt_dev *tgt_dev);
-static void scst_free_tgt_dev(struct scst_tgt_dev *tgt_dev);
 static void scst_check_internal_sense(struct scst_device *dev, int result,
-	uint8_t *sense, int sense_len);
+				      u8 *sense, int sense_len);
 static void scst_queue_report_luns_changed_UA(struct scst_session *sess,
-	int flags);
+					      int flags);
 static void __scst_check_set_UA(struct scst_tgt_dev *tgt_dev,
-	const uint8_t *sense, int sense_len, int flags);
+				const u8 *sense, int sense_len, int flags);
 static void scst_alloc_set_UA(struct scst_tgt_dev *tgt_dev,
-	const uint8_t *sense, int sense_len, int flags);
+			      const u8 *sense, int sense_len, int flags);
 static void scst_free_all_UA(struct scst_tgt_dev *tgt_dev);
 static void scst_release_space(struct scst_cmd *cmd);
 static void scst_clear_reservation(struct scst_tgt_dev *tgt_dev);
-static int scst_alloc_add_tgt_dev(struct scst_session *sess,
-	struct scst_acg_dev *acg_dev, struct scst_tgt_dev **out_tgt_dev);
 static void scst_tgt_retry_timer_fn(struct timer_list *timer);
 
 #ifdef CONFIG_SCST_DEBUG_TM
 static void tm_dbg_init_tgt_dev(struct scst_tgt_dev *tgt_dev);
-static void tm_dbg_deinit_tgt_dev(struct scst_tgt_dev *tgt_dev);
+static void tm_dbg_deinit_tgt_dev(const struct scst_tgt_dev *tgt_dev);
 #else
+/*
+ * The disabled debug stub retains the signature of the configuration that
+ * mutates this object.
+ */
+/* cppcheck-suppress constParameterPointer */
 static inline void tm_dbg_init_tgt_dev(struct scst_tgt_dev *tgt_dev) {}
-static inline void tm_dbg_deinit_tgt_dev(struct scst_tgt_dev *tgt_dev) {}
+static inline void tm_dbg_deinit_tgt_dev(const struct scst_tgt_dev *tgt_dev) {}
 #endif /* CONFIG_SCST_DEBUG_TM */
 
 /*
@@ -1670,17 +1684,17 @@ static inline void tm_dbg_deinit_tgt_dev(struct scst_tgt_dev *tgt_dev) {}
 int scst_alloc_sense(struct scst_cmd *cmd, int atomic)
 {
 	int res = 0;
-	gfp_t gfp_mask = atomic ? GFP_ATOMIC : (cmd->cmd_gfp_mask|__GFP_NOFAIL);
+	gfp_t gfp_mask = atomic ? GFP_ATOMIC : (cmd->cmd_gfp_mask | __GFP_NOFAIL);
 
 	TRACE_ENTRY();
 
-	if (cmd->sense != NULL)
+	if (cmd->sense)
 		goto memzero;
 
 	cmd->sense = mempool_alloc(scst_sense_mempool, gfp_mask);
-	if (cmd->sense == NULL) {
-		PRINT_CRIT_ERROR("Sense memory allocation failed (op %s). "
-			"The sense data will be lost!!", scst_get_opcode_name(cmd));
+	if (!cmd->sense) {
+		PRINT_CRIT_ERROR("Sense memory allocation failed (op %s). The sense data will be lost!!",
+				 scst_get_opcode_name(cmd));
 		res = -ENOMEM;
 		goto out;
 	}
@@ -1705,7 +1719,7 @@ EXPORT_SYMBOL(scst_alloc_sense);
  * and error code otherwise.
  */
 int scst_alloc_set_sense(struct scst_cmd *cmd, int atomic,
-	const uint8_t *sense, unsigned int len)
+			 const u8 *sense, unsigned int len)
 {
 	int res;
 
@@ -1724,8 +1738,8 @@ int scst_alloc_set_sense(struct scst_cmd *cmd, int atomic,
 
 	cmd->sense_valid_len = len;
 	if (cmd->sense_buflen < len) {
-		PRINT_WARNING("Sense truncated (needed %d), shall you increase "
-			"SCST_SENSE_BUFFERSIZE? Op: %s", len,
+		PRINT_WARNING("Sense truncated (needed %d), shall you increase SCST_SENSE_BUFFERSIZE? Op: %s",
+			      len,
 			scst_get_opcode_name(cmd));
 		cmd->sense_valid_len = cmd->sense_buflen;
 	}
@@ -1755,15 +1769,15 @@ int scst_set_cmd_error_status(struct scst_cmd *cmd, int status)
 	TRACE_ENTRY();
 
 	if (status == SAM_STAT_RESERVATION_CONFLICT) {
-		TRACE(TRACE_SCSI|TRACE_MINOR, "Reservation conflict (dev %s, "
-			"initiator %s, tgt_id %d)",
-			cmd->dev ? cmd->dev->virt_name : NULL,
+		TRACE(TRACE_SCSI | TRACE_MINOR,
+		      "Reservation conflict (dev %s, initiator %s, tgt_id %d)",
+		      cmd->dev ? cmd->dev->virt_name : NULL,
 			cmd->sess->initiator_name, cmd->tgt->rel_tgt_id);
 	}
 
 	if (cmd->status != 0) {
 		TRACE_MGMT_DBG("cmd %p already has status %x set", cmd,
-			cmd->status);
+			       cmd->status);
 		res = -EEXIST;
 		goto out;
 	}
@@ -1788,7 +1802,7 @@ out:
 EXPORT_SYMBOL(scst_set_cmd_error_status);
 
 static int scst_set_lun_not_supported_request_sense(struct scst_cmd *cmd,
-	int key, int asc, int ascq)
+						    int key, int asc, int ascq)
 {
 	int sense_len, len;
 	struct scatterlist *sg;
@@ -1803,13 +1817,13 @@ static int scst_set_lun_not_supported_request_sense(struct scst_cmd *cmd,
 		goto out;
 	}
 
-	if ((cmd->sg != NULL) && scst_sense_valid(sg_virt(cmd->sg))) {
+	if (cmd->sg && scst_sense_valid(sg_virt(cmd->sg))) {
 		TRACE_MGMT_DBG("cmd %p already has sense set", cmd);
 		res = -EEXIST;
 		goto out;
 	}
 
-	if (cmd->sg == NULL) {
+	if (!cmd->sg) {
 		if (cmd->bufflen == 0) {
 			int bufflen = cmd->cdb[4];
 
@@ -1821,7 +1835,7 @@ static int scst_set_lun_not_supported_request_sense(struct scst_cmd *cmd,
 		 * callback, it is responsible to copy the sense to its buffer
 		 * in xmit_response().
 		 */
-		if (cmd->tgt_i_data_buf_alloced && (cmd->tgt_i_sg != NULL)) {
+		if (cmd->tgt_i_data_buf_alloced && cmd->tgt_i_sg) {
 			cmd->sg = cmd->tgt_i_sg;
 			cmd->sg_cnt = cmd->tgt_i_sg_cnt;
 			TRACE_MEM("Tgt sg used for sense for cmd %p", cmd);
@@ -1829,7 +1843,7 @@ static int scst_set_lun_not_supported_request_sense(struct scst_cmd *cmd,
 		}
 
 		cmd->sg = scst_alloc_sg(cmd->bufflen, GFP_ATOMIC, &cmd->sg_cnt);
-		if (cmd->sg == NULL) {
+		if (!cmd->sg) {
 			PRINT_ERROR("Unable to alloc sg for REQUEST SENSE (sense %x/%x/%x)",
 				    key, asc, ascq);
 			res = 1;
@@ -1847,7 +1861,7 @@ go:
 	TRACE_MEM("sg %p (len %d) for sense for cmd %p", sg, len, cmd);
 
 	sense_len = scst_set_sense(sg_virt(sg), len, cmd->cdb[1] & 1,
-			key, asc, ascq);
+				   key, asc, ascq);
 
 	TRACE_BUFFER("Sense set", sg_virt(sg), sense_len);
 
@@ -1865,7 +1879,7 @@ out:
 
 static int scst_set_lun_not_supported_inquiry(struct scst_cmd *cmd)
 {
-	uint8_t *buf;
+	u8 *buf;
 	struct scatterlist *sg;
 	int len;
 	int res = 0;
@@ -1879,7 +1893,7 @@ static int scst_set_lun_not_supported_inquiry(struct scst_cmd *cmd)
 		goto out;
 	}
 
-	if (cmd->sg == NULL) {
+	if (!cmd->sg) {
 		if (cmd->bufflen == 0) {
 			int bufflen = get_unaligned_be16(&cmd->cdb[3]);
 
@@ -1891,7 +1905,7 @@ static int scst_set_lun_not_supported_inquiry(struct scst_cmd *cmd)
 		 * callback, it is responsible to copy the sense to its buffer
 		 * in xmit_response().
 		 */
-		if (cmd->tgt_i_data_buf_alloced && (cmd->tgt_i_sg != NULL)) {
+		if (cmd->tgt_i_data_buf_alloced && cmd->tgt_i_sg) {
 			cmd->sg = cmd->tgt_i_sg;
 			cmd->sg_cnt = cmd->tgt_i_sg_cnt;
 			TRACE_MEM("Tgt used for INQUIRY (not supported LUN): cmd %p",
@@ -1900,7 +1914,7 @@ static int scst_set_lun_not_supported_inquiry(struct scst_cmd *cmd)
 		}
 
 		cmd->sg = scst_alloc_sg(cmd->bufflen, GFP_ATOMIC, &cmd->sg_cnt);
-		if (cmd->sg == NULL) {
+		if (!cmd->sg) {
 			PRINT_ERROR("Unable to alloc sg for INQUIRY (not supported LUN)");
 			res = 1;
 			goto out;
@@ -1926,7 +1940,7 @@ go:
 
 	/* Set T10 Vendor identification */
 	if (len >= 16)
-		memcpy(&(buf[8]), SCST_NOLUN_VENDOR, 8);
+		memcpy(&buf[8], SCST_NOLUN_VENDOR, 8);
 
 	TRACE_BUFFER("INQUIRY for not supported LUN set", buf, len);
 
@@ -1944,7 +1958,7 @@ out:
 
 static int scst_set_lun_not_supported_report_luns(struct scst_cmd *cmd)
 {
-	uint8_t *buf;
+	u8 *buf;
 	int dev_cnt = 0;
 	struct scatterlist *sg;
 	struct scst_tgt_dev *tgt_dev = NULL;
@@ -1956,20 +1970,20 @@ static int scst_set_lun_not_supported_report_luns(struct scst_cmd *cmd)
 
 	if (cmd->status != 0) {
 		TRACE_MGMT_DBG("cmd %p already has status %x set",
-				cmd, cmd->status);
+			       cmd, cmd->status);
 		res = -EEXIST;
 		goto out;
 	}
 
-	if ((cmd->cdb[2] != 0) && (cmd->cdb[2] != 2)) {
+	if (cmd->cdb[2] != 0 && cmd->cdb[2] != 2) {
 		TRACE(TRACE_MINOR,
-			"Unsupported SELECT REPORT value %#x in REPORT LUNS command",
+		      "Unsupported SELECT REPORT value %#x in REPORT LUNS command",
 			cmd->cdb[2]);
 		scst_set_invalid_field_in_cdb(cmd, 2, 0);
 		goto out;
 	}
 
-	if (cmd->sg == NULL) {
+	if (!cmd->sg) {
 		if (cmd->bufflen == 0) {
 			int bufflen = get_unaligned_be32(&cmd->cdb[6]);
 
@@ -1981,24 +1995,23 @@ static int scst_set_lun_not_supported_report_luns(struct scst_cmd *cmd)
 		 * callback, it is responsible to copy the sense to its buffer
 		 * in xmit_response().
 		 */
-		if (cmd->tgt_i_data_buf_alloced && (cmd->tgt_i_sg != NULL)) {
+		if (cmd->tgt_i_data_buf_alloced && cmd->tgt_i_sg) {
 			cmd->sg = cmd->tgt_i_sg;
 			cmd->sg_cnt = cmd->tgt_i_sg_cnt;
 			TRACE_MEM("Tgt used for REPORTS LUNS (not supported LUN): cmd %p",
-				cmd);
+				  cmd);
 			goto go;
 		}
 
 		cmd->sg = scst_alloc_sg(cmd->bufflen, GFP_ATOMIC, &cmd->sg_cnt);
-		if (cmd->sg == NULL) {
+		if (!cmd->sg) {
 			PRINT_ERROR("Unable to alloc sg for REPORTS LUNS (not supported LUN)");
 			res = 1;
 			goto out;
 		}
 
-		TRACE_MEM(
-			"sg %p (cnt %d, len %d) allocated for REPORTS LUNS (not supported LUN): cmd %p",
-			cmd->sg, cmd->sg_cnt, cmd->bufflen, cmd);
+		TRACE_MEM("sg %p (cnt %d, len %d) allocated for REPORTS LUNS (not supported LUN): cmd %p",
+			  cmd->sg, cmd->sg_cnt, cmd->bufflen, cmd);
 	}
 
 go:
@@ -2015,7 +2028,7 @@ go:
 
 	rcu_read_lock();
 	for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-		struct list_head *head = &cmd->sess->sess_tgt_dev_list[i];
+		const struct list_head *head = &cmd->sess->sess_tgt_dev_list[i];
 
 		list_for_each_entry_rcu(tgt_dev, head,
 					sess_tgt_dev_list_entry) {
@@ -2026,9 +2039,9 @@ go:
 					overflow = 1;
 					goto inc_dev_cnt;
 				}
-				*(__force __be64 *)&buf[offs]
-					= scst_pack_lun(tgt_dev->lun,
-						cmd->sess->acg->addr_method);
+				*(__force __be64 *)&buf[offs] =
+					scst_pack_lun(tgt_dev->lun,
+						      cmd->sess->acg->addr_method);
 				offs += 8;
 			}
 inc_dev_cnt:
@@ -2037,14 +2050,13 @@ inc_dev_cnt:
 			/* Clear sense_reported_luns_data_changed UA. */
 			spin_lock_bh(&tgt_dev->tgt_dev_lock);
 			list_for_each_entry(ua, &tgt_dev->UA_list,
-						UA_list_entry) {
+					    UA_list_entry) {
 				if (scst_analyze_sense(ua->UA_sense_buffer,
-					ua->UA_valid_sense_len,
+						       ua->UA_valid_sense_len,
 					SCST_SENSE_ALL_VALID,
 					SCST_LOAD_SENSE(scst_sense_reported_luns_data_changed))) {
-					TRACE_DBG(
-					  "Freeing not needed REPORTED LUNS DATA CHANGED UA %p",
-					  ua);
+					TRACE_DBG("Freeing not needed REPORTED LUNS DATA CHANGED UA %p",
+						  ua);
 					scst_tgt_dev_del_free_UA(tgt_dev, ua);
 					break;
 				}
@@ -2092,10 +2104,10 @@ int scst_set_cmd_error(struct scst_cmd *cmd, int key, int asc, int ascq)
 	 * We need for LOGICAL UNIT NOT SUPPORTED special handling for
 	 * REQUEST SENSE and INQUIRY.
 	 */
-	if ((key == ILLEGAL_REQUEST) && (asc == 0x25) && (ascq == 0)) {
+	if (key == ILLEGAL_REQUEST && asc == 0x25 && ascq == 0) {
 		if (cmd->cdb[0] == REQUEST_SENSE)
 			res = scst_set_lun_not_supported_request_sense(cmd,
-				key, asc, ascq);
+								       key, asc, ascq);
 		else if (cmd->cdb[0] == INQUIRY && !(cmd->cdb[1] & 0x01/*EVPD*/))
 			res = scst_set_lun_not_supported_inquiry(cmd);
 		else if (cmd->cdb[0] == REPORT_LUNS)
@@ -2117,12 +2129,12 @@ do_sense:
 	res = scst_alloc_sense(cmd, 1);
 	if (res != 0) {
 		PRINT_ERROR("Lost sense data (key %x, asc %x, ascq %x)",
-			key, asc, ascq);
+			    key, asc, ascq);
 		goto out;
 	}
 
 	cmd->sense_valid_len = scst_set_sense(cmd->sense, cmd->sense_buflen,
-		scst_get_cmd_dev_d_sense(cmd), key, asc, ascq);
+					      scst_get_cmd_dev_d_sense(cmd), key, asc, ascq);
 
 out:
 	TRACE_EXIT_RES(res);
@@ -2131,7 +2143,7 @@ out:
 EXPORT_SYMBOL(scst_set_cmd_error);
 
 int scst_set_cmd_error_and_inf(struct scst_cmd *cmd, int key, int asc,
-				int ascq, uint64_t information)
+			       int ascq, u64 information)
 {
 	int res;
 
@@ -2143,7 +2155,7 @@ int scst_set_cmd_error_and_inf(struct scst_cmd *cmd, int key, int asc,
 	case 0x70:
 	{
 		/* Fixed format */
-		uint32_t i = information;
+		u32 i = information;
 
 		cmd->sense[0] |= 0x80; /* Information field is valid */
 		put_unaligned_be32(i, &cmd->sense[3]);
@@ -2166,8 +2178,8 @@ out:
 }
 EXPORT_SYMBOL(scst_set_cmd_error_and_inf);
 
-static void scst_fill_field_pointer_sense(uint8_t *fp_sense, int field_offs,
-	int bit_offs, bool cdb)
+static void scst_fill_field_pointer_sense(u8 *fp_sense, int field_offs,
+					  int bit_offs, bool cdb)
 {
 	/* Sense key specific */
 	fp_sense[0] = 0x80; /* SKSV */
@@ -2176,11 +2188,10 @@ static void scst_fill_field_pointer_sense(uint8_t *fp_sense, int field_offs,
 	if ((bit_offs & SCST_INVAL_FIELD_BIT_OFFS_VALID) != 0)
 		fp_sense[0] |= (8 | (bit_offs & 7));
 	put_unaligned_be16(field_offs, &fp_sense[1]);
-	return;
 }
 
 static int scst_set_invalid_field_in(struct scst_cmd *cmd, int field_offs,
-	int bit_offs, bool cdb)
+				     int bit_offs, bool cdb)
 {
 	int res, asc = cdb ? 0x24 : 0x26; /* inval field in CDB or param list */
 	int d_sense = scst_get_cmd_dev_d_sense(cmd);
@@ -2188,7 +2199,7 @@ static int scst_set_invalid_field_in(struct scst_cmd *cmd, int field_offs,
 	TRACE_ENTRY();
 
 	TRACE_DBG("cmd %p, cdb %d, bit_offs %d, field_offs %d (d_sense %d)",
-		cmd, cdb, bit_offs, field_offs, d_sense);
+		  cmd, cdb, bit_offs, field_offs, d_sense);
 
 	res = scst_set_cmd_error_status(cmd, SAM_STAT_CHECK_CONDITION);
 	if (res != 0)
@@ -2214,7 +2225,7 @@ static int scst_set_invalid_field_in(struct scst_cmd *cmd, int field_offs,
 		cmd->sense[8] = 2; /* sense key specific descriptor */
 		cmd->sense[9] = 6;
 		scst_fill_field_pointer_sense(&cmd->sense[12], field_offs,
-			bit_offs, cdb);
+					      bit_offs, cdb);
 		cmd->sense_valid_len = 16;
 	} else {
 		/* Fixed format */
@@ -2224,7 +2235,7 @@ static int scst_set_invalid_field_in(struct scst_cmd *cmd, int field_offs,
 		cmd->sense[12] = asc;
 		cmd->sense[13] = 0; /* ASCQ */
 		scst_fill_field_pointer_sense(&cmd->sense[15], field_offs,
-			bit_offs, cdb);
+					      bit_offs, cdb);
 		cmd->sense_valid_len = 18;
 	}
 
@@ -2236,14 +2247,14 @@ out:
 }
 
 int scst_set_invalid_field_in_cdb(struct scst_cmd *cmd, int field_offs,
-	int bit_offs)
+				  int bit_offs)
 {
 	return scst_set_invalid_field_in(cmd, field_offs, bit_offs, true);
 }
 EXPORT_SYMBOL(scst_set_invalid_field_in_cdb);
 
 int scst_set_invalid_field_in_parm_list(struct scst_cmd *cmd, int field_offs,
-	int bit_offs)
+					int bit_offs)
 {
 	return scst_set_invalid_field_in(cmd, field_offs, bit_offs, false);
 }
@@ -2255,8 +2266,8 @@ EXPORT_SYMBOL(scst_set_invalid_field_in_parm_list);
  * Sets the corresponding fields in the sense buffer taking sense type
  * into account. Returns resulting sense length.
  */
-int scst_set_sense(uint8_t *buffer, int len, bool d_sense,
-	int key, int asc, int ascq)
+int scst_set_sense(u8 *buffer, int len, bool d_sense,
+		   int key, int asc, int ascq)
 {
 	int res;
 
@@ -2270,15 +2281,15 @@ int scst_set_sense(uint8_t *buffer, int len, bool d_sense,
 	 * a) the ADDITIONAL SENSE CODE field is set to 29h; or
 	 * b) the additional sense code is set to MODE PARAMETERS CHANGED.
 	 */
-	if ((key == UNIT_ATTENTION) &&
-	      ((asc == 0x29) || ((asc == 0x2A) && (ascq == 1))))
+	if (key == UNIT_ATTENTION &&
+	    (asc == 0x29 || (asc == 0x2A && ascq == 1)))
 		d_sense = false;
 
 	if (d_sense) {
 		/* Descriptor format */
 		if (len < 8) {
-			PRINT_ERROR("Length %d of sense buffer too small to "
-				"fit sense %x:%x:%x", len, key, asc, ascq);
+			PRINT_ERROR("Length %d of sense buffer too small to fit sense %x:%x:%x",
+				    len, key, asc, ascq);
 		}
 
 		buffer[0] = 0x72;		/* Response Code	*/
@@ -2292,8 +2303,8 @@ int scst_set_sense(uint8_t *buffer, int len, bool d_sense,
 	} else {
 		/* Fixed format */
 		if (len < 18) {
-			PRINT_ERROR("Length %d of sense buffer too small to "
-				"fit sense %x:%x:%x", len, key, asc, ascq);
+			PRINT_ERROR("Length %d of sense buffer too small to fit sense %x:%x:%x",
+				    len, key, asc, ascq);
 		}
 
 		buffer[0] = 0x70;		/* Response Code	*/
@@ -2320,8 +2331,8 @@ EXPORT_SYMBOL(scst_set_sense);
  * Valid_mask is one or several SCST_SENSE_*_VALID constants setting valid
  * (key, asc, ascq) values.
  */
-bool scst_analyze_sense(const uint8_t *sense, int len, unsigned int valid_mask,
-	int key, int asc, int ascq)
+bool scst_analyze_sense(const u8 *sense, int len, unsigned int valid_mask,
+			int key, int asc, int ascq)
 {
 	bool res = false;
 
@@ -2382,7 +2393,7 @@ bool scst_analyze_sense(const uint8_t *sense, int len, unsigned int valid_mask,
 		}
 	} else {
 		PRINT_ERROR("Unknown sense response code 0x%x",
-			scst_sense_response_code(sense));
+			    scst_sense_response_code(sense));
 		goto out;
 	}
 
@@ -2400,7 +2411,7 @@ EXPORT_SYMBOL(scst_analyze_sense);
  * Returns true if the sense is valid and carrying a Unit
  * Attention or false otherwise.
  */
-bool scst_is_ua_sense(const uint8_t *sense, int len)
+bool scst_is_ua_sense(const u8 *sense, int len)
 {
 	if (scst_sense_valid(sense))
 		return scst_analyze_sense(sense, len,
@@ -2410,14 +2421,14 @@ bool scst_is_ua_sense(const uint8_t *sense, int len)
 }
 EXPORT_SYMBOL(scst_is_ua_sense);
 
-bool scst_is_ua_global(const uint8_t *sense, int len)
+bool scst_is_ua_global(const u8 *sense, int len)
 {
 	bool res;
 
 	/* Changing it don't forget to change scst_requeue_ua() as well!! */
 
 	if (scst_analyze_sense(sense, len, SCST_SENSE_ALL_VALID,
-			SCST_LOAD_SENSE(scst_sense_reported_luns_data_changed)))
+			       SCST_LOAD_SENSE(scst_sense_reported_luns_data_changed)))
 		res = true;
 	else
 		res = false;
@@ -2441,7 +2452,7 @@ void scst_check_convert_sense(struct scst_cmd *cmd)
 
 	TRACE_ENTRY();
 
-	if ((cmd->sense == NULL) || (cmd->status != SAM_STAT_CHECK_CONDITION))
+	if (!cmd->sense || cmd->status != SAM_STAT_CHECK_CONDITION)
 		goto out;
 
 	d_sense = scst_get_cmd_dev_d_sense(cmd);
@@ -2453,40 +2464,39 @@ void scst_check_convert_sense(struct scst_cmd *cmd)
 	     * a) the ADDITIONAL SENSE CODE field is set to 29h; or
 	     * b) the additional sense code is set to MODE PARAMETERS CHANGED.
 	     */
-	    !((cmd->sense[2] == UNIT_ATTENTION) &&
-	      ((cmd->sense[12] == 0x29) ||
-	       ((cmd->sense[12] == 0x2A) && (cmd->sense[13] == 1))))) {
+	    !(cmd->sense[2] == UNIT_ATTENTION &&
+	      (cmd->sense[12] == 0x29 ||
+	       (cmd->sense[12] == 0x2A && cmd->sense[13] == 1)))) {
 		TRACE_MGMT_DBG("Converting fixed sense to descriptor (cmd %p)", cmd);
-		if ((cmd->sense_valid_len < 18)) {
-			PRINT_ERROR("Sense too small to convert (%d, "
-				"type: fixed)", cmd->sense_buflen);
+		if (cmd->sense_valid_len < 18) {
+			PRINT_ERROR("Sense too small to convert (%d, type: fixed)",
+				    cmd->sense_buflen);
 			goto out;
 		}
 		cmd->sense_valid_len = scst_set_sense(cmd->sense, cmd->sense_buflen,
-			d_sense, cmd->sense[2], cmd->sense[12], cmd->sense[13]);
+						      d_sense, cmd->sense[2], cmd->sense[12],
+						      cmd->sense[13]);
 	} else if (!d_sense && ((scst_sense_response_code(cmd->sense) == 0x72) ||
 				(scst_sense_response_code(cmd->sense) == 0x73))) {
 		TRACE_MGMT_DBG("Converting descriptor sense to fixed (cmd %p)",
-			cmd);
-		if ((cmd->sense_buflen < 18) || (cmd->sense_valid_len < 8)) {
-			PRINT_ERROR("Sense too small to convert (%d, "
-				"type: descriptor, valid %d)",
-				cmd->sense_buflen, cmd->sense_valid_len);
+			       cmd);
+		if (cmd->sense_buflen < 18 || cmd->sense_valid_len < 8) {
+			PRINT_ERROR("Sense too small to convert (%d, type: descriptor, valid %d)",
+				    cmd->sense_buflen, cmd->sense_valid_len);
 			goto out;
 		}
 		cmd->sense_valid_len = scst_set_sense(cmd->sense,
-			cmd->sense_buflen, d_sense,
+						      cmd->sense_buflen, d_sense,
 			cmd->sense[1], cmd->sense[2], cmd->sense[3]);
 	}
 
 out:
 	TRACE_EXIT();
-	return;
 }
 EXPORT_SYMBOL(scst_check_convert_sense);
 
-int scst_set_cmd_error_sense(struct scst_cmd *cmd, uint8_t *sense,
-	unsigned int len)
+int scst_set_cmd_error_sense(struct scst_cmd *cmd, const u8 *sense,
+			     unsigned int len)
 {
 	int res;
 
@@ -2515,22 +2525,21 @@ void scst_set_busy(struct scst_cmd *cmd)
 
 	TRACE_ENTRY();
 
-	if ((c <= 1) || (cmd->sess->init_phase != SCST_SESS_IPH_READY))	{
+	if (c <= 1 || cmd->sess->init_phase != SCST_SESS_IPH_READY)	{
 		scst_set_cmd_error_status(cmd, SAM_STAT_BUSY);
-		TRACE(TRACE_FLOW_CONTROL, "Sending BUSY status to initiator %s "
-			"(cmds count %d, queue_type %x, sess->init_phase %d)",
-			cmd->sess->initiator_name, c,
+		TRACE(TRACE_FLOW_CONTROL,
+		      "Sending BUSY status to initiator %s (cmds count %d, queue_type %x, sess->init_phase %d)",
+		      cmd->sess->initiator_name, c,
 			cmd->queue_type, cmd->sess->init_phase);
 	} else {
 		scst_set_cmd_error_status(cmd, SAM_STAT_TASK_SET_FULL);
-		TRACE(TRACE_FLOW_CONTROL, "Sending QUEUE_FULL status to "
-			"initiator %s (cmds count %d, queue_type %x, "
-			"sess->init_phase %d)", cmd->sess->initiator_name, c,
+		TRACE(TRACE_FLOW_CONTROL,
+		      "Sending QUEUE_FULL status to initiator %s (cmds count %d, queue_type %x, sess->init_phase %d)",
+		      cmd->sess->initiator_name, c,
 			cmd->queue_type, cmd->sess->init_phase);
 	}
 
 	TRACE_EXIT();
-	return;
 }
 EXPORT_SYMBOL(scst_set_busy);
 
@@ -2547,11 +2556,11 @@ void scst_set_initial_UA(struct scst_session *sess, int key, int asc, int ascq)
 	TRACE_ENTRY();
 
 	TRACE_MGMT_DBG("Setting for sess %p initial UA %x/%x/%x", sess, key,
-		asc, ascq);
+		       asc, ascq);
 
 	rcu_read_lock();
 	for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-		struct list_head *head = &sess->sess_tgt_dev_list[i];
+		const struct list_head *head = &sess->sess_tgt_dev_list[i];
 		struct scst_tgt_dev *tgt_dev;
 
 		list_for_each_entry_rcu(tgt_dev, head,
@@ -2561,44 +2570,43 @@ void scst_set_initial_UA(struct scst_session *sess, int key, int asc, int ascq)
 				struct scst_tgt_dev_UA *ua;
 
 				ua = list_first_entry(&tgt_dev->UA_list,
-					typeof(*ua), UA_list_entry);
+						      typeof(*ua), UA_list_entry);
 				if (scst_analyze_sense(ua->UA_sense_buffer,
-						ua->UA_valid_sense_len,
+						       ua->UA_valid_sense_len,
 						SCST_SENSE_ALL_VALID,
 						SCST_LOAD_SENSE(scst_sense_reset_UA))) {
-					ua->UA_valid_sense_len = scst_set_sense(
-						ua->UA_sense_buffer,
-						sizeof(ua->UA_sense_buffer),
-						tgt_dev->dev->d_sense,
-						key, asc, ascq);
-				} else
+					ua->UA_valid_sense_len =
+						scst_set_sense(ua->UA_sense_buffer,
+							       sizeof(ua->UA_sense_buffer),
+							       tgt_dev->dev->d_sense,
+							       key, asc, ascq);
+				} else {
 					PRINT_ERROR("%s",
-						"The first UA isn't RESET UA");
-			} else
-				PRINT_ERROR("%s", "There's no RESET UA to "
-					"replace");
+						    "The first UA isn't RESET UA");
+				}
+			} else {
+				PRINT_ERROR("%s", "There's no RESET UA to replace");
+			}
 			spin_unlock_bh(&tgt_dev->tgt_dev_lock);
 		}
 	}
 	rcu_read_unlock();
 
 	TRACE_EXIT();
-	return;
 }
 EXPORT_SYMBOL(scst_set_initial_UA);
 
 struct scst_aen *scst_alloc_aen(struct scst_session *sess,
-	uint64_t unpacked_lun)
+				u64 unpacked_lun)
 {
 	struct scst_aen *aen;
 
 	TRACE_ENTRY();
 
 	aen = mempool_alloc(scst_aen_mempool, GFP_KERNEL);
-	if (aen == NULL) {
-		PRINT_ERROR("AEN memory allocation failed. Corresponding "
-			"event notification will not be performed (initiator "
-			"%s)", sess->initiator_name);
+	if (!aen) {
+		PRINT_ERROR("AEN memory allocation failed. Corresponding event notification will not be performed (initiator %s)",
+			    sess->initiator_name);
 		goto out;
 	}
 	memset(aen, 0, sizeof(*aen));
@@ -2621,7 +2629,6 @@ void scst_free_aen(struct scst_aen *aen)
 	mempool_free(aen, scst_aen_mempool);
 
 	TRACE_EXIT();
-	return;
 }
 
 #ifdef CONFIG_SCST_EXTRACHECKS
@@ -2642,11 +2649,11 @@ static bool scst_is_active_tgt_dev(struct scst_tgt_dev *tgt_dev)
  * is in progress.
  */
 void scst_gen_aen_or_ua(struct scst_tgt_dev *tgt_dev,
-	int key, int asc, int ascq)
+			int key, int asc, int ascq)
 {
 	struct scst_session *sess = tgt_dev->sess;
 	struct scst_tgt_template *tgtt = sess->tgt->tgtt;
-	uint8_t sense_buffer[SCST_STANDARD_SENSE_LEN];
+	u8 sense_buffer[SCST_STANDARD_SENSE_LEN];
 	int sl;
 
 	TRACE_ENTRY();
@@ -2664,24 +2671,24 @@ void scst_gen_aen_or_ua(struct scst_tgt_dev *tgt_dev,
 		goto queue_ua;
 	}
 
-	if (tgtt->report_aen != NULL) {
+	if (tgtt->report_aen) {
 		struct scst_aen *aen;
 		int rc;
 
 		aen = scst_alloc_aen(sess, tgt_dev->lun);
-		if (aen == NULL)
+		if (!aen)
 			goto queue_ua;
 
 		aen->event_fn = SCST_AEN_SCSI;
 		aen->aen_sense_len = scst_set_sense(aen->aen_sense,
-			sizeof(aen->aen_sense), tgt_dev->dev->d_sense,
+						    sizeof(aen->aen_sense), tgt_dev->dev->d_sense,
 			key, asc, ascq);
 
 		TRACE_DBG("Calling target's %s report_aen(%p)",
-			tgtt->name, aen);
+			  tgtt->name, aen);
 		rc = tgtt->report_aen(aen);
 		TRACE_DBG("Target's %s report_aen(%p) returned %d",
-			tgtt->name, aen, rc);
+			  tgtt->name, aen, rc);
 		if (rc == SCST_AEN_RES_SUCCESS)
 			goto out;
 
@@ -2690,14 +2697,13 @@ void scst_gen_aen_or_ua(struct scst_tgt_dev *tgt_dev,
 
 queue_ua:
 	TRACE_MGMT_DBG("AEN not supported, queueing plain UA (tgt_dev %p)",
-		tgt_dev);
+		       tgt_dev);
 	sl = scst_set_sense(sense_buffer, sizeof(sense_buffer),
-		tgt_dev->dev->d_sense, key, asc, ascq);
+			    tgt_dev->dev->d_sense, key, asc, ascq);
 	scst_check_set_UA(tgt_dev, sense_buffer, sl, 0);
 
 out:
 	TRACE_EXIT();
-	return;
 }
 
 /*
@@ -2712,8 +2718,8 @@ void scst_capacity_data_changed(struct scst_device *dev)
 	TRACE_ENTRY();
 
 	if (dev->type != TYPE_DISK) {
-		TRACE_MGMT_DBG("Device type %d isn't for CAPACITY DATA "
-			"CHANGED UA", dev->type);
+		TRACE_MGMT_DBG("Device type %d isn't for CAPACITY DATA CHANGED UA",
+			       dev->type);
 		goto out;
 	}
 
@@ -2724,14 +2730,13 @@ void scst_capacity_data_changed(struct scst_device *dev)
 	list_for_each_entry(tgt_dev, &dev->dev_tgt_dev_list,
 			    dev_tgt_dev_list_entry) {
 		scst_gen_aen_or_ua(tgt_dev,
-			SCST_LOAD_SENSE(scst_sense_capacity_data_changed));
+				   SCST_LOAD_SENSE(scst_sense_capacity_data_changed));
 	}
 
 	mutex_unlock(&scst_mutex);
 
 out:
 	TRACE_EXIT();
-	return;
 }
 EXPORT_SYMBOL_GPL(scst_capacity_data_changed);
 
@@ -2758,15 +2763,15 @@ static inline bool scst_is_report_luns_changed_type(int type)
 static void scst_queue_report_luns_changed_UA(struct scst_session *sess,
 					      int flags)
 {
-	uint8_t sense_buffer[SCST_STANDARD_SENSE_LEN];
-	struct list_head *head;
+	u8 sense_buffer[SCST_STANDARD_SENSE_LEN];
+	const struct list_head *head;
 	struct scst_tgt_dev *tgt_dev;
 	int i;
 
 	TRACE_ENTRY();
 
-	TRACE_MGMT_DBG("Queueing REPORTED LUNS DATA CHANGED UA "
-		"(sess %p)", sess);
+	TRACE_MGMT_DBG("Queueing REPORTED LUNS DATA CHANGED UA (sess %p)",
+		       sess);
 
 	local_bh_disable();
 
@@ -2777,8 +2782,13 @@ static void scst_queue_report_luns_changed_UA(struct scst_session *sess,
 		head = &sess->sess_tgt_dev_list[i];
 
 		list_for_each_entry_rcu(tgt_dev, head,
-				sess_tgt_dev_list_entry) {
+					sess_tgt_dev_list_entry) {
 			/* Lockdep reports a false positive here before v5.1. */
+			/*
+			 * The RCU hash traversal locks each target device once and unlocks the
+			 * same set.
+			 */
+			/* coccinelle-suppress double_lock ; See the contract above. */
 			spin_lock(&tgt_dev->tgt_dev_lock);
 		}
 	}
@@ -2791,21 +2801,20 @@ static void scst_queue_report_luns_changed_UA(struct scst_session *sess,
 					sess_tgt_dev_list_entry) {
 			int sl;
 
-			if (!scst_is_report_luns_changed_type(
-					tgt_dev->dev->type))
+			if (!scst_is_report_luns_changed_type(tgt_dev->dev->type))
 				continue;
 
 			sl = scst_set_sense(sense_buffer, sizeof(sense_buffer),
-				tgt_dev->dev->d_sense,
+					    tgt_dev->dev->d_sense,
 				SCST_LOAD_SENSE(scst_sense_reported_luns_data_changed));
 
 			__scst_check_set_UA(tgt_dev, sense_buffer,
-				sl, flags | SCST_SET_UA_FLAG_GLOBAL);
+					    sl, flags | SCST_SET_UA_FLAG_GLOBAL);
 		}
 	}
 
 #if !defined(__CHECKER__)
-	for (i = SESS_TGT_DEV_LIST_HASH_SIZE-1; i >= 0; i--) {
+	for (i = SESS_TGT_DEV_LIST_HASH_SIZE - 1; i >= 0; i--) {
 		head = &sess->sess_tgt_dev_list[i];
 
 		list_for_each_entry_rcu(tgt_dev, head,
@@ -2820,7 +2829,6 @@ static void scst_queue_report_luns_changed_UA(struct scst_session *sess,
 	local_bh_enable();
 
 	TRACE_EXIT();
-	return;
 }
 
 static void scst_report_luns_changed_sess(struct scst_session *sess)
@@ -2828,27 +2836,26 @@ static void scst_report_luns_changed_sess(struct scst_session *sess)
 	int i;
 	struct scst_tgt_template *tgtt = sess->tgt->tgtt;
 	int d_sense = 0;
-	uint64_t lun = 0;
+	u64 lun = 0;
 
 	TRACE_ENTRY();
 
-	if ((sess->init_phase != SCST_SESS_IPH_READY) ||
-	    (sess->shut_phase != SCST_SESS_SPH_READY))
+	if (sess->init_phase != SCST_SESS_IPH_READY ||
+	    sess->shut_phase != SCST_SESS_SPH_READY)
 		goto out;
 
 	TRACE_DBG("REPORTED LUNS DATA CHANGED (sess %p)", sess);
 
 	rcu_read_lock();
 	for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-		struct list_head *head;
+		const struct list_head *head;
 		struct scst_tgt_dev *tgt_dev;
 
 		head = &sess->sess_tgt_dev_list[i];
 
 		list_for_each_entry_rcu(tgt_dev, head,
-				sess_tgt_dev_list_entry) {
-			if (scst_is_report_luns_changed_type(
-					tgt_dev->dev->type)) {
+					sess_tgt_dev_list_entry) {
+			if (scst_is_report_luns_changed_type(tgt_dev->dev->type)) {
 				lun = tgt_dev->lun;
 				d_sense = tgt_dev->dev->d_sense;
 				goto found;
@@ -2859,24 +2866,24 @@ static void scst_report_luns_changed_sess(struct scst_session *sess)
 found:
 	rcu_read_unlock();
 
-	if (tgtt->report_aen != NULL) {
+	if (tgtt->report_aen) {
 		struct scst_aen *aen;
 		int rc;
 
 		aen = scst_alloc_aen(sess, lun);
-		if (aen == NULL)
+		if (!aen)
 			goto queue_ua;
 
 		aen->event_fn = SCST_AEN_SCSI;
 		aen->aen_sense_len = scst_set_sense(aen->aen_sense,
-			sizeof(aen->aen_sense), d_sense,
+						    sizeof(aen->aen_sense), d_sense,
 			SCST_LOAD_SENSE(scst_sense_reported_luns_data_changed));
 
 		TRACE_DBG("Calling target's %s report_aen(%p)",
-			tgtt->name, aen);
+			  tgtt->name, aen);
 		rc = tgtt->report_aen(aen);
 		TRACE_DBG("Target's %s report_aen(%p) returned %d",
-			tgtt->name, aen, rc);
+			  tgtt->name, aen, rc);
 		if (rc == SCST_AEN_RES_SUCCESS)
 			goto out;
 
@@ -2888,7 +2895,6 @@ queue_ua:
 
 out:
 	TRACE_EXIT();
-	return;
 }
 
 void scst_report_luns_changed(struct scst_acg *acg)
@@ -2907,7 +2913,6 @@ void scst_report_luns_changed(struct scst_acg *acg)
 	}
 
 	TRACE_EXIT();
-	return;
 }
 
 /*
@@ -2923,7 +2928,7 @@ void scst_aen_done(struct scst_aen *aen)
 	TRACE_ENTRY();
 
 	TRACE_MGMT_DBG("AEN %p (fn %d) done (initiator %s)", aen,
-		aen->event_fn, aen->sess->initiator_name);
+		       aen->event_fn, aen->sess->initiator_name);
 
 	if (aen->delivery_status == SCST_AEN_RES_SUCCESS)
 		goto out_free;
@@ -2932,19 +2937,19 @@ void scst_aen_done(struct scst_aen *aen)
 		goto out_free;
 
 	TRACE_MGMT_DBG("Delivery of SCSI AEN failed (initiator %s)",
-		aen->sess->initiator_name);
+		       aen->sess->initiator_name);
 
 	if (scst_analyze_sense(aen->aen_sense, aen->aen_sense_len,
-			SCST_SENSE_ALL_VALID, SCST_LOAD_SENSE(
-				scst_sense_reported_luns_data_changed))) {
+			       SCST_SENSE_ALL_VALID,
+			       SCST_LOAD_SENSE(scst_sense_reported_luns_data_changed))) {
 		scst_queue_report_luns_changed_UA(aen->sess,
-			SCST_SET_UA_FLAG_AT_HEAD);
+						  SCST_SET_UA_FLAG_AT_HEAD);
 	} else {
 		struct scst_session *sess = aen->sess;
 		struct scst_tgt_dev *tgt_dev;
-		uint64_t lun;
+		u64 lun;
 
-		lun = scst_unpack_lun((uint8_t *)&aen->lun, sizeof(aen->lun));
+		lun = scst_unpack_lun((u8 *)&aen->lun, sizeof(aen->lun));
 
 		rcu_read_lock();
 		/* tgt_dev might get dead, so we need to reseek it */
@@ -2963,32 +2968,30 @@ out_free:
 	scst_free_aen(aen);
 
 	TRACE_EXIT();
-	return;
 }
 EXPORT_SYMBOL(scst_aen_done);
 
-void scst_requeue_ua(struct scst_cmd *cmd, const uint8_t *buf, int size)
+void scst_requeue_ua(struct scst_cmd *cmd, const u8 *buf, int size)
 {
 	TRACE_ENTRY();
 
-	if (buf == NULL) {
+	if (!buf) {
 		buf = cmd->sense;
 		size = cmd->sense_valid_len;
 	}
 
 	if (scst_analyze_sense(buf, size, SCST_SENSE_ALL_VALID,
-			SCST_LOAD_SENSE(scst_sense_reported_luns_data_changed))) {
-		TRACE_MGMT_DBG("Requeuing REPORTED LUNS DATA CHANGED UA "
-			"for delivery failed cmd %p", cmd);
+			       SCST_LOAD_SENSE(scst_sense_reported_luns_data_changed))) {
+		TRACE_MGMT_DBG("Requeuing REPORTED LUNS DATA CHANGED UA for delivery failed cmd %p",
+			       cmd);
 		scst_queue_report_luns_changed_UA(cmd->sess,
-			SCST_SET_UA_FLAG_AT_HEAD);
+						  SCST_SET_UA_FLAG_AT_HEAD);
 	} else {
 		TRACE_MGMT_DBG("Requeuing UA for delivery failed cmd %p", cmd);
 		scst_check_set_UA(cmd->tgt_dev, buf, size, SCST_SET_UA_FLAG_AT_HEAD);
 	}
 
 	TRACE_EXIT();
-	return;
 }
 
 void scst_dev_inquiry_data_changed(struct scst_device *dev)
@@ -3011,12 +3014,12 @@ void scst_dev_inquiry_data_changed(struct scst_device *dev)
 	scst_cm_update_dev(dev);
 
 	TRACE_EXIT();
-	return;
 }
 EXPORT_SYMBOL(scst_dev_inquiry_data_changed);
 
 /* The activity supposed to be suspended and scst_mutex held */
-static void scst_check_reassign_sess(struct scst_session *sess)
+SCST_KUNIT_VISIBLE
+void scst_check_reassign_sess(struct scst_session *sess)
 {
 	struct scst_acg *acg, *old_acg;
 	struct scst_acg_dev *acg_dev;
@@ -3032,7 +3035,7 @@ static void scst_check_reassign_sess(struct scst_session *sess)
 		goto out;
 
 	TRACE_DBG("Checking reassignment for sess %p (initiator %s)",
-		sess, sess->initiator_name);
+		  sess, sess->initiator_name);
 
 	acg = scst_find_acg(sess);
 	if (acg == sess->acg) {
@@ -3040,8 +3043,8 @@ static void scst_check_reassign_sess(struct scst_session *sess)
 		goto out;
 	}
 
-	PRINT_INFO("sess %p (initiator %s) will be reassigned from acg %s to "
-		"acg %s", sess, sess->initiator_name, sess->acg->acg_name,
+	PRINT_INFO("sess %p (initiator %s) will be reassigned from acg %s to acg %s",
+		   sess, sess->initiator_name, sess->acg->acg_name,
 		acg->acg_name);
 
 	old_acg = sess->acg;
@@ -3056,14 +3059,18 @@ retry_add:
 		for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
 			head = &sess->sess_tgt_dev_list[i];
 
+			/*
+			 * The RCU loop reinitializes tgt_dev; the native rule omits this reset
+			 * alternative.
+			 */
+			/* coccinelle-suppress use_after_iter ; See the contract above. */
 			list_for_each_entry_rcu(tgt_dev, head,
-					sess_tgt_dev_list_entry) {
-				if ((tgt_dev->dev == acg_dev->dev) &&
-				    (tgt_dev->lun == acg_dev->lun) &&
-				    (tgt_dev->acg_dev->acg_dev_rd_only == acg_dev->acg_dev_rd_only)) {
-					TRACE_MGMT_DBG("sess %p: tgt_dev %p for "
-						"LUN %lld stays the same",
-						sess, tgt_dev,
+						sess_tgt_dev_list_entry) {
+				if (tgt_dev->dev == acg_dev->dev &&
+				    tgt_dev->lun == acg_dev->lun &&
+				    tgt_dev->acg_dev->acg_dev_rd_only == acg_dev->acg_dev_rd_only) {
+					TRACE_MGMT_DBG("sess %p: tgt_dev %p for LUN %lld stays the same",
+						       sess, tgt_dev,
 						(unsigned long long)tgt_dev->lun);
 					tgt_dev->acg_dev = acg_dev;
 					mutex_unlock(&sess->tgt_dev_list_mutex);
@@ -3071,7 +3078,7 @@ retry_add:
 					goto next;
 				} else if (tgt_dev->lun == acg_dev->lun) {
 					TRACE_MGMT_DBG("Replacing LUN %lld",
-						(long long)tgt_dev->lun);
+						       (long long)tgt_dev->lun);
 					scst_del_tgt_dev(tgt_dev);
 					synchronize_rcu();
 					scst_free_tgt_dev(tgt_dev);
@@ -3085,18 +3092,28 @@ retry_add:
 		luns_changed = true;
 
 		TRACE_MGMT_DBG("sess %p: Allocing new tgt_dev for LUN %lld",
-			sess, (unsigned long long)acg_dev->lun);
+			       sess, (unsigned long long)acg_dev->lun);
 
+		/*
+		 * tgt_dev is an output argument; only success reaches use of the newly stored
+		 * object.
+		 */
+		/* coccinelle-suppress use_after_iter ; See the contract above. */
 		rc = scst_alloc_add_tgt_dev(sess, acg_dev, &tgt_dev);
-		if (rc == -EPERM)
+		if (rc == -EPERM) {
 			continue;
-		else if (rc != 0) {
+		} else if (rc != 0) {
 			add_failed = true;
 			break;
 		}
 
 		tgt_dev->inq_changed_ua_needed = inq_changed_ua_needed;
 next:
+		/*
+		 * Keep the explicit continuation at the next label used by
+		 * several LUN reassignment paths.
+		 */
+		/* cppcheck-suppress redundantContinue */
 		continue;
 	}
 
@@ -3109,11 +3126,10 @@ next:
 		head = &sess->sess_tgt_dev_list[i];
 
 		list_for_each_entry_safe(tgt_dev, t, head,
-					sess_tgt_dev_list_entry) {
+					 sess_tgt_dev_list_entry) {
 			if (tgt_dev->acg_dev->acg != acg) {
-				TRACE_MGMT_DBG("sess %p: Deleting not used "
-					"tgt_dev %p for LUN %lld",
-					sess, tgt_dev,
+				TRACE_MGMT_DBG("sess %p: Deleting not used tgt_dev %p for LUN %lld",
+					       sess, tgt_dev,
 					(unsigned long long)tgt_dev->lun);
 				luns_changed = true;
 				something_freed = true;
@@ -3131,9 +3147,10 @@ next:
 	}
 
 	sess->acg = acg;
+	WRITE_ONCE(sess->black_hole_type, READ_ONCE(acg->acg_black_hole_type));
 
 	TRACE_DBG("Moving sess %p from acg %s to acg %s", sess,
-		old_acg->acg_name, acg->acg_name);
+		  old_acg->acg_name, acg->acg_name);
 	list_move_tail(&sess->acg_sess_list_entry, &acg->acg_sess_list);
 	scst_get_acg(acg);
 	scst_put_acg(old_acg);
@@ -3148,17 +3165,25 @@ next:
 		for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
 			head = &sess->sess_tgt_dev_list[i];
 
+			/*
+			 * The RCU loop reinitializes tgt_dev; the native rule omits this reset
+			 * alternative.
+			 */
+			/* coccinelle-suppress use_after_iter ; See the contract above. */
 			list_for_each_entry_rcu(tgt_dev, head,
-					sess_tgt_dev_list_entry) {
+						sess_tgt_dev_list_entry) {
 				if (tgt_dev->inq_changed_ua_needed) {
-					TRACE_MGMT_DBG("sess %p: Setting "
-						"INQUIRY DATA HAS CHANGED UA "
-						"(tgt_dev %p)", sess, tgt_dev);
+					TRACE_MGMT_DBG("sess %p: Setting INQUIRY DATA HAS CHANGED UA (tgt_dev %p)",
+						       sess, tgt_dev);
 
 					tgt_dev->inq_changed_ua_needed = 0;
 
 					scst_gen_aen_or_ua(tgt_dev,
-						SCST_LOAD_SENSE(scst_sense_inquiry_data_changed));
+							   /*
+							    * checkpatch-suppress LONG_LINE ; Keep
+							    * the complete symbolic sense name.
+							    */
+							   SCST_LOAD_SENSE(scst_sense_inquiry_data_changed));
 				}
 			}
 		}
@@ -3167,7 +3192,6 @@ next:
 
 out:
 	TRACE_EXIT();
-	return;
 }
 
 /* The activity supposed to be suspended and scst_mutex held */
@@ -3184,14 +3208,13 @@ void scst_check_reassign_sessions(void)
 			struct scst_session *sess;
 
 			list_for_each_entry(sess, &tgt->sess_list,
-						sess_list_entry) {
+					    sess_list_entry) {
 				scst_check_reassign_sess(sess);
 			}
 		}
 	}
 
 	TRACE_EXIT();
-	return;
 }
 
 int scst_get_cmd_abnormal_done_state(struct scst_cmd *cmd)
@@ -3234,11 +3257,12 @@ int scst_get_cmd_abnormal_done_state(struct scst_cmd *cmd)
 
 	case SCST_CMD_STATE_PREPROCESSING_DONE:
 	case SCST_CMD_STATE_PREPROCESSING_DONE_CALLED:
-		if (cmd->tgt_dev == NULL) {
+		if (!cmd->tgt_dev) {
 			trace = true;
 			res = SCST_CMD_STATE_PRE_XMIT_RESP1;
-		} else
+		} else {
 			res = SCST_CMD_STATE_PRE_DEV_DONE;
+		}
 		break;
 
 	case SCST_CMD_STATE_PREPARE_SPACE:
@@ -3260,7 +3284,7 @@ int scst_get_cmd_abnormal_done_state(struct scst_cmd *cmd)
 
 	default:
 		PRINT_CRIT_ERROR("Wrong cmd state %d (cmd %p, op %s)",
-			cmd->state, cmd, scst_get_opcode_name(cmd));
+				 cmd->state, cmd, scst_get_opcode_name(cmd));
 		sBUG();
 	}
 
@@ -3269,14 +3293,15 @@ int scst_get_cmd_abnormal_done_state(struct scst_cmd *cmd)
 		 * Little hack to trace completion of commands, which are
 		 * going to bypass normal tracing on SCST_CMD_STATE_PRE_DEV_DONE
 		 */
-		TRACE(TRACE_SCSI, "cmd %p, status %x, msg_status %x, host_status %x, "
-			"driver_status %x, resp_data_len %d", cmd, cmd->status,
+		TRACE(TRACE_SCSI,
+		      "cmd %p, status %x, msg_status %x, host_status %x, driver_status %x, resp_data_len %d",
+		      cmd, cmd->status,
 			cmd->msg_status, cmd->host_status, cmd->driver_status,
 			cmd->resp_data_len);
 		if (unlikely(cmd->status == SAM_STAT_CHECK_CONDITION) &&
 		    scst_sense_valid(cmd->sense)) {
 			PRINT_BUFF_FLAG(TRACE_SCSI, "Sense", cmd->sense,
-				cmd->sense_valid_len);
+					cmd->sense_valid_len);
 		}
 	}
 
@@ -3302,7 +3327,7 @@ void scst_set_cmd_abnormal_done_state(struct scst_cmd *cmd)
 	case SCST_CMD_STATE_FINISHED_INTERNAL:
 	case SCST_CMD_STATE_XMIT_WAIT:
 		PRINT_CRIT_ERROR("Wrong cmd state %d (cmd %p, op %s)",
-			cmd->state, cmd, scst_get_opcode_name(cmd));
+				 cmd->state, cmd, scst_get_opcode_name(cmd));
 		sBUG();
 	default:
 		break;
@@ -3339,23 +3364,22 @@ void scst_set_cmd_abnormal_done_state(struct scst_cmd *cmd)
 		break;
 	default:
 		PRINT_CRIT_ERROR("Wrong cmd state %d (cmd %p, op %s)",
-			cmd->state, cmd, scst_get_opcode_name(cmd));
+				 cmd->state, cmd, scst_get_opcode_name(cmd));
 		sBUG();
 		break;
 	}
 
 #ifdef CONFIG_SCST_EXTRACHECKS
-	if (((cmd->state != SCST_CMD_STATE_PRE_XMIT_RESP1) &&
-	     (cmd->state != SCST_CMD_STATE_PREPROCESSING_DONE)) &&
-		   (cmd->tgt_dev == NULL) && !cmd->internal) {
-		PRINT_CRIT_ERROR("Wrong not inited cmd state %d (cmd %p, "
-			"op %s)", cmd->state, cmd, scst_get_opcode_name(cmd));
+	if ((cmd->state != SCST_CMD_STATE_PRE_XMIT_RESP1 &&
+	     cmd->state != SCST_CMD_STATE_PREPROCESSING_DONE) &&
+		   !cmd->tgt_dev && !cmd->internal) {
+		PRINT_CRIT_ERROR("Wrong not inited cmd state %d (cmd %p, op %s)",
+				 cmd->state, cmd, scst_get_opcode_name(cmd));
 		sBUG();
 	}
 #endif
 
 	TRACE_EXIT();
-	return;
 }
 EXPORT_SYMBOL_GPL(scst_set_cmd_abnormal_done_state);
 
@@ -3366,22 +3390,24 @@ const char *scst_get_opcode_name(struct scst_cmd *cmd)
 		return cmd->op_name;
 
 	scnprintf(cmd->not_parsed_op_name,
-		sizeof(cmd->not_parsed_op_name), "0x%x", cmd->cdb[0]);
+		  sizeof(cmd->not_parsed_op_name), "0x%x", cmd->cdb[0]);
 
 	return cmd->not_parsed_op_name;
 }
 EXPORT_SYMBOL(scst_get_opcode_name);
 #endif
 
+/* The caller in scst_targ.c is in a deliberately retained #if 0 debug path. */
+/* cppcheck-suppress unusedFunction */
 void scst_zero_write_rest(struct scst_cmd *cmd)
 {
 	int len, offs = 0;
-	uint8_t *buf;
+	u8 *buf;
 
 	TRACE_ENTRY();
 
 	len = scst_get_sg_buf_first(cmd, &buf, *cmd->write_sg,
-			*cmd->write_sg_cnt);
+				    *cmd->write_sg_cnt);
 	while (len > 0) {
 		int cur_offs;
 
@@ -3398,11 +3424,10 @@ next:
 		offs += len;
 		scst_put_sg_buf(cmd, buf, *cmd->write_sg, *cmd->write_sg_cnt);
 		len = scst_get_sg_buf_next(cmd, &buf, *cmd->write_sg,
-					*cmd->write_sg_cnt);
+					   *cmd->write_sg_cnt);
 	}
 
 	TRACE_EXIT();
-	return;
 }
 
 /**
@@ -3418,7 +3443,7 @@ next:
  * otherwise.
  */
 static bool __scst_adjust_sg(struct scst_cmd *cmd, struct scatterlist *sg,
-	int *sg_cnt, int adjust_len, struct scst_orig_sg_data *orig_sg)
+			     int *sg_cnt, int adjust_len, struct scst_orig_sg_data *orig_sg)
 {
 	struct scatterlist *sgi;
 	int i, l;
@@ -3434,9 +3459,8 @@ static bool __scst_adjust_sg(struct scst_cmd *cmd, struct scatterlist *sg,
 		if (l >= adjust_len) {
 			int left = adjust_len - (l - sgi->length);
 
-			TRACE_DBG_FLAG(TRACE_SG_OP|TRACE_MEMORY|TRACE_DEBUG,
-				"cmd %p (tag %llu), sg %p, sg_cnt %d, "
-				"adjust_len %d, i %d, sg[j].length %d, left %d",
+			TRACE_DBG_FLAG(TRACE_SG_OP | TRACE_MEMORY | TRACE_DEBUG,
+				       "cmd %p (tag %llu), sg %p, sg_cnt %d, adjust_len %d, i %d, sg[j].length %d, left %d",
 				cmd, (unsigned long long)cmd->tag,
 				sg, *sg_cnt, adjust_len, i,
 				sgi->length, left);
@@ -3446,7 +3470,7 @@ static bool __scst_adjust_sg(struct scst_cmd *cmd, struct scatterlist *sg,
 			orig_sg->orig_sg_entry = sgi;
 			orig_sg->orig_entry_offs = sgi->offset;
 			orig_sg->orig_entry_len = sgi->length;
-			*sg_cnt = (left > 0) ? i+1 : i;
+			*sg_cnt = (left > 0) ? i + 1 : i;
 			sgi->length = left;
 			res = true;
 			break;
@@ -3464,7 +3488,7 @@ static bool __scst_adjust_sg(struct scst_cmd *cmd, struct scatterlist *sg,
  * @adjust_len: [in]     New length of the scatterlist in bytes.
  */
 static void scst_adjust_sg(struct scst_cmd *cmd, bool reg_sg,
-	int adjust_len)
+			   int adjust_len)
 {
 	struct scatterlist *sg;
 	int *sg_cnt;
@@ -3477,18 +3501,18 @@ static void scst_adjust_sg(struct scst_cmd *cmd, bool reg_sg,
 	if (reg_sg) {
 		sg = cmd->sg;
 		sg_cnt = &cmd->sg_cnt;
-		adjust_dif = (cmd->dif_sg != NULL);
+		adjust_dif = (cmd->dif_sg);
 	} else {
 		sg = *cmd->write_sg;
 		sg_cnt = cmd->write_sg_cnt;
 		if (sg == cmd->sg)
-			adjust_dif = (cmd->dif_sg != NULL);
+			adjust_dif = (cmd->dif_sg);
 		else
 			adjust_dif = false;
 	}
 
 	TRACE_DBG("reg_sg %d, adjust_len %d, adjust_dif %d", reg_sg,
-		adjust_len, adjust_dif);
+		  adjust_len, adjust_dif);
 
 	cmd->sg_buff_modified = !!__scst_adjust_sg(cmd, sg, sg_cnt, adjust_len,
 					&cmd->orig_sg);
@@ -3497,12 +3521,11 @@ static void scst_adjust_sg(struct scst_cmd *cmd, bool reg_sg,
 		adjust_len >>= (cmd->dev->block_shift - SCST_DIF_TAG_SHIFT);
 		TRACE_DBG("DIF adjust_len %d", adjust_len);
 		cmd->dif_sg_buff_modified = __scst_adjust_sg(cmd, cmd->dif_sg,
-						&cmd->dif_sg_cnt, adjust_len,
+							     &cmd->dif_sg_cnt, adjust_len,
 						&cmd->orig_dif_sg);
 	}
 
 	TRACE_EXIT();
-	return;
 }
 
 /**
@@ -3521,7 +3544,7 @@ static void scst_adjust_sg(struct scst_cmd *cmd, bool reg_sg,
  * 0 upon success; a negative value upon error.
  */
 static int __scst_adjust_sg_get_tail(struct scst_cmd *cmd,
-	struct scatterlist *sg, int *sg_cnt,
+				     struct scatterlist *sg, int *sg_cnt,
 	struct scatterlist **res_sg, int *res_sg_cnt,
 	int adjust_len, struct scst_orig_sg_data *orig_sg, int must_left)
 {
@@ -3539,8 +3562,8 @@ static int __scst_adjust_sg_get_tail(struct scst_cmd *cmd,
 		if (l >= adjust_len) {
 			int offs = adjust_len - (l - sgi->length);
 
-			TRACE_DBG_FLAG(TRACE_SG_OP|TRACE_MEMORY|TRACE_DEBUG,
-				"cmd %p (tag %llu), sg %p, adjust_len %d, i %d, sg->length %d, offs %d",
+			TRACE_DBG_FLAG(TRACE_SG_OP | TRACE_MEMORY | TRACE_DEBUG,
+				       "cmd %p (tag %llu), sg %p, adjust_len %d, i %d, sg->length %d, offs %d",
 				cmd, (unsigned long long)cmd->tag,
 				sg, adjust_len, i, sgi->length, offs);
 
@@ -3562,7 +3585,7 @@ static int __scst_adjust_sg_get_tail(struct scst_cmd *cmd,
 			*res_sg_cnt = *sg_cnt - i;
 
 			TRACE_DBG("i %d, sg %p, off %d, len %d, cnt %d (offs %d)",
-				i, sgi, sgi->offset, sgi->length, *res_sg_cnt,
+				  i, sgi, sgi->offset, sgi->length, *res_sg_cnt,
 				offs);
 
 			res = 0;
@@ -3579,8 +3602,8 @@ static int __scst_adjust_sg_get_tail(struct scst_cmd *cmd,
 		l += sgi->length;
 
 	if (l != must_left) {
-		PRINT_ERROR("Incorrect length %d of adjusted sg (cmd %p, "
-			"expected %d)", l, cmd, must_left);
+		PRINT_ERROR("Incorrect length %d of adjusted sg (cmd %p, expected %d)",
+			    l, cmd, must_left);
 		res = -EINVAL;
 		(*res_sg)->offset = orig_sg->orig_entry_offs;
 		(*res_sg)->length = orig_sg->orig_entry_len;
@@ -3615,7 +3638,7 @@ out:
  * must NOT be used!
  */
 static int scst_adjust_sg_get_tail(struct scst_cmd *cmd,
-	struct scatterlist **res_sg, int *res_sg_cnt,
+				   struct scatterlist **res_sg, int *res_sg_cnt,
 	struct scatterlist **res_dif_sg, int *res_dif_sg_cnt,
 	int adjust_len, int must_left)
 {
@@ -3626,20 +3649,20 @@ static int scst_adjust_sg_get_tail(struct scst_cmd *cmd,
 	EXTRACHECKS_BUG_ON(cmd->sg_buff_modified || cmd->dif_sg_buff_modified);
 
 	res = __scst_adjust_sg_get_tail(cmd, cmd->sg, &cmd->sg_cnt, res_sg,
-		res_sg_cnt, adjust_len, &cmd->orig_sg, must_left);
+					res_sg_cnt, adjust_len, &cmd->orig_sg, must_left);
 	if (res != 0)
 		goto out;
 
 	cmd->sg_buff_modified = 1;
 
-	if (cmd->dif_sg != NULL) {
+	if (cmd->dif_sg) {
 		adjust_len >>= (cmd->dev->block_shift - SCST_DIF_TAG_SHIFT);
 		must_left >>= (cmd->dev->block_shift - SCST_DIF_TAG_SHIFT);
 
 		TRACE_DBG("DIF adjust_len %d, must_left %d", adjust_len, must_left);
 
 		res = __scst_adjust_sg_get_tail(cmd, cmd->dif_sg, &cmd->dif_sg_cnt,
-				 res_dif_sg, res_dif_sg_cnt, adjust_len,
+						res_dif_sg, res_dif_sg_cnt, adjust_len,
 				 &cmd->orig_dif_sg, must_left);
 		if (res != 0) {
 			scst_restore_sg_buff(cmd);
@@ -3661,10 +3684,9 @@ out:
  */
 void scst_restore_sg_buff(struct scst_cmd *cmd)
 {
-	TRACE_DBG_FLAG(TRACE_DEBUG|TRACE_MEMORY, "cmd %p, sg %p, DATA: "
-		"orig_sg_entry %p, orig_entry_offs %d, orig_entry_len %d, "
-		"orig_sg_cnt %d, DIF: orig_sg_entry %p, "
-		"orig_entry_offs %d, orig_entry_len %d, orig_sg_cnt %d", cmd,
+	TRACE_DBG_FLAG(TRACE_DEBUG | TRACE_MEMORY,
+		       "cmd %p, sg %p, DATA: orig_sg_entry %p, orig_entry_offs %d, orig_entry_len %d, orig_sg_cnt %d, DIF: orig_sg_entry %p, orig_entry_offs %d, orig_entry_len %d, orig_sg_cnt %d",
+		       cmd,
 		cmd->sg, cmd->orig_sg.orig_sg_entry, cmd->orig_sg.orig_entry_offs,
 		cmd->orig_sg.orig_entry_len, cmd->orig_sg.orig_sg_cnt,
 		cmd->orig_dif_sg.orig_sg_entry, cmd->orig_dif_sg.orig_entry_offs,
@@ -3710,8 +3732,8 @@ void scst_set_resp_data_len(struct scst_cmd *cmd, int resp_data_len)
 	TRACE_DBG("cmd %p, resp_data_len %d", cmd, resp_data_len);
 
 	if (unlikely(resp_data_len > cmd->bufflen)) {
-		PRINT_ERROR("Too big response data len %d (max %d), limiting "
-			"it to the max (dev %s)", resp_data_len, cmd->bufflen,
+		PRINT_ERROR("Too big response data len %d (max %d), limiting it to the max (dev %s)",
+			    resp_data_len, cmd->bufflen,
 			cmd->dev ? cmd->dev->virt_name : "(no LUN)");
 		/*
 		 * It's a bug in the lower level code, so dump stack to know
@@ -3728,7 +3750,6 @@ void scst_set_resp_data_len(struct scst_cmd *cmd, int resp_data_len)
 
 out:
 	TRACE_EXIT();
-	return;
 }
 EXPORT_SYMBOL_GPL(scst_set_resp_data_len);
 
@@ -3737,13 +3758,12 @@ void scst_limit_sg_write_len(struct scst_cmd *cmd)
 	TRACE_ENTRY();
 
 	TRACE_MEM("Limiting sg write len to %d (cmd %p, sg %p, sg_cnt %d)",
-		cmd->write_len, cmd, *cmd->write_sg, *cmd->write_sg_cnt);
+		  cmd->write_len, cmd, *cmd->write_sg, *cmd->write_sg_cnt);
 
 	scst_check_restore_sg_buff(cmd);
 	scst_adjust_sg(cmd, false, cmd->write_len);
 
 	TRACE_EXIT();
-	return;
 }
 
 static int scst_full_len_to_data_len(u32 full_len, u32 block_shift)
@@ -3755,7 +3775,7 @@ static int scst_full_len_to_data_len(u32 full_len, u32 block_shift)
 	rem = do_div(res, (1 << block_shift) + (1 << SCST_DIF_TAG_SHIFT));
 	if (unlikely(rem != 0))
 		TRACE(TRACE_MINOR, "Reminder %d for full len! (full len%d)",
-			rem, full_len);
+		      rem, full_len);
 
 	TRACE_DBG("data len %lld (full %d)", res, full_len);
 
@@ -3779,8 +3799,9 @@ int scst_cmd_get_expected_transfer_len_data(struct scst_cmd *cmd)
 	res = (u64)cmd->expected_transfer_len_full << cmd->dev->block_shift;
 	rem = do_div(res, cmd->dev->block_size + (1 << SCST_DIF_TAG_SHIFT));
 	if (unlikely(rem != 0))
-		TRACE(TRACE_MINOR, "Reminder %d for expected transfer len "
-			"data! (cmd %p, op %s, expected len full %d)", rem,
+		TRACE(TRACE_MINOR,
+		      "Reminder %d for expected transfer len data! (cmd %p, op %s, expected len full %d)",
+		      rem,
 			cmd, scst_get_opcode_name(cmd),
 			cmd->expected_transfer_len_full);
 
@@ -3805,8 +3826,9 @@ int scst_cmd_get_expected_transfer_len_dif(struct scst_cmd *cmd)
 	res = (u64)cmd->expected_transfer_len_full << SCST_DIF_TAG_SHIFT;
 	rem = do_div(res, cmd->dev->block_size + (1 << SCST_DIF_TAG_SHIFT));
 	if (unlikely(rem != 0))
-		TRACE(TRACE_MINOR, "Reminder %d for expected transfer len dif! "
-			"(cmd %p, op %s, expected len full %d)", rem, cmd,
+		TRACE(TRACE_MINOR,
+		      "Reminder %d for expected transfer len dif! (cmd %p, op %s, expected len full %d)",
+		      rem, cmd,
 			scst_get_opcode_name(cmd), cmd->expected_transfer_len_full);
 
 	TRACE_DBG("Expected transfer len DIF %lld (cmd %p)", res, cmd);
@@ -3824,11 +3846,11 @@ void scst_adjust_resp_data_len(struct scst_cmd *cmd)
 	}
 
 	cmd->adjusted_resp_data_len = min(cmd->resp_data_len,
-				scst_cmd_get_expected_transfer_len_data(cmd));
+					  scst_cmd_get_expected_transfer_len_data(cmd));
 
 	if (cmd->adjusted_resp_data_len != cmd->resp_data_len) {
-		TRACE_MEM("Adjusting resp_data_len to %d (cmd %p, sg %p, "
-			"sg_cnt %d)", cmd->adjusted_resp_data_len, cmd, cmd->sg,
+		TRACE_MEM("Adjusting resp_data_len to %d (cmd %p, sg %p, sg_cnt %d)",
+			  cmd->adjusted_resp_data_len, cmd, cmd->sg,
 			cmd->sg_cnt);
 		scst_check_restore_sg_buff(cmd);
 		scst_adjust_sg(cmd, true, cmd->adjusted_resp_data_len);
@@ -3836,7 +3858,6 @@ void scst_adjust_resp_data_len(struct scst_cmd *cmd)
 
 out:
 	TRACE_EXIT();
-	return;
 }
 
 /*
@@ -3845,7 +3866,7 @@ out:
  * Sets cmd's not received data length. Also automatically sets resid_possible.
  */
 void scst_cmd_set_write_not_received_data_len(struct scst_cmd *cmd,
-	int not_received)
+					      int not_received)
 {
 	TRACE_ENTRY();
 
@@ -3872,7 +3893,7 @@ void scst_cmd_set_write_not_received_data_len(struct scst_cmd *cmd,
 		cmd->write_len = cmd->expected_transfer_len_full - not_received;
 		if (cmd->tgt_dif_data_expected)
 			cmd->write_len = scst_full_len_to_data_len(cmd->write_len,
-						cmd->dev->block_shift);
+								   cmd->dev->block_shift);
 		if (cmd->write_len == cmd->bufflen)
 			goto out;
 	}
@@ -3883,14 +3904,13 @@ void scst_cmd_set_write_not_received_data_len(struct scst_cmd *cmd,
 	 */
 
 	TRACE_DBG("cmd %p, not_received %d, write_len %d", cmd, not_received,
-		cmd->write_len);
+		  cmd->write_len);
 
 	if (cmd->data_direction & SCST_DATA_WRITE)
 		scst_limit_sg_write_len(cmd);
 
 out:
 	TRACE_EXIT();
-	return;
 }
 EXPORT_SYMBOL(scst_cmd_set_write_not_received_data_len);
 
@@ -3901,7 +3921,7 @@ void scst_cmd_set_write_no_data_received(struct scst_cmd *cmd)
 	TRACE_ENTRY();
 
 	EXTRACHECKS_BUG_ON(cmd->expected_values_set &&
-		((cmd->expected_data_direction & SCST_DATA_WRITE) == 0));
+			   ((cmd->expected_data_direction & SCST_DATA_WRITE) == 0));
 
 	if ((cmd->expected_data_direction & SCST_DATA_READ) &&
 	    (cmd->expected_data_direction & SCST_DATA_WRITE))
@@ -3912,7 +3932,6 @@ void scst_cmd_set_write_no_data_received(struct scst_cmd *cmd)
 	scst_cmd_set_write_not_received_data_len(cmd, w);
 
 	TRACE_EXIT();
-	return;
 }
 
 /*
@@ -3928,7 +3947,7 @@ bool __scst_get_resid(struct scst_cmd *cmd, int *resid, int *bidi_out_resid)
 	TRACE_ENTRY();
 
 	*resid = 0;
-	if (bidi_out_resid != NULL)
+	if (bidi_out_resid)
 		*bidi_out_resid = 0;
 
 	if (!cmd->expected_values_set) {
@@ -3937,8 +3956,8 @@ bool __scst_get_resid(struct scst_cmd *cmd, int *resid, int *bidi_out_resid)
 		 * It can happen if a command preliminary completed before
 		 * target driver had a chance to set expected values.
 		 */
-		TRACE_MGMT_DBG("No expected values set, returning no residual "
-			"(cmd %p)", cmd);
+		TRACE_MGMT_DBG("No expected values set, returning no residual (cmd %p)",
+			       cmd);
 		res = false;
 		goto out;
 	}
@@ -3961,9 +3980,9 @@ bool __scst_get_resid(struct scst_cmd *cmd, int *resid, int *bidi_out_resid)
 
 		if (cmd->tgt_dif_data_expected)
 			wl += (wl >> cmd->dev->block_shift) << SCST_DIF_TAG_SHIFT;
-		if (wl < cmd->expected_transfer_len_full)
+		if (wl < cmd->expected_transfer_len_full) {
 			*resid = cmd->expected_transfer_len_full - wl;
-		else {
+		} else {
 			*resid = cmd->write_len - cmd->bufflen;
 			if (cmd->tgt_dif_data_expected) {
 				int r = *resid;
@@ -3981,9 +4000,8 @@ bool __scst_get_resid(struct scst_cmd *cmd, int *resid, int *bidi_out_resid)
 
 	res = true;
 
-	TRACE_DBG("cmd %p, resid %d, bidi_out_resid %d (resp_data_len %d, "
-		"expected_data_direction %d, write_len %d, bufflen %d, "
-		"tgt_dif_data_expected %d)", cmd, *resid,
+	TRACE_DBG("cmd %p, resid %d, bidi_out_resid %d (resp_data_len %d, expected_data_direction %d, write_len %d, bufflen %d, tgt_dif_data_expected %d)",
+		  cmd, *resid,
 		bidi_out_resid ? *bidi_out_resid : 0, cmd->resp_data_len,
 		cmd->expected_data_direction, cmd->write_len, cmd->bufflen,
 		cmd->tgt_dif_data_expected);
@@ -4019,7 +4037,6 @@ void scst_queue_retry_cmd(struct scst_cmd *cmd)
 	spin_unlock_irqrestore(&tgt->tgt_lock, flags);
 
 	TRACE_EXIT();
-	return;
 }
 
 /*
@@ -4039,11 +4056,10 @@ void scst_update_hw_pending_start(struct scst_cmd *cmd)
 	spin_lock_irqsave(&cmd->sess->sess_list_lock, flags);
 	cmd->hw_pending_start = jiffies;
 	TRACE_MGMT_DBG("Updated hw_pending_start to %ld (cmd %p)",
-		cmd->hw_pending_start, cmd);
+		       cmd->hw_pending_start, cmd);
 	spin_unlock_irqrestore(&cmd->sess->sess_list_lock, flags);
 
 	TRACE_EXIT();
-	return;
 }
 EXPORT_SYMBOL_GPL(scst_update_hw_pending_start);
 
@@ -4052,14 +4068,14 @@ EXPORT_SYMBOL_GPL(scst_update_hw_pending_start);
  * Returns 0 to continue, >0 to restart, <0 to break.
  */
 static int scst_check_hw_pending_cmd(struct scst_cmd *cmd,
-	unsigned long cur_time, unsigned long max_time,
+				     unsigned long cur_time, unsigned long max_time,
 	struct scst_session *sess, unsigned long *flags,
 	struct scst_tgt_template *tgtt)
 {
 	int res = -1; /* break */
 
-	TRACE_DBG("cmd %p, hw_pending %d, proc time %ld, "
-		"pending time %ld", cmd, cmd->cmd_hw_pending,
+	TRACE_DBG("cmd %p, hw_pending %d, proc time %ld, pending time %ld",
+		  cmd, cmd->cmd_hw_pending,
 		(long)(cur_time - cmd->start_time) / HZ,
 		(long)(cur_time - cmd->hw_pending_start) / HZ);
 
@@ -4079,7 +4095,7 @@ static int scst_check_hw_pending_cmd(struct scst_cmd *cmd,
 	}
 
 	TRACE(TRACE_MGMT, "Cmd %p HW pending for too long %ld (state %x)",
-		cmd, (cur_time - cmd->hw_pending_start) / HZ,
+	      cmd, (cur_time - cmd->hw_pending_start) / HZ,
 		cmd->state);
 
 	cmd->cmd_hw_pending = 0;
@@ -4107,7 +4123,7 @@ static void scst_hw_pending_work_fn(struct work_struct *work)
 
 	TRACE_ENTRY();
 
-	TRACE_DBG("HW pending work (sess %p, max time %ld)", sess, max_time/HZ);
+	TRACE_DBG("HW pending work (sess %p, max time %ld)", sess, max_time / HZ);
 
 	clear_bit(SCST_SESS_HW_PENDING_WORK_SCHEDULED, &sess->sess_aflags);
 
@@ -4118,7 +4134,7 @@ restart:
 		int rc;
 
 		rc = scst_check_hw_pending_cmd(cmd, cur_time, max_time, sess,
-					&flags, tgtt);
+					       &flags, tgtt);
 		if (rc < 0)
 			break;
 		else if (rc == 0)
@@ -4133,35 +4149,52 @@ restart:
 		 * one more run to release them, so reschedule once again.
 		 */
 		TRACE_DBG("Sched HW pending work for sess %p (max time %d)",
-			sess, tgtt->max_hw_pending_time);
+			  sess, tgtt->max_hw_pending_time);
 		set_bit(SCST_SESS_HW_PENDING_WORK_SCHEDULED, &sess->sess_aflags);
 		schedule_delayed_work(&sess->hw_pending_work,
-				tgtt->max_hw_pending_time * HZ);
+				      tgtt->max_hw_pending_time * HZ);
 	}
 
 	spin_unlock_irqrestore(&sess->sess_list_lock, flags);
 
 	TRACE_EXIT();
-	return;
 }
 
-static bool __scst_is_relative_target_port_id_unique(uint16_t id,
-	const struct scst_tgt *t)
+SCST_KUNIT_VISIBLE
+bool __scst_is_relative_target_port_id_unique(u16 id, const struct scst_tgt *t)
 {
 	bool res = true;
 	struct scst_tgt_template *tgtt;
 
+	SCST_KUNIT_REDIRECT(__scst_is_relative_target_port_id_unique, id, t);
+
 	TRACE_ENTRY();
 
 	list_for_each_entry(tgtt, &scst_template_list,
-				scst_template_list_entry) {
+			    scst_template_list_entry) {
 		struct scst_tgt *tgt;
 
 		list_for_each_entry(tgt, &tgtt->tgt_list, tgt_list_entry) {
 			if (tgt == t)
 				continue;
-			if ((tgt->tgtt->is_target_enabled != NULL) &&
-			     !tgt->tgtt->is_target_enabled(tgt))
+			/*
+			 * A target that has started unregistering stays on
+			 * tgt_list until late in scst_unregister_target(),
+			 * after tgtt->release() has freed the driver's
+			 * per-target data, so is_target_enabled() must not be
+			 * called for it. Its rel_tgt_id stays visible in
+			 * REPORT TARGET PORT GROUPS data until
+			 * scst_tg_tgt_remove_by_tgt(), so keep treating the
+			 * target as enabled, i.e. its id as a conflict, while
+			 * it is on its template's tgt_list. Note that
+			 * scst_unregister_target_template() removes the
+			 * template from scst_template_list before
+			 * unregistering its targets, so their ids are no
+			 * longer seen here from that point on.
+			 */
+			if (!tgt->tgt_unregistering &&
+			    tgt->tgtt->is_target_enabled &&
+			    !tgt->tgtt->is_target_enabled(tgt))
 				continue;
 			if (id == tgt->rel_tgt_id) {
 				res = false;
@@ -4175,8 +4208,8 @@ static bool __scst_is_relative_target_port_id_unique(uint16_t id,
 }
 
 /* scst_mutex supposed to be locked */
-bool scst_is_relative_target_port_id_unique(uint16_t id,
-	const struct scst_tgt *t)
+bool scst_is_relative_target_port_id_unique(u16 id,
+					    const struct scst_tgt *t)
 {
 	bool res;
 
@@ -4190,10 +4223,32 @@ bool scst_is_relative_target_port_id_unique(uint16_t id,
 	return res;
 }
 
-int gen_relative_target_port_id(uint16_t *id)
+/* Caller serializes the cursor and target list with scst_mutex. */
+SCST_KUNIT_VISIBLE
+int scst_alloc_relative_target_port_id(u16 *id, unsigned int *next)
 {
-	int res = -EOVERFLOW;
-	static unsigned long rti = SCST_MIN_REL_TGT_ID, rti_prev;
+	unsigned int candidate = *next;
+
+	do {
+		bool available = __scst_is_relative_target_port_id_unique(candidate, NULL);
+		unsigned int selected = candidate;
+
+		if (++candidate > SCST_MAX_REL_TGT_ID)
+			candidate = SCST_MIN_REL_TGT_ID;
+		if (available) {
+			*id = selected;
+			*next = candidate;
+			return 0;
+		}
+	} while (candidate != *next);
+
+	return -EOVERFLOW;
+}
+
+int gen_relative_target_port_id(u16 *id)
+{
+	static unsigned int next = SCST_MIN_REL_TGT_ID;
+	int res;
 
 	TRACE_ENTRY();
 
@@ -4201,21 +4256,10 @@ int gen_relative_target_port_id(uint16_t *id)
 	if (res != 0)
 		goto out;
 
-	rti_prev = rti;
-	do {
-		if (__scst_is_relative_target_port_id_unique(rti, NULL)) {
-			*id = (uint16_t)rti++;
-			res = 0;
-			goto out_unlock;
-		}
-		rti++;
-		if (rti > SCST_MAX_REL_TGT_ID)
-			rti = SCST_MIN_REL_TGT_ID;
-	} while (rti != rti_prev);
+	res = scst_alloc_relative_target_port_id(id, &next);
+	if (res)
+		PRINT_ERROR("%s", "Unable to create unique relative target port id");
 
-	PRINT_ERROR("%s", "Unable to create unique relative target port id");
-
-out_unlock:
 	mutex_unlock(&scst_mutex);
 
 out:
@@ -4232,7 +4276,7 @@ int scst_alloc_tgt(struct scst_tgt_template *tgtt, struct scst_tgt **tgt)
 	TRACE_ENTRY();
 
 	t = kmem_cache_zalloc(scst_tgt_cachep, GFP_KERNEL);
-	if (t == NULL) {
+	if (!t) {
 		PRINT_ERROR("%s", "Allocation of tgt failed");
 		res = -ENOMEM;
 		goto out;
@@ -4283,7 +4327,6 @@ void scst_free_tgt(struct scst_tgt *tgt)
 	kmem_cache_free(scst_tgt_cachep, tgt);
 
 	TRACE_EXIT();
-	return;
 }
 
 static void scst_init_order_data(struct scst_order_data *order_data)
@@ -4299,10 +4342,7 @@ static void scst_init_order_data(struct scst_order_data *order_data)
 	for (i = 0; i < ARRAY_SIZE(order_data->sn_slots); i++)
 		atomic_set(&order_data->sn_slots[i], 0);
 	spin_lock_init(&order_data->init_done_lock);
-	return;
 }
-
-static void scst_ext_blocking_done_fn(struct work_struct *work);
 
 static int scst_dif_none(struct scst_cmd *cmd);
 #ifdef CONFIG_SCST_DIF_INJECT_CORRUPTED_TAGS
@@ -4320,8 +4360,8 @@ void scst_free_device(struct scst_device *dev)
 #ifdef CONFIG_SCST_EXTRACHECKS
 	if (!list_empty(&dev->dev_tgt_dev_list) ||
 	    !list_empty(&dev->dev_acg_dev_list)) {
-		PRINT_CRIT_ERROR("%s: dev_tgt_dev_list or dev_acg_dev_list "
-			"is not empty!", __func__);
+		PRINT_CRIT_ERROR("%s: dev_tgt_dev_list or dev_acg_dev_list is not empty!",
+				 __func__);
 		sBUG();
 	}
 #endif
@@ -4360,7 +4400,7 @@ int scst_alloc_device(gfp_t gfp_mask, int nodeid, struct scst_device **out_dev)
 	lockdep_assert_held(&scst_mutex);
 
 	dev = kmem_cache_alloc_node(scst_dev_cachep, gfp_mask, nodeid);
-	if (dev == NULL) {
+	if (!dev) {
 		PRINT_ERROR("%s", "Allocation of scst_device failed");
 		res = -ENOMEM;
 		goto out;
@@ -4431,19 +4471,19 @@ void scst_init_mem_lim(struct scst_mem_lim *mem_lim)
 {
 	atomic_set(&mem_lim->alloced_pages, 0);
 	mem_lim->max_allowed_pages =
-		((uint64_t)scst_max_dev_cmd_mem << 10) >> (PAGE_SHIFT - 10);
+		((u64)scst_max_dev_cmd_mem << 10) >> (PAGE_SHIFT - 10);
 }
 EXPORT_SYMBOL_GPL(scst_init_mem_lim);
 
 static struct scst_acg_dev *scst_alloc_acg_dev(struct scst_acg *acg,
-					struct scst_device *dev, uint64_t lun)
+					       struct scst_device *dev, u64 lun)
 {
 	struct scst_acg_dev *res;
 
 	TRACE_ENTRY();
 
 	res = kmem_cache_zalloc(scst_acgd_cachep, GFP_KERNEL);
-	if (res == NULL) {
+	if (!res) {
 		PRINT_ERROR("%s", "Allocation of scst_acg_dev failed");
 		goto out;
 	}
@@ -4492,17 +4532,17 @@ static void scst_free_acg_dev(struct scst_acg_dev *acg_dev)
  * The activity supposed to be suspended and scst_mutex held or the
  * corresponding target supposed to be stopped.
  */
-static void scst_del_free_acg_dev(struct scst_acg_dev *acg_dev, bool del_sysfs)
+SCST_KUNIT_VISIBLE
+void scst_del_free_acg_dev(struct scst_acg_dev *acg_dev, bool del_sysfs)
 {
 	TRACE_ENTRY();
 	scst_del_acg_dev(acg_dev, true, del_sysfs);
 	scst_free_acg_dev(acg_dev);
 	TRACE_EXIT();
-	return;
 }
 
 static int scst_check_dif_compatibility(const struct scst_acg *acg,
-	const struct scst_device *dev)
+					const struct scst_device *dev)
 {
 	int res = -EINVAL;
 	struct scst_tgt *tgt;
@@ -4518,34 +4558,34 @@ static int scst_check_dif_compatibility(const struct scst_acg *acg,
 
 	if (!tgt->tgt_dif_supported) {
 		PRINT_ERROR("Target %s doesn't support T10-PI (device %s)",
-			tgt->tgt_name, dev->virt_name);
+			    tgt->tgt_name, dev->virt_name);
 		goto out;
 	}
 
 	if (dev->dev_dif_mode & SCST_DIF_MODE_TGT) {
-		if ((dev->dev_dif_type == 1) && !tgt->tgt_hw_dif_type1_supported) {
-			PRINT_ERROR("Target %s doesn't support type 1 "
-				"protection TGT mode (device %s)", tgt->tgt_name,
+		if (dev->dev_dif_type == 1 && !tgt->tgt_hw_dif_type1_supported) {
+			PRINT_ERROR("Target %s doesn't support type 1 protection TGT mode (device %s)",
+				    tgt->tgt_name,
 				dev->virt_name);
 			goto out;
 		}
 
-		if ((dev->dev_dif_type == 2) && !tgt->tgt_hw_dif_type2_supported) {
-			PRINT_ERROR("Target %s doesn't support type 2 "
-				"protection TGT mode (device %s)", tgt->tgt_name,
+		if (dev->dev_dif_type == 2 && !tgt->tgt_hw_dif_type2_supported) {
+			PRINT_ERROR("Target %s doesn't support type 2 protection TGT mode (device %s)",
+				    tgt->tgt_name,
 				dev->virt_name);
 			goto out;
 		}
 
-		if ((dev->dev_dif_type == 3) && !tgt->tgt_hw_dif_type3_supported) {
-			PRINT_ERROR("Target %s doesn't support type 3 "
-				"protection TGT mode (device %s)", tgt->tgt_name,
+		if (dev->dev_dif_type == 3 && !tgt->tgt_hw_dif_type3_supported) {
+			PRINT_ERROR("Target %s doesn't support type 3 protection TGT mode (device %s)",
+				    tgt->tgt_name,
 				dev->virt_name);
 			goto out;
 		}
 	}
 
-	if (tgt->tgt_supported_dif_block_sizes == NULL)
+	if (!tgt->tgt_supported_dif_block_sizes)
 		goto out_ok;
 
 	p = tgt->tgt_supported_dif_block_sizes;
@@ -4558,8 +4598,8 @@ static int scst_check_dif_compatibility(const struct scst_acg *acg,
 		p++;
 	}
 	if (!supported) {
-		PRINT_ERROR("Target %s doesn't support block size %d of "
-			"device %s", tgt->tgt_name, dev->block_size, dev->virt_name);
+		PRINT_ERROR("Target %s doesn't support block size %d of device %s",
+			    tgt->tgt_name, dev->block_size, dev->virt_name);
 		goto out;
 	}
 
@@ -4571,9 +4611,45 @@ out:
 	return res;
 }
 
+/* Boundaries shared by LUN rollback and session teardown. */
+SCST_KUNIT_VISIBLE
+void scst_tgt_dev_grace_period(void)
+{
+	SCST_KUNIT_REDIRECT(scst_tgt_dev_grace_period);
+	synchronize_rcu();
+}
+
+SCST_KUNIT_VISIBLE
+int scst_lun_cm_add(struct scst_acg_dev *acg_dev, u64 lun, unsigned int *flags)
+{
+	SCST_KUNIT_REDIRECT(scst_lun_cm_add, acg_dev, lun, flags);
+	return scst_cm_on_add_lun(acg_dev, lun, flags);
+}
+
+SCST_KUNIT_VISIBLE
+void scst_lun_cm_del(const struct scst_acg_dev *acg_dev)
+{
+	SCST_KUNIT_REDIRECT(scst_lun_cm_del, acg_dev);
+	scst_cm_on_del_lun(acg_dev, false);
+}
+
+SCST_KUNIT_VISIBLE
+int scst_lun_sysfs_create(struct scst_acg_dev *acg_dev, struct kobject *parent)
+{
+	SCST_KUNIT_REDIRECT(scst_lun_sysfs_create, acg_dev, parent);
+	return scst_acg_dev_sysfs_create(acg_dev, parent);
+}
+
+SCST_KUNIT_VISIBLE
+void scst_tgt_dev_sysfs_remove(struct scst_tgt_dev *tgt_dev)
+{
+	SCST_KUNIT_REDIRECT(scst_tgt_dev_sysfs_remove, tgt_dev);
+	scst_tgt_dev_sysfs_del(tgt_dev);
+}
+
 /* The caller must hold scst_mutex. */
 int scst_acg_add_lun(struct scst_acg *acg, struct kobject *parent,
-	struct scst_device *dev, uint64_t lun, unsigned int flags,
+		     struct scst_device *dev, u64 lun, unsigned int flags,
 	struct scst_acg_dev **out_acg_dev)
 {
 	int res;
@@ -4591,7 +4667,7 @@ int scst_acg_add_lun(struct scst_acg *acg, struct kobject *parent,
 		goto out;
 
 	acg_dev = scst_alloc_acg_dev(acg, dev, lun);
-	if (acg_dev == NULL) {
+	if (!acg_dev) {
 		res = -ENOMEM;
 		goto out;
 	}
@@ -4599,14 +4675,15 @@ int scst_acg_add_lun(struct scst_acg *acg, struct kobject *parent,
 	if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_STORE) {
 		/* Devices are allowed to store only CRCs */
 		acg_dev->acg_dev_dif_guard_format = SCST_DIF_GUARD_FORMAT_CRC;
-	} else
+	} else {
 		acg_dev->acg_dev_dif_guard_format =
 			acg->tgt->tgt_hw_dif_ip_supported && !dev->dev_dif_ip_not_supported ?
 							SCST_DIF_GUARD_FORMAT_IP :
 							SCST_DIF_GUARD_FORMAT_CRC;
+	}
 
 	TRACE_DBG("Adding acg_dev %p to acg_dev_list and dev_acg_dev_list",
-		acg_dev);
+		  acg_dev);
 	list_add_tail(&acg_dev->acg_dev_list_entry, &acg->acg_dev_list);
 	list_add_tail(&acg_dev->dev_acg_dev_list_entry, &dev->dev_acg_dev_list);
 
@@ -4622,23 +4699,23 @@ int scst_acg_add_lun(struct scst_acg *acg, struct kobject *parent,
 	}
 
 	if (!(flags & SCST_ADD_LUN_CM)) {
-		res = scst_cm_on_add_lun(acg_dev, lun, &flags);
+		res = scst_lun_cm_add(acg_dev, lun, &flags);
 		if (res != 0)
 			goto out_free;
 	}
 
-	res = scst_acg_dev_sysfs_create(acg_dev, parent);
+	res = scst_lun_sysfs_create(acg_dev, parent);
 	if (res != 0)
 		goto out_on_del;
 
 	if (flags & SCST_ADD_LUN_GEN_UA)
 		scst_report_luns_changed(acg);
 
-	PRINT_INFO("Added device %s to group %s (LUN %lld, "
-		"flags 0x%x) to target %s", dev->virt_name, acg->acg_name,
-		lun, flags, acg->tgt ? acg->tgt->tgt_name : "?");
+	PRINT_INFO("Added device %s to group %s (LUN %lld, flags 0x%x) to target %s",
+		   dev->virt_name, acg->acg_name,
+		lun, flags, acg->tgt->tgt_name);
 
-	if (out_acg_dev != NULL)
+	if (out_acg_dev)
 		*out_acg_dev = acg_dev;
 
 out:
@@ -4647,18 +4724,18 @@ out:
 
 out_on_del:
 	if (!(flags & SCST_ADD_LUN_CM))
-		scst_cm_on_del_lun(acg_dev, false);
+		scst_lun_cm_del(acg_dev);
 
 out_free:
 	list_for_each_entry_safe(tgt_dev, tt, &tmp_tgt_dev_list,
-			 extra_tgt_dev_list_entry) {
+				 extra_tgt_dev_list_entry) {
 		sess = tgt_dev->sess;
 
 		mutex_lock(&sess->tgt_dev_list_mutex);
 		scst_del_tgt_dev(tgt_dev);
 		mutex_unlock(&sess->tgt_dev_list_mutex);
 
-		synchronize_rcu();
+		scst_tgt_dev_grace_period();
 		scst_free_tgt_dev(tgt_dev);
 	}
 
@@ -4668,7 +4745,7 @@ out_free:
 
 /* Delete a LUN without generating a unit attention. */
 static struct scst_acg_dev *__scst_acg_del_lun(struct scst_acg *acg,
-					       uint64_t lun,
+					       u64 lun,
 					       struct list_head *tgt_dev_list,
 					       bool *report_luns_changed)
 {
@@ -4686,14 +4763,14 @@ static struct scst_acg_dev *__scst_acg_del_lun(struct scst_acg *acg,
 			break;
 		}
 	}
-	if (acg_dev == NULL)
+	if (!acg_dev)
 		goto out;
 
 	*report_luns_changed = scst_cm_on_del_lun(acg_dev,
 						  *report_luns_changed);
 
 	list_for_each_entry_safe(tgt_dev, tt, &acg_dev->dev->dev_tgt_dev_list,
-			 dev_tgt_dev_list_entry) {
+				 dev_tgt_dev_list_entry) {
 		if (tgt_dev->acg_dev == acg_dev) {
 			sess = tgt_dev->sess;
 
@@ -4709,13 +4786,13 @@ static struct scst_acg_dev *__scst_acg_del_lun(struct scst_acg *acg,
 	scst_del_acg_dev(acg_dev, true, true);
 
 	PRINT_INFO("Removed LUN %lld from group %s (target %s)",
-		lun, acg->acg_name, acg->tgt ? acg->tgt->tgt_name : "?");
+		   lun, acg->acg_name, acg->tgt->tgt_name);
 
 out:
 	return acg_dev;
 }
 
-static int scst_tgt_devs_cmds(struct list_head *tgt_dev_list)
+static int scst_tgt_devs_cmds(const struct list_head *tgt_dev_list)
 {
 	struct scst_tgt_dev *tgt_dev;
 	int res = 0;
@@ -4726,13 +4803,13 @@ static int scst_tgt_devs_cmds(struct list_head *tgt_dev_list)
 	return res;
 }
 
-static void scst_wait_for_tgt_devs(struct list_head *tgt_dev_list)
+static void scst_wait_for_tgt_devs(const struct list_head *tgt_dev_list)
 {
 	while (scst_tgt_devs_cmds(tgt_dev_list) > 0)
 		msleep(100);
 }
 
-int scst_acg_del_lun(struct scst_acg *acg, uint64_t lun,
+int scst_acg_del_lun(struct scst_acg *acg, u64 lun,
 		     bool gen_report_luns_changed)
 {
 	int res = 0;
@@ -4746,7 +4823,7 @@ int scst_acg_del_lun(struct scst_acg *acg, uint64_t lun,
 
 	acg_dev = __scst_acg_del_lun(acg, lun, &tgt_dev_list,
 				     &gen_report_luns_changed);
-	if (acg_dev == NULL) {
+	if (!acg_dev) {
 		PRINT_ERROR("Device is not found in group %s", acg->acg_name);
 		res = -EINVAL;
 		goto out;
@@ -4859,14 +4936,14 @@ void scst_async_lun_replace_set(bool val)
 
 /* Either add or replace a LUN according to flags argument */
 int scst_acg_repl_lun(struct scst_acg *acg, struct kobject *parent,
-		      struct scst_device *dev, uint64_t lun,
+		      struct scst_device *dev, u64 lun,
 		      unsigned int flags)
 {
 	struct scst_acg_dev *acg_dev;
 	bool del_gen_ua = false;
 	struct scst_tgt_dev *tgt_dev;
 	struct list_head tgt_dev_list;
-	int res = -EINVAL;
+	int res;
 
 	lockdep_assert_held(&scst_mutex);
 
@@ -4882,10 +4959,14 @@ int scst_acg_repl_lun(struct scst_acg *acg, struct kobject *parent,
 				    dev_tgt_dev_list_entry) {
 			if (tgt_dev->acg_dev->acg == acg &&
 			    tgt_dev->lun == lun) {
-				TRACE_MGMT_DBG("INQUIRY DATA HAS CHANGED"
-					       " on tgt_dev %p", tgt_dev);
+				TRACE_MGMT_DBG("INQUIRY DATA HAS CHANGED on tgt_dev %p",
+					       tgt_dev);
 				scst_gen_aen_or_ua(tgt_dev,
-					SCST_LOAD_SENSE(scst_sense_inquiry_data_changed));
+						   /*
+						    * checkpatch-suppress LONG_LINE ; Keep the
+						    * complete symbolic sense name.
+						    */
+						   SCST_LOAD_SENSE(scst_sense_inquiry_data_changed));
 			}
 		}
 	}
@@ -4893,6 +4974,7 @@ int scst_acg_repl_lun(struct scst_acg *acg, struct kobject *parent,
 
 	if (acg_dev && READ_ONCE(scst_async_lun_replace)) {
 		struct scst_async_repl_work *w = kzalloc_obj(*w);
+
 		if (w) {
 			INIT_WORK(&w->work, scst_async_repl_work_fn);
 			INIT_LIST_HEAD(&w->tgt_dev_list);
@@ -4916,7 +4998,7 @@ out:
 }
 
 int scst_alloc_add_acg(struct scst_tgt *tgt, const char *acg_name,
-	bool tgt_acg, struct scst_acg **out_acg)
+		       bool tgt_acg, struct scst_acg **out_acg)
 {
 	struct scst_acg *acg;
 	int res;
@@ -4926,7 +5008,7 @@ int scst_alloc_add_acg(struct scst_tgt *tgt, const char *acg_name,
 	lockdep_assert_held(&scst_mutex);
 
 	acg = kzalloc_obj(*acg);
-	if (acg == NULL) {
+	if (!acg) {
 		PRINT_ERROR("%s", "Allocation of acg failed");
 		res = -ENOMEM;
 		goto out;
@@ -4939,7 +5021,7 @@ int scst_alloc_add_acg(struct scst_tgt *tgt, const char *acg_name,
 	INIT_LIST_HEAD(&acg->acn_list);
 	cpumask_copy(&acg->acg_cpu_mask, &default_cpu_mask);
 	acg->acg_name = kstrdup(acg_name, GFP_KERNEL);
-	if (acg->acg_name == NULL) {
+	if (!acg->acg_name) {
 		PRINT_ERROR("%s", "Allocation of acg_name failed");
 		res = -ENOMEM;
 		goto out_free;
@@ -4953,7 +5035,7 @@ int scst_alloc_add_acg(struct scst_tgt *tgt, const char *acg_name,
 
 	if (tgt_acg) {
 		TRACE_DBG("Adding acg '%s' to device '%s' acg_list", acg_name,
-			tgt->tgt_name);
+			  tgt->tgt_name);
 		list_add_tail(&acg->acg_list_entry, &tgt->tgt_acg_list);
 		acg->tgt_acg = 1;
 
@@ -5024,7 +5106,8 @@ static void scst_del_acg(struct scst_acg *acg)
  *
  * The caller must hold scst_mutex and activity must have been suspended.
  */
-static void scst_free_acg(struct scst_acg *acg)
+SCST_KUNIT_VISIBLE
+void scst_free_acg(struct scst_acg *acg)
 {
 	struct scst_acg_dev *acg_dev, *acg_dev_tmp;
 	struct scst_acn *acn, *acn_tmp;
@@ -5033,10 +5116,11 @@ static void scst_free_acg(struct scst_acg *acg)
 	struct scst_tgt_dev *tgt_dev, *tt;
 	LIST_HEAD(tgt_dev_list);
 
+	SCST_KUNIT_REDIRECT(scst_free_acg, acg);
+
 	lockdep_assert_held(&scst_mutex);
 
-	/* For procfs acg->tgt could be NULL */
-	TRACE_DBG("Freeing acg %s/%s", tgt ? tgt->tgt_name : "(tgt=NULL)", acg->acg_name);
+	TRACE_DBG("Freeing acg %s/%s", tgt->tgt_name, acg->acg_name);
 
 	list_for_each_entry_safe(acg_dev, acg_dev_tmp, &acg->acg_dev_list, acg_dev_list_entry) {
 		list_for_each_entry_safe(tgt_dev, tt, &acg_dev->dev->dev_tgt_dev_list,
@@ -5068,12 +5152,8 @@ static void scst_free_acg(struct scst_acg *acg)
 	kobject_put(&tgt->tgt_kobj);
 }
 
-struct scst_acg_release_work {
-	struct work_struct	work;
-	struct scst_acg		*acg;
-};
-
-static void scst_release_acg_work(struct work_struct *work)
+SCST_KUNIT_VISIBLE
+void scst_release_acg_work(struct work_struct *work)
 {
 	struct scst_acg_release_work *release_work =
 		container_of(work, typeof(*release_work), work);
@@ -5107,6 +5187,10 @@ static void scst_release_acg(struct kref *kref)
 	 */
 	rc = queue_work(scst_release_acg_wq, &release_work->work);
 	WARN_ON_ONCE(!rc);
+/*
+ * release_work is transferred to scst_release_acg_work, which frees it.
+ */
+/* cppcheck-suppress memleak symbolName=release_work */
 }
 
 void scst_put_acg(struct scst_acg *acg)
@@ -5158,7 +5242,6 @@ int scst_del_free_acg(struct scst_acg *acg, bool close_sessions)
 	return 0;
 }
 
-
 /* The activity supposed to be suspended and scst_mutex held */
 struct scst_acg *scst_tgt_find_acg(struct scst_tgt *tgt, const char *name)
 {
@@ -5177,10 +5260,8 @@ struct scst_acg *scst_tgt_find_acg(struct scst_tgt *tgt, const char *name)
 	return acg_ret;
 }
 
-
 /* scst_mutex supposed to be held */
-static struct scst_tgt_dev *scst_find_shared_io_tgt_dev(
-	struct scst_tgt_dev *tgt_dev)
+static struct scst_tgt_dev *scst_find_shared_io_tgt_dev(struct scst_tgt_dev *tgt_dev)
 {
 	struct scst_cmd_threads *a;
 	struct scst_tgt_dev *res = NULL;
@@ -5191,18 +5272,18 @@ static struct scst_tgt_dev *scst_find_shared_io_tgt_dev(
 	TRACE_ENTRY();
 
 	TRACE_DBG("tgt_dev %s (acg %p, io_grouping_type %d)",
-		sess->initiator_name, acg, acg->acg_io_grouping_type);
+		  sess->initiator_name, acg, acg->acg_io_grouping_type);
 
 	switch (acg->acg_io_grouping_type) {
 	case SCST_IO_GROUPING_AUTO:
-		if (sess->initiator_name == NULL)
+		if (!sess->initiator_name)
 			goto out;
 
 		list_for_each_entry(t, &tgt_dev->dev->dev_tgt_dev_list,
-				dev_tgt_dev_list_entry) {
-			if ((t == tgt_dev) ||
-			    (t->sess->initiator_name == NULL) ||
-			    (t->active_cmd_threads == NULL))
+				    dev_tgt_dev_list_entry) {
+			if (t == tgt_dev ||
+			    !t->sess->initiator_name ||
+			    !t->active_cmd_threads)
 				continue;
 
 			TRACE_DBG("t %s", t->sess->initiator_name);
@@ -5217,12 +5298,12 @@ static struct scst_tgt_dev *scst_find_shared_io_tgt_dev(
 
 	case SCST_IO_GROUPING_THIS_GROUP_ONLY:
 		list_for_each_entry(t, &tgt_dev->dev->dev_tgt_dev_list,
-				dev_tgt_dev_list_entry) {
-			if ((t == tgt_dev) || (t->active_cmd_threads == NULL))
+				    dev_tgt_dev_list_entry) {
+			if (t == tgt_dev || !t->active_cmd_threads)
 				continue;
 
 			TRACE_DBG("t %s (acg %p)", t->sess->initiator_name,
-				t->acg_dev->acg);
+				  t->acg_dev->acg);
 
 			if (t->acg_dev->acg == acg)
 				goto found;
@@ -5234,12 +5315,12 @@ static struct scst_tgt_dev *scst_find_shared_io_tgt_dev(
 
 	default:
 		list_for_each_entry(t, &tgt_dev->dev->dev_tgt_dev_list,
-				dev_tgt_dev_list_entry) {
-			if ((t == tgt_dev) || (t->active_cmd_threads == NULL))
+				    dev_tgt_dev_list_entry) {
+			if (t == tgt_dev || !t->active_cmd_threads)
 				continue;
 
 			TRACE_DBG("t %s (acg %p, io_grouping_type %d)",
-				t->sess->initiator_name, t->acg_dev->acg,
+				  t->sess->initiator_name, t->acg_dev->acg,
 				t->acg_dev->acg->acg_io_grouping_type);
 
 			if (t->acg_dev->acg->acg_io_grouping_type ==
@@ -5257,17 +5338,16 @@ found:
 	res = t;
 	a = t->active_cmd_threads;
 	if (a == &scst_main_cmd_threads) {
-		TRACE_DBG("Going to share async IO context %p (res %p, "
-			"ini %s, dev %s, grouping type %d)",
-			t->aic_keeper->aic, res, t->sess->initiator_name,
+		TRACE_DBG("Going to share async IO context %p (res %p, ini %s, dev %s, grouping type %d)",
+			  t->aic_keeper->aic, res, t->sess->initiator_name,
 			t->dev->virt_name,
 			t->acg_dev->acg->acg_io_grouping_type);
 	} else {
 		wait_event(a->ioctx_wq, a->io_context_ready);
+		/* Pair with scst_ioctx_get() before reading the published I/O context. */
 		smp_rmb();
-		TRACE_DBG("Going to share IO context %p (res %p, ini %s, "
-			"dev %s, cmd_threads %p, grouping type %d)",
-			res->active_cmd_threads->io_context, res,
+		TRACE_DBG("Going to share IO context %p (res %p, ini %s, dev %s, cmd_threads %p, grouping type %d)",
+			  res->active_cmd_threads->io_context, res,
 			t->sess->initiator_name, t->dev->virt_name,
 			t->active_cmd_threads,
 			t->acg_dev->acg->acg_io_grouping_type);
@@ -5276,19 +5356,19 @@ found:
 }
 
 enum scst_dev_type_threads_pool_type scst_parse_threads_pool_type(const char *p,
-	int len)
+								  int len)
 {
 	enum scst_dev_type_threads_pool_type res;
 
 	if (strncasecmp(p, SCST_THREADS_POOL_PER_INITIATOR_STR,
 			min_t(int, strlen(SCST_THREADS_POOL_PER_INITIATOR_STR),
-				len)) == 0)
+			      len)) == 0)
 		res = SCST_THREADS_POOL_PER_INITIATOR;
 	else if (strncasecmp(p, SCST_THREADS_POOL_SHARED_STR,
-			min_t(int, strlen(SCST_THREADS_POOL_SHARED_STR),
-				len)) == 0)
+			     min_t(int, strlen(SCST_THREADS_POOL_SHARED_STR),
+				   len)) == 0) {
 		res = SCST_THREADS_POOL_SHARED;
-	else {
+	} else {
 		PRINT_ERROR("Unknown threads pool type %s", p);
 		res = SCST_THREADS_POOL_TYPE_INVALID;
 	}
@@ -5307,24 +5387,30 @@ static int scst_ioc_keeper_thread(void *arg)
 
 	current->flags |= PF_NOFREEZE;
 
-	sBUG_ON(aic_keeper->aic != NULL);
+	sBUG_ON(aic_keeper->aic);
 
 	aic_keeper->aic = get_task_io_context(current, GFP_KERNEL, NUMA_NO_NODE);
 	TRACE_DBG("Alloced new async IO context %p (aic %p)",
-		aic_keeper->aic, aic_keeper);
+		  aic_keeper->aic, aic_keeper);
 
 	/* We have our own ref counting */
 	put_io_context(aic_keeper->aic);
 
 	/* We are ready */
 	aic_keeper->aic_ready = true;
+	/*
+	 * This member belongs to the installed scst.h interface. Keep its
+	 * source-compatible spelling; only private wait queue fields were
+	 * renamed.
+	 */
+	/* checkpatch-suppress-symbol CAMELCASE symbolName=aic_keeper_waitQ ; Public ABI. */
 	wake_up_all(&aic_keeper->aic_keeper_waitQ);
 
 	wait_event_interruptible(aic_keeper->aic_keeper_waitQ,
-		kthread_should_stop());
+				 kthread_should_stop());
 
 	TRACE_MGMT_DBG("AIC %p keeper thread %s finished", aic_keeper,
-		current->comm);
+		       current->comm);
 
 	TRACE_EXIT();
 	return 0;
@@ -5335,7 +5421,7 @@ int scst_tgt_dev_setup_threads(struct scst_tgt_dev *tgt_dev)
 {
 	int res = 0;
 	struct scst_session *sess = tgt_dev->sess;
-	struct scst_tgt_template *tgtt = sess->tgt->tgtt;
+	const struct scst_tgt_template *tgtt = sess->tgt->tgtt;
 	struct scst_device *dev = tgt_dev->dev;
 	struct scst_async_io_context_keeper *aic_keeper;
 
@@ -5352,21 +5438,20 @@ int scst_tgt_dev_setup_threads(struct scst_tgt_dev *tgt_dev)
 		tgt_dev->active_cmd_threads = &scst_main_cmd_threads;
 
 		shared_io_tgt_dev = scst_find_shared_io_tgt_dev(tgt_dev);
-		if (shared_io_tgt_dev != NULL) {
+		if (shared_io_tgt_dev) {
 			aic_keeper = shared_io_tgt_dev->aic_keeper;
 			kref_get(&aic_keeper->aic_keeper_kref);
 
-			TRACE_DBG("Linking async io context %p "
-				"for shared tgt_dev %p (dev %s)",
-				aic_keeper->aic, tgt_dev,
+			TRACE_DBG("Linking async io context %p for shared tgt_dev %p (dev %s)",
+				  aic_keeper->aic, tgt_dev,
 				tgt_dev->dev->virt_name);
 		} else {
 			/* Create new context */
 			aic_keeper = kzalloc_node(sizeof(*aic_keeper), GFP_KERNEL,
-				dev->dev_numa_node_id);
-			if (aic_keeper == NULL) {
-				PRINT_ERROR("Unable to alloc aic_keeper "
-					"(size %zd)", sizeof(*aic_keeper));
+						  dev->dev_numa_node_id);
+			if (!aic_keeper) {
+				PRINT_ERROR("Unable to alloc aic_keeper (size %zd)",
+					    sizeof(*aic_keeper));
 				res = -ENOMEM;
 				goto out;
 			}
@@ -5376,20 +5461,19 @@ int scst_tgt_dev_setup_threads(struct scst_tgt_dev *tgt_dev)
 
 			aic_keeper->aic_keeper_thr =
 				kthread_run(scst_ioc_keeper_thread,
-					aic_keeper, "aic_keeper");
+					    aic_keeper, "aic_keeper");
 			if (IS_ERR(aic_keeper->aic_keeper_thr)) {
-				PRINT_ERROR("Error running ioc_keeper "
-					"thread (tgt_dev %p)", tgt_dev);
+				PRINT_ERROR("Error running ioc_keeper thread (tgt_dev %p)",
+					    tgt_dev);
 				res = PTR_ERR(aic_keeper->aic_keeper_thr);
 				goto out_free_keeper;
 			}
 
 			wait_event(aic_keeper->aic_keeper_waitQ,
-				aic_keeper->aic_ready);
+				   aic_keeper->aic_ready);
 
-			TRACE_DBG("Created async io context %p "
-				"for not shared tgt_dev %p (dev %s)",
-				aic_keeper->aic, tgt_dev,
+			TRACE_DBG("Created async io context %p for not shared tgt_dev %p (dev %s)",
+				  aic_keeper->aic, tgt_dev,
 				tgt_dev->dev->virt_name);
 		}
 
@@ -5411,10 +5495,9 @@ int scst_tgt_dev_setup_threads(struct scst_tgt_dev *tgt_dev)
 		tgt_dev->active_cmd_threads = &tgt_dev->tgt_dev_cmd_threads;
 
 		shared_io_tgt_dev = scst_find_shared_io_tgt_dev(tgt_dev);
-		if (shared_io_tgt_dev != NULL) {
-			TRACE_DBG("Linking io context %p for "
-				"shared tgt_dev %p (cmd_threads %p)",
-				shared_io_tgt_dev->active_cmd_threads->io_context,
+		if (shared_io_tgt_dev) {
+			TRACE_DBG("Linking io context %p for shared tgt_dev %p (cmd_threads %p)",
+				  shared_io_tgt_dev->active_cmd_threads->io_context,
 				tgt_dev, tgt_dev->active_cmd_threads);
 			/* It's ref counted via threads */
 			tgt_dev->active_cmd_threads->io_context =
@@ -5439,7 +5522,7 @@ int scst_tgt_dev_setup_threads(struct scst_tgt_dev *tgt_dev)
 	case SCST_THREADS_POOL_TYPE_INVALID:
 	default:
 		PRINT_CRIT_ERROR("Unknown threads pool type %d (dev %s)",
-			dev->threads_pool_type, dev->virt_name);
+				 dev->threads_pool_type, dev->virt_name);
 		sBUG();
 		break;
 	}
@@ -5465,14 +5548,13 @@ static void scst_aic_keeper_release(struct kref *kref)
 	TRACE_ENTRY();
 
 	aic_keeper = container_of(kref, struct scst_async_io_context_keeper,
-			aic_keeper_kref);
+				  aic_keeper_kref);
 
 	kthread_stop(aic_keeper->aic_keeper_thr);
 
 	kfree(aic_keeper);
 
 	TRACE_EXIT();
-	return;
 }
 
 /* scst_mutex supposed to be held */
@@ -5488,7 +5570,7 @@ void scst_tgt_dev_stop_threads(struct scst_tgt_dev *tgt_dev)
 	if (tgt_dev->active_cmd_threads == &scst_main_cmd_threads) {
 		/* Global async threads */
 		kref_put(&tgt_dev->aic_keeper->aic_keeper_kref,
-			scst_aic_keeper_release);
+			 scst_aic_keeper_release);
 		tgt_dev->async_io_context = NULL;
 		tgt_dev->aic_keeper = NULL;
 	} else if (tgt_dev->active_cmd_threads == &tgt_dev->dev->dev_cmd_threads) {
@@ -5506,7 +5588,6 @@ out_deinit:
 	tgt_dev->active_cmd_threads = NULL;
 
 	TRACE_EXIT();
-	return;
 }
 
 static __be16 scst_dif_crc_fn(const void *data, unsigned int len);
@@ -5517,8 +5598,9 @@ static __be16 scst_dif_ip_fn(const void *data, unsigned int len);
  * session. May be invoked from inside scst_check_reassign_sessions() which
  * means that sess->acg can be NULL.
  */
-static int scst_alloc_add_tgt_dev(struct scst_session *sess,
-	struct scst_acg_dev *acg_dev, struct scst_tgt_dev **out_tgt_dev)
+SCST_KUNIT_VISIBLE
+int scst_alloc_add_tgt_dev(struct scst_session *sess,
+			   struct scst_acg_dev *acg_dev, struct scst_tgt_dev **out_tgt_dev)
 {
 	int res = 0;
 	struct scst_tgt_template *tgtt = sess->tgt->tgtt;
@@ -5527,12 +5609,14 @@ static int scst_alloc_add_tgt_dev(struct scst_session *sess,
 	struct scst_device *dev = acg_dev->dev;
 	struct list_head *head;
 	int sl;
-	uint8_t sense_buffer[SCST_STANDARD_SENSE_LEN];
+	u8 sense_buffer[SCST_STANDARD_SENSE_LEN];
+
+	SCST_KUNIT_REDIRECT(scst_alloc_add_tgt_dev, sess, acg_dev, out_tgt_dev);
 
 	TRACE_ENTRY();
 
 	tgt_dev = kmem_cache_zalloc(scst_tgtd_cachep, GFP_KERNEL);
-	if (tgt_dev == NULL) {
+	if (!tgt_dev) {
 		PRINT_ERROR("%s", "Allocation of scst_tgt_dev failed");
 		res = -ENOMEM;
 		goto out;
@@ -5554,9 +5638,9 @@ static int scst_alloc_add_tgt_dev(struct scst_session *sess,
 		clear_bit(SCST_TGT_DEV_AEN_DISABLED, &tgt_dev->tgt_dev_flags);
 	tgt_dev->hw_dif_same_sg_layout_required = sess->tgt->tgt_hw_dif_same_sg_layout_required;
 	tgt_dev->tgt_dev_dif_guard_format = acg_dev->acg_dev_dif_guard_format;
-	if (tgt_dev->tgt_dev_dif_guard_format == SCST_DIF_GUARD_FORMAT_IP)
+	if (tgt_dev->tgt_dev_dif_guard_format == SCST_DIF_GUARD_FORMAT_IP) {
 		tgt_dev->tgt_dev_dif_crc_fn = scst_dif_ip_fn;
-	else {
+	} else {
 		EXTRACHECKS_BUG_ON(tgt_dev->tgt_dev_dif_guard_format != SCST_DIF_GUARD_FORMAT_CRC);
 		tgt_dev->tgt_dev_dif_crc_fn = scst_dif_crc_fn;
 	}
@@ -5572,15 +5656,15 @@ static int scst_alloc_add_tgt_dev(struct scst_session *sess,
 
 	tgt_dev->sess = sess;
 	atomic_set(&tgt_dev->tgt_dev_cmd_count, 0);
-	if (acg_dev->acg->acg_black_hole_type != SCST_ACG_BLACK_HOLE_NONE)
+	if (READ_ONCE(acg_dev->acg->acg_black_hole_type) != SCST_ACG_BLACK_HOLE_NONE)
 		set_bit(SCST_TGT_DEV_BLACK_HOLE, &tgt_dev->tgt_dev_flags);
 	else
 		clear_bit(SCST_TGT_DEV_BLACK_HOLE, &tgt_dev->tgt_dev_flags);
 
 	scst_sgv_pool_use_norm(tgt_dev);
 
-	if (dev->scsi_dev != NULL) {
-		struct Scsi_Host *shost = dev->scsi_dev->host;
+	if (dev->scsi_dev) {
+		const struct Scsi_Host *shost = dev->scsi_dev->host;
 
 		ini_sg = shost->sg_tablesize;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 13, 0)
@@ -5602,14 +5686,14 @@ static int scst_alloc_add_tgt_dev(struct scst_session *sess,
 	if ((sess->tgt->tgtt->use_clustering || ini_use_clustering) &&
 	    !sess->tgt->tgtt->no_clustering &&
 	    !(sess->tgt->tgt_hw_dif_same_sg_layout_required &&
-	      (tgt_dev->dev->dev_dif_type != 0)))
+	      tgt_dev->dev->dev_dif_type != 0))
 		scst_sgv_pool_use_norm_clust(tgt_dev);
 
 	if (sess->tgt->tgtt->unchecked_isa_dma || ini_unchecked_isa_dma)
 		scst_sgv_pool_use_dma(tgt_dev);
 
 	TRACE_MGMT_DBG("Device %s on SCST lun=%lld",
-	       dev->virt_name, (unsigned long long)tgt_dev->lun);
+		       dev->virt_name, (unsigned long long)tgt_dev->lun);
 
 	spin_lock_init(&tgt_dev->tgt_dev_lock);
 	lockdep_register_key(&tgt_dev->tgt_dev_key);
@@ -5624,7 +5708,7 @@ static int scst_alloc_add_tgt_dev(struct scst_session *sess,
 
 	if (dev->handler->parse_atomic &&
 	    dev->handler->dev_alloc_data_buf_atomic &&
-	    (sess->tgt->tgtt->preprocessing_done == NULL)) {
+	    !sess->tgt->tgtt->preprocessing_done) {
 		if (sess->tgt->tgtt->rdy_to_xfer_atomic)
 			tgt_dev->tgt_dev_after_init_wr_atomic = 1;
 	}
@@ -5633,15 +5717,13 @@ static int scst_alloc_add_tgt_dev(struct scst_session *sess,
 		tgt_dev->tgt_dev_after_exec_atomic = 1;
 
 	sl = scst_set_sense(sense_buffer, sizeof(sense_buffer),
-		dev->d_sense, SCST_LOAD_SENSE(scst_sense_reset_UA));
+			    dev->d_sense, SCST_LOAD_SENSE(scst_sense_reset_UA));
 	scst_alloc_set_UA(tgt_dev, sense_buffer, sl, 0);
 
-	if (sess->tgt->tgtt->get_initiator_port_transport_id == NULL) {
+	if (!sess->tgt->tgtt->get_initiator_port_transport_id) {
 		if (!list_empty(&dev->dev_registrants_list)) {
-			PRINT_WARNING("Initiators from target %s can't connect "
-				"to device %s, because the device has PR "
-				"registrants and the target doesn't support "
-				"Persistent Reservations", sess->tgt->tgtt->name,
+			PRINT_WARNING("Initiators from target %s can't connect to device %s, because the device has PR registrants and the target doesn't support Persistent Reservations",
+				      sess->tgt->tgtt->name,
 				dev->virt_name);
 			res = -EPERM;
 			goto out_free_ua;
@@ -5662,8 +5744,8 @@ static int scst_alloc_add_tgt_dev(struct scst_session *sess,
 		res = dev->handler->attach_tgt(tgt_dev);
 		TRACE_DBG("%s", "Dev handler's attach_tgt() returned");
 		if (res != 0) {
-			PRINT_ERROR("Device handler's %s attach_tgt() "
-			    "failed: %d", dev->handler->name, res);
+			PRINT_ERROR("Device handler's %s attach_tgt() failed: %d",
+				    dev->handler->name, res);
 			goto out_stop_threads;
 		}
 	}
@@ -5694,7 +5776,7 @@ out:
 out_detach:
 	if (dev->handler->detach_tgt) {
 		TRACE_DBG("Calling dev handler's detach_tgt(%p)",
-		      tgt_dev);
+			  tgt_dev);
 		dev->handler->detach_tgt(tgt_dev);
 		TRACE_DBG("%s", "Dev handler's detach_tgt() returned");
 	}
@@ -5706,7 +5788,7 @@ out_pr_clear:
 	scst_pr_clear_tgt_dev(tgt_dev);
 
 out_dec_free:
-	if (tgtt->get_initiator_port_transport_id == NULL)
+	if (!tgtt->get_initiator_port_transport_id)
 		dev->not_pr_supporting_tgt_devs_num--;
 
 out_free_ua:
@@ -5727,16 +5809,15 @@ void scst_nexus_loss(struct scst_tgt_dev *tgt_dev, bool queue_UA)
 	TRACE_ENTRY();
 
 	if (queue_UA) {
-		uint8_t sense_buffer[SCST_STANDARD_SENSE_LEN];
+		u8 sense_buffer[SCST_STANDARD_SENSE_LEN];
 		int sl = scst_set_sense(sense_buffer, sizeof(sense_buffer),
 				tgt_dev->dev->d_sense,
 				SCST_LOAD_SENSE(scst_sense_nexus_loss_UA));
 		scst_check_set_UA(tgt_dev, sense_buffer, sl,
-			SCST_SET_UA_FLAG_AT_HEAD);
+				  SCST_SET_UA_FLAG_AT_HEAD);
 	}
 
 	TRACE_EXIT();
-	return;
 }
 
 static void scst_del_tgt_dev(struct scst_tgt_dev *tgt_dev)
@@ -5755,7 +5836,7 @@ static void scst_del_tgt_dev(struct scst_tgt_dev *tgt_dev)
 
 	list_del_rcu(&tgt_dev->sess_tgt_dev_list_entry);
 
-	scst_tgt_dev_sysfs_del(tgt_dev);
+	scst_tgt_dev_sysfs_remove(tgt_dev);
 }
 
 /*
@@ -5764,10 +5845,13 @@ static void scst_del_tgt_dev(struct scst_tgt_dev *tgt_dev)
  * if another thread could still be accessing @tgt_dev from inside an RCU
  * read-side critical section.
  */
-static void scst_free_tgt_dev(struct scst_tgt_dev *tgt_dev)
+SCST_KUNIT_VISIBLE
+void scst_free_tgt_dev(struct scst_tgt_dev *tgt_dev)
 {
-	struct scst_tgt_template *tgtt = tgt_dev->tgtt;
+	const struct scst_tgt_template *tgtt = tgt_dev->tgtt;
 	struct scst_device *dev = tgt_dev->dev;
+
+	SCST_KUNIT_REDIRECT(scst_free_tgt_dev, tgt_dev);
 
 	TRACE_ENTRY();
 
@@ -5776,7 +5860,7 @@ static void scst_free_tgt_dev(struct scst_tgt_dev *tgt_dev)
 #endif
 	WARN_ON_ONCE(atomic_read(&tgt_dev->tgt_dev_cmd_count) != 0);
 
-	if (tgtt->get_initiator_port_transport_id == NULL)
+	if (!tgtt->get_initiator_port_transport_id)
 		dev->not_pr_supporting_tgt_devs_num--;
 
 	scst_clear_reservation(tgt_dev);
@@ -5785,7 +5869,7 @@ static void scst_free_tgt_dev(struct scst_tgt_dev *tgt_dev)
 
 	if (dev->handler && dev->handler->detach_tgt) {
 		TRACE_DBG("Calling dev handler's detach_tgt(%p)",
-		      tgt_dev);
+			  tgt_dev);
 		dev->handler->detach_tgt(tgt_dev);
 		TRACE_DBG("%s", "Dev handler's detach_tgt() returned");
 	}
@@ -5799,11 +5883,11 @@ static void scst_free_tgt_dev(struct scst_tgt_dev *tgt_dev)
 	percpu_ref_put(&dev->refcnt);
 
 	TRACE_EXIT();
-	return;
 }
 
 /* scst_mutex supposed to be held */
-static void scst_sess_free_tgt_devs(struct scst_session *sess)
+SCST_KUNIT_VISIBLE
+void scst_sess_free_tgt_devs(struct scst_session *sess)
 {
 	int i;
 	struct scst_tgt_dev *tgt_dev, *tt;
@@ -5825,7 +5909,7 @@ static void scst_sess_free_tgt_devs(struct scst_session *sess)
 	}
 	mutex_unlock(&sess->tgt_dev_list_mutex);
 
-	synchronize_rcu();
+	scst_tgt_dev_grace_period();
 
 	list_for_each_entry_safe(tgt_dev, tt, &tgt_dev_list, extra_tgt_dev_list_entry)
 		scst_free_tgt_dev(tgt_dev);
@@ -5845,7 +5929,7 @@ int scst_sess_alloc_tgt_devs(struct scst_session *sess)
 	lockdep_assert_held(&scst_mutex);
 
 	list_for_each_entry(acg_dev, &sess->acg->acg_dev_list,
-			acg_dev_list_entry) {
+			    acg_dev_list_entry) {
 		res = scst_alloc_add_tgt_dev(sess, acg_dev, &tgt_dev);
 		if (res == -EPERM)
 			continue;
@@ -5867,21 +5951,21 @@ int scst_acg_add_acn(struct scst_acg *acg, const char *name)
 {
 	int res = 0;
 	struct scst_acn *acn;
-	char *nm;
+	const char *nm;
 
 	TRACE_ENTRY();
 
 	list_for_each_entry(acn, &acg->acn_list, acn_list_entry) {
 		if (strcmp(acn->name, name) == 0) {
 			PRINT_ERROR("Name %s already exists in group %s",
-				name, acg->acg_name);
+				    name, acg->acg_name);
 			res = -EEXIST;
 			goto out;
 		}
 	}
 
 	acn = kzalloc_obj(*acn);
-	if (acn == NULL) {
+	if (!acn) {
 		PRINT_ERROR("%s", "Unable to allocate scst_acn");
 		res = -ENOMEM;
 		goto out;
@@ -5890,7 +5974,7 @@ int scst_acg_add_acn(struct scst_acg *acg, const char *name)
 	acn->acg = acg;
 
 	nm = kstrdup(name, GFP_KERNEL);
-	if (nm == NULL) {
+	if (!nm) {
 		PRINT_ERROR("%s", "Unable to allocate scst_acn->name");
 		res = -ENOMEM;
 		goto out_free;
@@ -5906,7 +5990,7 @@ int scst_acg_add_acn(struct scst_acg *acg, const char *name)
 out:
 	if (res == 0) {
 		PRINT_INFO("Added name %s to group %s (target %s)", name,
-			acg->acg_name, acg->tgt ? acg->tgt->tgt_name : "?");
+			   acg->acg_name, acg->tgt->tgt_name);
 		scst_check_reassign_sessions();
 	}
 
@@ -5922,7 +6006,7 @@ out_free:
 }
 
 /* The activity supposed to be suspended and scst_mutex held */
-static void scst_free_acn(struct scst_acn *acn, bool reassign)
+static void scst_free_acn(const struct scst_acn *acn, bool reassign)
 {
 	kfree(acn->name);
 	kfree(acn);
@@ -5939,7 +6023,6 @@ void scst_del_free_acn(struct scst_acn *acn, bool reassign)
 	scst_acn_sysfs_del(acn);
 	scst_free_acn(acn, reassign);
 	TRACE_EXIT();
-	return;
 }
 
 /* The activity supposed to be suspended and scst_mutex held */
@@ -5975,9 +6058,10 @@ out:
  *
  * Return: pointer to the newly allocated command or NULL.
  */
-struct scst_cmd *__scst_create_prepare_internal_cmd(const uint8_t *cdb,
-	unsigned int cdb_len, enum scst_cmd_queue_type queue_type,
-	struct scst_tgt_dev *tgt_dev, gfp_t gfp_mask, bool fantom)
+struct scst_cmd *__scst_create_prepare_internal_cmd(const u8 *cdb, unsigned int cdb_len,
+						    enum scst_cmd_queue_type queue_type,
+						    struct scst_tgt_dev *tgt_dev, gfp_t gfp_mask,
+						    bool fantom)
 {
 	struct scst_cmd *res;
 	int rc;
@@ -5986,7 +6070,7 @@ struct scst_cmd *__scst_create_prepare_internal_cmd(const uint8_t *cdb,
 	TRACE_ENTRY();
 
 	res = scst_alloc_cmd(cdb, cdb_len, gfp_mask);
-	if (res == NULL)
+	if (!res)
 		goto out;
 
 	res->cmd_threads = tgt_dev->active_cmd_threads;
@@ -6022,7 +6106,7 @@ struct scst_cmd *__scst_create_prepare_internal_cmd(const uint8_t *cdb,
 	scst_get_icmd(res);
 
 	TRACE(TRACE_SCSI, "New internal cmd %p (op %s)", res,
-		scst_get_opcode_name(res));
+	      scst_get_opcode_name(res));
 
 	rc = scst_pre_parse(res);
 	sBUG_ON(rc != 0);
@@ -6034,9 +6118,9 @@ out:
 	return res;
 }
 
-static struct scst_cmd *scst_create_prepare_internal_cmd(
-	struct scst_cmd *orig_cmd, const uint8_t *cdb,
-	unsigned int cdb_len, enum scst_cmd_queue_type queue_type)
+static struct scst_cmd *scst_create_prepare_internal_cmd(struct scst_cmd *orig_cmd, const u8 *cdb,
+							 unsigned int cdb_len,
+							 enum scst_cmd_queue_type queue_type)
 {
 	struct scst_cmd *res;
 	gfp_t gfp_mask = scst_cmd_atomic(orig_cmd) ? GFP_ATOMIC : orig_cmd->cmd_gfp_mask;
@@ -6044,8 +6128,8 @@ static struct scst_cmd *scst_create_prepare_internal_cmd(
 	TRACE_ENTRY();
 
 	res = __scst_create_prepare_internal_cmd(cdb, cdb_len, queue_type,
-			orig_cmd->tgt_dev, gfp_mask, false);
-	if (res == NULL)
+						 orig_cmd->tgt_dev, gfp_mask, false);
+	if (!res)
 		goto out;
 
 	res->atomic = scst_cmd_atomic(orig_cmd);
@@ -6070,7 +6154,6 @@ static void scst_prelim_finish_internal_cmd(struct scst_cmd *cmd)
 	__scst_cmd_put(cmd);
 
 	TRACE_EXIT();
-	return;
 }
 
 struct scst_request_sense_priv {
@@ -6078,11 +6161,11 @@ struct scst_request_sense_priv {
 	struct scst_cmd		*orig_cmd;
 };
 
-static void scst_complete_request_sense(struct scst_cmd *cmd);
+static void scst_complete_request_sense(struct scst_cmd *req_cmd);
 
 int scst_prepare_request_sense(struct scst_cmd *orig_cmd)
 {
-	static const uint8_t request_sense[6] = {
+	static const u8 request_sense[6] = {
 		REQUEST_SENSE, 0, 0, 0, SCST_SENSE_BUFFERSIZE, 0
 	};
 	struct scst_request_sense_priv *priv;
@@ -6098,17 +6181,17 @@ int scst_prepare_request_sense(struct scst_cmd *orig_cmd)
 	priv->finish_fn = scst_complete_request_sense;
 	priv->orig_cmd = orig_cmd;
 
-	if (orig_cmd->sense != NULL) {
+	if (orig_cmd->sense) {
 		TRACE_MEM("Releasing sense %p (orig_cmd %p)",
-			orig_cmd->sense, orig_cmd);
+			  orig_cmd->sense, orig_cmd);
 		mempool_free(orig_cmd->sense, scst_sense_mempool);
 		orig_cmd->sense = NULL;
 	}
 
 	rs_cmd = scst_create_prepare_internal_cmd(orig_cmd,
-			request_sense, sizeof(request_sense),
+						  request_sense, sizeof(request_sense),
 			SCST_CMD_QUEUE_HEAD_OF_QUEUE);
-	if (rs_cmd == NULL)
+	if (!rs_cmd)
 		goto free_priv;
 
 	rs_cmd->tgt_i_priv = priv;
@@ -6118,8 +6201,8 @@ int scst_prepare_request_sense(struct scst_cmd *orig_cmd)
 	rs_cmd->expected_transfer_len_full = SCST_SENSE_BUFFERSIZE;
 	rs_cmd->expected_values_set = 1;
 
-	TRACE_MGMT_DBG("Adding REQUEST SENSE cmd %p to head of active "
-		"cmd list", rs_cmd);
+	TRACE_MGMT_DBG("Adding REQUEST SENSE cmd %p to head of active cmd list",
+		       rs_cmd);
 	spin_lock_irq(&rs_cmd->cmd_threads->cmd_list_lock);
 	list_add(&rs_cmd->cmd_list_entry, &rs_cmd->cmd_threads->active_cmd_list);
 	wake_up(&rs_cmd->cmd_threads->cmd_list_waitQ);
@@ -6140,61 +6223,96 @@ static void scst_complete_request_sense(struct scst_cmd *req_cmd)
 {
 	struct scst_request_sense_priv *priv = req_cmd->tgt_i_priv;
 	struct scst_cmd *orig_cmd = priv->orig_cmd;
-	uint8_t *buf;
+	u8 *buf;
 	int len;
 
 	TRACE_ENTRY();
 
 	kfree(priv);
 
-	sBUG_ON(orig_cmd == NULL);
+	sBUG_ON(!orig_cmd);
 
 	len = scst_get_buf_full(req_cmd, &buf, false);
 
-	if (scsi_status_is_good(req_cmd->status) && (len > 0) &&
+	if (scsi_status_is_good(req_cmd->status) && len > 0 &&
 	    scst_sense_valid(buf)) {
-		TRACE(TRACE_SCSI|TRACE_MGMT_DEBUG, "REQUEST SENSE %p returned "
-			"valid sense (orig cmd %s)", req_cmd, orig_cmd->op_name);
-		PRINT_BUFF_FLAG(TRACE_SCSI|TRACE_MGMT_DEBUG, "Sense", buf, len);
+		TRACE(TRACE_SCSI | TRACE_MGMT_DEBUG,
+		      "REQUEST SENSE %p returned valid sense (orig cmd %s)",
+		      req_cmd, orig_cmd->op_name);
+		PRINT_BUFF_FLAG(TRACE_SCSI | TRACE_MGMT_DEBUG, "Sense", buf, len);
 		if (scst_no_sense(buf))
-			PRINT_WARNING("REQUEST SENSE returned NO SENSE (orig "
-				"cmd %s)", orig_cmd->op_name);
+			PRINT_WARNING("REQUEST SENSE returned NO SENSE (orig cmd %s)",
+				      orig_cmd->op_name);
 		scst_alloc_set_sense(orig_cmd, scst_cmd_atomic(req_cmd),
-			buf, len);
+				     buf, len);
 	} else {
 		if (test_bit(SCST_CMD_ABORTED, &req_cmd->cmd_flags) &&
 		    !test_bit(SCST_CMD_ABORTED, &orig_cmd->cmd_flags)) {
-			TRACE_MGMT_DBG("REQUEST SENSE %p was aborted, but "
-				"orig_cmd %p - not, retry", req_cmd, orig_cmd);
+			TRACE_MGMT_DBG("REQUEST SENSE %p was aborted, but orig_cmd %p - not, retry",
+				       req_cmd, orig_cmd);
 		} else {
-			PRINT_ERROR("%s", "Unable to get the sense via "
-				"REQUEST SENSE, returning HARDWARE ERROR");
+			PRINT_ERROR("Unable to get the sense via REQUEST SENSE, returning HARDWARE ERROR");
 			scst_set_cmd_error(orig_cmd,
-				SCST_LOAD_SENSE(scst_sense_internal_failure));
+					   SCST_LOAD_SENSE(scst_sense_internal_failure));
 		}
 	}
 
 	if (len > 0)
 		scst_put_buf_full(req_cmd, buf);
 
-	TRACE_MGMT_DBG("Adding orig cmd %p to head of active "
-		"cmd list", orig_cmd);
+	TRACE_MGMT_DBG("Adding orig cmd %p to head of active cmd list",
+		       orig_cmd);
 	spin_lock_irq(&orig_cmd->cmd_threads->cmd_list_lock);
 	list_add(&orig_cmd->cmd_list_entry, &orig_cmd->cmd_threads->active_cmd_list);
 	wake_up(&orig_cmd->cmd_threads->cmd_list_waitQ);
 	spin_unlock_irq(&orig_cmd->cmd_threads->cmd_list_lock);
 
 	TRACE_EXIT();
-	return;
 }
 
-int scst_open_bdev_by_path(const char *path, blk_mode_t mode, void *holder,
-			   const struct blk_holder_ops *hops,
-			   struct scst_bdev_descriptor *bdev_desc)
+/*
+ * Borrow userspace init's FS context only for path resolution in kthreads.
+ * Callers running in a userspace task retain their own context.
+ */
+struct file *scst_filp_open(const char *filename, int flags, umode_t mode)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+	/*
+	 * See also commit 67c54d1d730a ("fs: add scoped_with_init_fs()") # v7.3.
+	 * See also commit 32750c77e811 ("fs: start all kthreads in nullfs") # v7.3.
+	 */
+	if (tsk_is_kthread(current)) {
+		scoped_with_init_fs()
+			return filp_open(filename, flags, mode);
+	}
+#endif
+	return filp_open(filename, flags, mode);
+}
+EXPORT_SYMBOL(scst_filp_open);
+
+int scst_kern_path(const char *name, unsigned int flags, struct path *path)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+	/*
+	 * See also commit 67c54d1d730a ("fs: add scoped_with_init_fs()") # v7.3.
+	 * See also commit 32750c77e811 ("fs: start all kthreads in nullfs") # v7.3.
+	 */
+	if (tsk_is_kthread(current)) {
+		scoped_with_init_fs()
+			return kern_path(name, flags, path);
+	}
+#endif
+	return kern_path(name, flags, path);
+}
+EXPORT_SYMBOL(scst_kern_path);
+
+static int __scst_open_bdev_by_path(const char *path, blk_mode_t mode, void *holder,
+				    const struct blk_holder_ops *hops,
+				    struct scst_bdev_descriptor *bdev_desc)
 {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 5))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 5))
 	struct bdev_handle *bdev_handle;
 
 	bdev_handle = bdev_open_by_path(path, mode, holder, hops);
@@ -6216,13 +6334,30 @@ int scst_open_bdev_by_path(const char *path, blk_mode_t mode, void *holder,
 
 	return 0;
 }
+
+int scst_open_bdev_by_path(const char *path, blk_mode_t mode, void *holder,
+			   const struct blk_holder_ops *hops,
+			   struct scst_bdev_descriptor *bdev_desc)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+	/*
+	 * See also commit 67c54d1d730a ("fs: add scoped_with_init_fs()") # v7.3.
+	 * See also commit 32750c77e811 ("fs: start all kthreads in nullfs") # v7.3.
+	 */
+	if (tsk_is_kthread(current)) {
+		scoped_with_init_fs()
+			return __scst_open_bdev_by_path(path, mode, holder, hops, bdev_desc);
+	}
+#endif
+	return __scst_open_bdev_by_path(path, mode, holder, hops, bdev_desc);
+}
 EXPORT_SYMBOL(scst_open_bdev_by_path);
 
 void scst_release_bdev(struct scst_bdev_descriptor *bdev_desc)
 {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 5))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 5))
 	struct bdev_handle *bdev_handle = bdev_desc->priv;
 
 	if (bdev_handle)
@@ -6262,7 +6397,7 @@ loff_t scst_file_size(const char *path, umode_t *mode)
 	struct inode *inode;
 	loff_t res;
 
-	filp = filp_open(path, O_LARGEFILE | O_RDONLY, 0600);
+	filp = scst_filp_open(path, O_LARGEFILE | O_RDONLY, 0600);
 	if (IS_ERR(filp))
 		return PTR_ERR(filp);
 	inode = file_inode(filp);
@@ -6290,6 +6425,12 @@ loff_t scst_bdev_size(const char *path)
 	if (rc)
 		return rc;
 
+	/*
+	 * The IS_ERR path returns PTR_ERR, which is nonzero. A successful open initializes
+	 * bdev_desc.bdev.
+	 * clang-suppress core.CallAndMessage: 1st function call argument is an uninitialized
+	 * value
+	 */
 	res = bdev_nr_bytes(bdev_desc.bdev);
 
 	scst_release_bdev(&bdev_desc);
@@ -6402,42 +6543,6 @@ ssize_t scst_writev(struct file *file, const struct kvec *vec,
 }
 EXPORT_SYMBOL(scst_writev);
 
-struct scst_ws_sg_tail {
-	struct scatterlist *sg;
-	int sg_cnt;
-};
-
-struct scst_write_same_priv {
-	/* Must be the first for scst_finish_internal_cmd()! */
-	scst_i_finish_fn_t ws_finish_fn;
-
-	struct scst_cmd *ws_orig_cmd;
-
-	struct mutex ws_mutex;
-
-	/* 0 len terminated */
-	struct scst_data_descriptor *ws_descriptors;
-
-	int ws_cur_descr;
-
-	int ws_left_to_send; /* in blocks */
-	int64_t ws_cur_lba; /* in blocks */
-
-	__be16 guard_tag;
-	__be16 app_tag;
-	uint32_t ref_tag;
-	unsigned int dif_valid:1;
-	unsigned int inc_ref_tag:1;
-
-	int ws_max_each;/* in blocks */
-	int ws_cur_in_flight; /* commands */
-
-	struct scst_ws_sg_tail *ws_sg_tails;
-
-	struct scatterlist *ws_sg_full;
-	int ws_sg_full_cnt;
-};
-
 #ifdef CONFIG_SCST_EXTRACHECKS
 static u64 sg_data_length(struct scatterlist *sgl, int nr)
 {
@@ -6452,20 +6557,68 @@ static u64 sg_data_length(struct scatterlist *sgl, int nr)
 }
 #endif
 
+/* Build the internal WRITE CDB in a caller-supplied 32-byte buffer. */
+SCST_KUNIT_VISIBLE
+int scst_ws_build_write_cdb(const struct scst_write_same_priv *wsp,
+			    u8 *write_cdb, s64 lba, int blocks)
+{
+	const struct scst_cmd *ws_cmd = wsp->ws_orig_cmd;
+	const struct scst_device *dev = ws_cmd->dev;
+	bool needs_dif = wsp->dif_valid;
+	u8 flags = ws_cmd->cdb[ws_cmd->cdb_len == 32 ? 10 : 1];
+	int write_cdb_len;
+
+	memset(write_cdb, 0, 32);
+	if (!needs_dif || dev->dev_dif_type != 2) {
+		write_cdb[0] = WRITE_16;
+		write_cdb_len = 16;
+		write_cdb[1] = flags;
+		if (needs_dif) {
+			u8 wrprotect = flags & 0xE0;
+
+			if (wrprotect == 0)
+				wrprotect = 0x20;
+			write_cdb[1] |= wrprotect;
+		}
+		put_unaligned_be64(lba, &write_cdb[2]);
+		put_unaligned_be32(blocks, &write_cdb[10]);
+	} else {
+		/* There might be WRITE SAME(16) with WRPROTECT 0 here */
+		u8 wrprotect = flags & 0xE0;
+
+		if (wrprotect == 0)
+			wrprotect = 0x20;
+		write_cdb[0] = VARIABLE_LENGTH_CMD;
+		put_unaligned_be16(SUBCODE_WRITE_32, &write_cdb[8]);
+		write_cdb[7] = 0x18;
+		write_cdb_len = 32;
+		write_cdb[10] = flags;
+		write_cdb[10] |= wrprotect;
+		put_unaligned_be64(lba, &write_cdb[12]);
+		put_unaligned_be32(blocks, &write_cdb[28]);
+		put_unaligned_be32(wsp->ref_tag, &write_cdb[20]);
+		put_unaligned_be16(be16_to_cpu(wsp->app_tag), &write_cdb[24]);
+		put_unaligned_be16(scst_cmd_get_dif_app_tag_mask(wsp->ws_orig_cmd), &write_cdb[26]);
+	}
+
+	return write_cdb_len;
+}
+
 /* ws_mutex suppose to be locked */
-static int scst_ws_push_single_write(struct scst_write_same_priv *wsp,
-	int64_t lba, int blocks)
+SCST_KUNIT_VISIBLE
+int scst_ws_push_single_write(struct scst_write_same_priv *wsp, s64 lba, int blocks)
 {
 	struct scst_cmd *ws_cmd = wsp->ws_orig_cmd;
-	struct scst_device *dev = ws_cmd->dev;
 	struct scatterlist *ws_sg;
 	int ws_sg_cnt;
 	int res;
-	uint8_t write_cdb[32];
+	u8 write_cdb[32];
 	int write_cdb_len;
 	int len = blocks << ws_cmd->dev->block_shift;
 	struct scst_cmd *cmd;
 	bool needs_dif = wsp->dif_valid;
+
+	SCST_KUNIT_REDIRECT(scst_ws_push_single_write, wsp, lba, blocks);
 
 	TRACE_ENTRY();
 
@@ -6485,54 +6638,18 @@ static int scst_ws_push_single_write(struct scst_write_same_priv *wsp,
 
 	if (unlikely(test_bit(SCST_CMD_ABORTED, &ws_cmd->cmd_flags)) ||
 	    unlikely(ws_cmd->completed)) {
-		TRACE_DBG("ws cmd %p aborted or completed (%d), aborting "
-			"further write commands", ws_cmd, ws_cmd->completed);
+		TRACE_DBG("ws cmd %p aborted or completed (%d), aborting further write commands",
+			  ws_cmd, ws_cmd->completed);
 		wsp->ws_left_to_send = 0;
 		res = -EPIPE;
 		goto out;
 	}
 
-	if (!needs_dif || (dev->dev_dif_type != 2)) {
-		memset(write_cdb, 0, sizeof(write_cdb));
-		write_cdb[0] = WRITE_16;
-		write_cdb_len = 16;
-		write_cdb[1] = ws_cmd->cdb[1];
-		if (needs_dif) {
-			uint8_t wrprotect = ws_cmd->cdb[1] & 0xE0;
-
-			if (wrprotect == 0)
-				wrprotect = 0x20;
-			write_cdb[1] |= wrprotect;
-		}
-		put_unaligned_be64(lba, &write_cdb[2]);
-		put_unaligned_be32(blocks, &write_cdb[10]);
-	} else {
-		/* There might be WRITE SAME(16) with WRPROTECT 0 here */
-		uint8_t wrprotect;
-
-		if (ws_cmd->cdb_len != 32)
-			wrprotect = ws_cmd->cdb[1] & 0xE0;
-		else
-			wrprotect = ws_cmd->cdb[10] & 0xE0;
-		if (wrprotect == 0)
-			wrprotect = 0x20;
-		write_cdb[0] = VARIABLE_LENGTH_CMD;
-		put_unaligned_be16(SUBCODE_WRITE_32, &write_cdb[8]);
-		write_cdb[7] = 0x18;
-		write_cdb_len = 32;
-		write_cdb[10] = ws_cmd->cdb[10];
-		write_cdb[10] |= wrprotect;
-		put_unaligned_be64(lba, &write_cdb[12]);
-		put_unaligned_be32(blocks, &write_cdb[28]);
-		put_unaligned_be32(wsp->ref_tag, &write_cdb[20]);
-		put_unaligned(wsp->app_tag, &write_cdb[24]);
-		write_cdb[26] = ws_cmd->cdb[26];
-		write_cdb[27] = ws_cmd->cdb[27];
-	}
+	write_cdb_len = scst_ws_build_write_cdb(wsp, write_cdb, lba, blocks);
 
 	cmd = scst_create_prepare_internal_cmd(ws_cmd, write_cdb,
-		write_cdb_len, SCST_CMD_QUEUE_SIMPLE);
-	if (cmd == NULL) {
+					       write_cdb_len, SCST_CMD_QUEUE_SIMPLE);
+	if (!cmd) {
 		res = -ENOMEM;
 		goto out_busy;
 	}
@@ -6548,18 +6665,18 @@ static int scst_ws_push_single_write(struct scst_write_same_priv *wsp,
 		struct sgv_pool_obj *dif_sgv = NULL;
 		int dif_bufflen, i, dif_sg_cnt = 0;
 
-		TRACE_DBG("Allocating and filling DIF buff for cmd %p "
-			"(ws_cmd %p)", cmd, ws_cmd);
+		TRACE_DBG("Allocating and filling DIF buff for cmd %p (ws_cmd %p)",
+			  cmd, ws_cmd);
 
 		dif_bufflen = blocks << SCST_DIF_TAG_SHIFT;
 		cmd->expected_transfer_len_full += dif_bufflen;
 
 		dif_sg = sgv_pool_alloc(ws_cmd->tgt_dev->pools[raw_smp_processor_id()],
-			dif_bufflen, GFP_KERNEL, 0, &dif_sg_cnt, &dif_sgv,
+					dif_bufflen, GFP_KERNEL, 0, &dif_sg_cnt, &dif_sgv,
 			&cmd->dev->dev_mem_lim, NULL);
-		if (unlikely(dif_sg == NULL)) {
-			TRACE(TRACE_OUT_OF_MEM, "Unable to alloc DIF sg "
-				"for %d blocks", blocks);
+		if (unlikely(!dif_sg)) {
+			TRACE(TRACE_OUT_OF_MEM, "Unable to alloc DIF sg for %d blocks",
+			      blocks);
 			res = -ENOMEM;
 			goto out_free_cmd;
 		}
@@ -6574,7 +6691,7 @@ static int scst_ws_push_single_write(struct scst_write_same_priv *wsp,
 			struct t10_pi_tuple *t = sg_virt(s);
 
 			TRACE_DBG("sg %p, offset %d, length %d, left %d", s,
-				s->offset, s->length, left);
+				  s->offset, s->length, left);
 			while (left > 0) {
 				t->app_tag = wsp->app_tag;
 				t->ref_tag = cpu_to_be32(wsp->ref_tag);
@@ -6617,7 +6734,6 @@ out_busy:
 static void scst_ws_finished(struct scst_write_same_priv *wsp)
 {
 	struct scst_cmd *ws_cmd = wsp->ws_orig_cmd;
-	int i;
 
 	TRACE_ENTRY();
 
@@ -6633,6 +6749,8 @@ static void scst_ws_finished(struct scst_write_same_priv *wsp)
 		__free_page(sg_page(&wsp->ws_sg_tails[0].sg[0]));
 	kfree(wsp->ws_sg_full);
 	if (wsp->ws_sg_tails) {
+		int i;
+
 		for (i = 0; wsp->ws_descriptors[i].sdd_blocks != 0; i++)
 			if (wsp->ws_sg_tails[i].sg_cnt != 0)
 				kfree(wsp->ws_sg_tails[i].sg);
@@ -6645,7 +6763,6 @@ static void scst_ws_finished(struct scst_write_same_priv *wsp)
 	ws_cmd->scst_cmd_done(ws_cmd, SCST_CMD_STATE_DEFAULT, SCST_CONTEXT_THREAD);
 
 	TRACE_EXIT();
-	return;
 }
 
 /* Must be called in a thread context and no locks */
@@ -6658,9 +6775,9 @@ static void scst_ws_write_cmd_finished(struct scst_cmd *cmd)
 	TRACE_ENTRY();
 
 	TRACE_DBG("Write cmd %p finished (ws cmd %p, ws_cur_in_flight %d)",
-		cmd, ws_cmd, wsp->ws_cur_in_flight);
+		  cmd, ws_cmd, wsp->ws_cur_in_flight);
 
-	if (cmd->out_sgv != NULL)
+	if (cmd->out_sgv)
 		sgv_pool_free(cmd->out_sgv, &cmd->dev->dev_mem_lim);
 
 	cmd->sg = NULL;
@@ -6672,13 +6789,13 @@ static void scst_ws_write_cmd_finished(struct scst_cmd *cmd)
 
 	if (cmd->status != 0) {
 		TRACE_DBG("Write cmd %p (ws cmd %p) finished not successfully",
-			cmd, ws_cmd);
+			  cmd, ws_cmd);
 		sBUG_ON(cmd->resp_data_len != 0);
-		if (cmd->status == SAM_STAT_CHECK_CONDITION)
+		if (cmd->status == SAM_STAT_CHECK_CONDITION) {
 			rc = scst_set_cmd_error_sense(ws_cmd, cmd->sense,
-				cmd->sense_valid_len);
-		else {
-			sBUG_ON(cmd->sense != NULL);
+						      cmd->sense_valid_len);
+		} else {
+			sBUG_ON(cmd->sense);
 			rc = scst_set_cmd_error_status(ws_cmd, cmd->status);
 		}
 		if (rc != 0) {
@@ -6689,12 +6806,12 @@ static void scst_ws_write_cmd_finished(struct scst_cmd *cmd)
 	}
 
 	if (wsp->ws_left_to_send == 0) {
-		if (wsp->ws_descriptors[wsp->ws_cur_descr+1].sdd_blocks != 0) {
+		if (wsp->ws_descriptors[wsp->ws_cur_descr + 1].sdd_blocks != 0) {
 			wsp->ws_cur_descr++;
 			wsp->ws_cur_lba = wsp->ws_descriptors[wsp->ws_cur_descr].sdd_lba;
 			wsp->ws_left_to_send = wsp->ws_descriptors[wsp->ws_cur_descr].sdd_blocks;
 			TRACE_DBG("wsp %p, cur descr %d, cur lba %lld, left %d",
-				wsp, wsp->ws_cur_descr, (long long)wsp->ws_cur_lba,
+				  wsp, wsp->ws_cur_descr, (long long)wsp->ws_cur_lba,
 				wsp->ws_left_to_send);
 		}
 		if (wsp->ws_left_to_send == 0)
@@ -6756,13 +6873,13 @@ again:
 		cnt++;
 	}
 
-	if ((wsp->ws_left_to_send == 0) &&
-	    (wsp->ws_descriptors[wsp->ws_cur_descr+1].sdd_blocks != 0)) {
+	if (wsp->ws_left_to_send == 0 &&
+	    wsp->ws_descriptors[wsp->ws_cur_descr + 1].sdd_blocks != 0) {
 		wsp->ws_cur_descr++;
 		wsp->ws_cur_lba = wsp->ws_descriptors[wsp->ws_cur_descr].sdd_lba;
 		wsp->ws_left_to_send = wsp->ws_descriptors[wsp->ws_cur_descr].sdd_blocks;
 		TRACE_DBG("wsp %p, cur descr %d, cur lba %lld, left %d",
-			wsp, wsp->ws_cur_descr, (long long)wsp->ws_cur_lba,
+			  wsp, wsp->ws_cur_descr, (long long)wsp->ws_cur_lba,
 			wsp->ws_left_to_send);
 		goto again;
 	}
@@ -6778,9 +6895,9 @@ out:
 	return;
 
 out_err:
-	if (wsp->ws_cur_in_flight != 0)
+	if (wsp->ws_cur_in_flight != 0) {
 		goto out_wake;
-	else {
+	} else {
 		mutex_unlock(&wsp->ws_mutex);
 		scst_ws_finished(wsp);
 		goto out;
@@ -6788,14 +6905,14 @@ out_err:
 }
 
 static int scst_ws_sg_init(struct scatterlist **ws_sg, int ws_sg_cnt,
-	struct page *pg, unsigned int offset, unsigned int length,
+			   struct page *pg, unsigned int offset, unsigned int length,
 	unsigned int total_bytes)
 {
 	struct scatterlist *sg;
 	int i;
 
 	*ws_sg = kmalloc_objs(**ws_sg, ws_sg_cnt);
-	if (*ws_sg == NULL) {
+	if (!*ws_sg) {
 		PRINT_ERROR("Unable to alloc sg for %d entries", ws_sg_cnt);
 		return -ENOMEM;
 	}
@@ -6811,10 +6928,10 @@ static int scst_ws_sg_init(struct scatterlist **ws_sg, int ws_sg_cnt,
 	return 0;
 }
 
-static int scst_ws_sg_tails_get(struct scst_data_descriptor *where, struct scst_write_same_priv *wsp)
+static int scst_ws_sg_tails_get(struct scst_data_descriptor *where,
+				struct scst_write_same_priv *wsp)
 {
 	int i;
-	uint64_t n;
 
 	TRACE_ENTRY();
 
@@ -6827,15 +6944,15 @@ static int scst_ws_sg_tails_get(struct scst_data_descriptor *where, struct scst_
 	while (where[i].sdd_blocks != 0)
 		i++;
 
-	wsp->ws_sg_tails = kcalloc(i + 1, sizeof(*wsp->ws_sg_tails),
-				   GFP_KERNEL);
-	if (wsp->ws_sg_tails == NULL) {
+	wsp->ws_sg_tails = kzalloc_objs(*wsp->ws_sg_tails, i + 1);
+	if (!wsp->ws_sg_tails) {
 		PRINT_ERROR("Unable to allocate ws_sg_tails (size %zd)",
-				sizeof(*wsp->ws_sg_tails)*i);
+			    sizeof(*wsp->ws_sg_tails) * i);
 		return -ENOMEM;
 	}
 	for (i = 0; where[i].sdd_blocks != 0; i++) {
-		n = where[i].sdd_blocks;
+		u64 n = where[i].sdd_blocks;
+
 		wsp->ws_sg_tails[i].sg_cnt = do_div(n, wsp->ws_max_each);
 	}
 
@@ -6857,7 +6974,7 @@ void scst_write_same(struct scst_cmd *cmd, struct scst_data_descriptor *where)
 	int i, rc;
 	struct page *pg = NULL;
 	unsigned int offset, length, mult, ws_sg_full_blocks, ws_sg_tail_blocks;
-	uint8_t ctrl_offs = (cmd->cdb_len < 32) ? 1 : 10;
+	u8 ctrl_offs = (cmd->cdb_len < 32) ? 1 : 10;
 
 	TRACE_ENTRY();
 
@@ -6867,33 +6984,33 @@ void scst_write_same(struct scst_cmd *cmd, struct scst_data_descriptor *where)
 	}
 
 	if (cmd->sg_cnt != 1) {
-		PRINT_WARNING("WRITE SAME must contain only single block of data "
-			"in a single SG (cmd %p)", cmd);
+		PRINT_WARNING("WRITE SAME must contain only single block of data in a single SG (cmd %p)",
+			      cmd);
 		scst_set_cmd_error(cmd, SCST_LOAD_SENSE(scst_sense_parameter_value_invalid));
 		goto out_done;
 	}
 
 	if (unlikely((cmd->cdb[ctrl_offs] & 0x6) != 0)) {
-		TRACE(TRACE_MINOR, "LBDATA and/or PBDATA (ctrl %x) are not "
-			"supported", cmd->cdb[ctrl_offs]);
+		TRACE(TRACE_MINOR, "LBDATA and/or PBDATA (ctrl %x) are not supported",
+		      cmd->cdb[ctrl_offs]);
 		scst_set_invalid_field_in_cdb(cmd, ctrl_offs,
-			SCST_INVAL_FIELD_BIT_OFFS_VALID | 1);
+					      SCST_INVAL_FIELD_BIT_OFFS_VALID | 1);
 		goto out_done;
 	}
 
-	if (unlikely((uint64_t)cmd->data_len > cmd->dev->max_write_same_len)) {
-		PRINT_WARNING("Invalid WRITE SAME data len %lld (max allowed "
-			"%lld)", (long long)cmd->data_len,
+	if (unlikely((u64)cmd->data_len > cmd->dev->max_write_same_len)) {
+		PRINT_WARNING("Invalid WRITE SAME data len %lld (max allowed %lld)",
+			      (long long)cmd->data_len,
 			(long long)cmd->dev->max_write_same_len);
 		scst_set_invalid_field_in_cdb(cmd, cmd->len_off, 0);
 		goto out_done;
 	}
 
-	if (where == NULL) {
+	if (!where) {
 		where = kzalloc(sizeof(*where) << 1, GFP_KERNEL);
-		if (where == NULL) {
+		if (!where) {
 			PRINT_ERROR("Unable to allocate ws_priv (size %zd, cmd %p)",
-				sizeof(*where) << 1, cmd);
+				    sizeof(*where) << 1, cmd);
 			goto out_busy;
 		}
 		where->sdd_lba = cmd->lba;
@@ -6907,10 +7024,10 @@ void scst_write_same(struct scst_cmd *cmd, struct scst_data_descriptor *where)
 	if (unlikely(rc != 0))
 		goto out_done;
 
-	wsp = kzalloc(sizeof(*wsp), GFP_KERNEL);
-	if (wsp == NULL) {
+	wsp = kzalloc_obj(*wsp);
+	if (!wsp) {
 		PRINT_ERROR("Unable to allocate ws_priv (size %zd, cmd %p)",
-			sizeof(*wsp), cmd);
+			    sizeof(*wsp), cmd);
 		goto out_busy;
 	}
 
@@ -6930,18 +7047,16 @@ void scst_write_same(struct scst_cmd *cmd, struct scst_data_descriptor *where)
 	if (cmd->bufflen <= PAGE_SIZE / 2)
 		pg = alloc_page(GFP_KERNEL);
 	if (pg) {
-		struct page *src_pg;
-		void *src, *dst;
+		u8 *dst;
 		int k;
 
-		mult = 0;
-		src_pg = sg_page(cmd->sg);
-		src = kmap(src_pg);
-		dst = kmap(pg);
-		for (k = 0; k < PAGE_SIZE; k += cmd->bufflen, mult++)
-			memcpy(dst + k, src + cmd->sg->offset, cmd->bufflen);
-		kunmap(pg);
-		kunmap(src_pg);
+		dst = kmap_local_page(pg);
+		/* A single SG entry can hold a block spanning multiple pages. */
+		sg_copy_to_buffer(cmd->sg, cmd->sg_cnt, dst, cmd->bufflen);
+		mult = 1;
+		for (k = cmd->bufflen; k < PAGE_SIZE; k += cmd->bufflen, mult++)
+			memcpy(dst + k, dst, cmd->bufflen);
+		kunmap_local(dst);
 		offset = 0;
 		length = k;
 	} else {
@@ -6965,9 +7080,11 @@ void scst_write_same(struct scst_cmd *cmd, struct scst_data_descriptor *where)
 		if (wsp->ws_sg_tails[i].sg_cnt != 0) {
 			ws_sg_tail_blocks = wsp->ws_sg_tails[i].sg_cnt;
 			wsp->ws_sg_tails[i].sg_cnt = (ws_sg_tail_blocks + mult - 1) / mult;
-			TRACE_DBG("Allocating %d tail SGs for descriptor[%d] ", wsp->ws_sg_tails[i].sg_cnt, i);
-			rc = scst_ws_sg_init(&wsp->ws_sg_tails[i].sg, wsp->ws_sg_tails[i].sg_cnt, pg,
-					     offset, length,
+			TRACE_DBG("Allocating %d tail SGs for descriptor[%d] ",
+				  wsp->ws_sg_tails[i].sg_cnt,
+				  i);
+			rc = scst_ws_sg_init(&wsp->ws_sg_tails[i].sg, wsp->ws_sg_tails[i].sg_cnt,
+					     pg, offset, length,
 					     ws_sg_tail_blocks << cmd->dev->block_shift);
 			if (rc != 0)
 				goto out_free;
@@ -7044,7 +7161,6 @@ static void scst_cwr_finished(struct scst_cwr_priv *cwrp)
 	cwr_cmd->scst_cmd_done(cwr_cmd, SCST_CMD_STATE_DEFAULT, SCST_CONTEXT_THREAD);
 
 	TRACE_EXIT();
-	return;
 }
 
 static void scst_cwr_write_cmd_finished(struct scst_cmd *cmd)
@@ -7062,13 +7178,12 @@ static void scst_cwr_write_cmd_finished(struct scst_cmd *cmd)
 		int rc;
 
 		TRACE_DBG("WRITE cmd %p (cwr cmd %p) finished not successfully",
-			cmd, cwr_cmd);
-		sBUG_ON(cmd->resp_data_len != 0);
-		if (cmd->status == SAM_STAT_CHECK_CONDITION)
+			  cmd, cwr_cmd);
+		if (cmd->status == SAM_STAT_CHECK_CONDITION &&
+		    scst_sense_valid(cmd->sense)) {
 			rc = scst_set_cmd_error_sense(cwr_cmd, cmd->sense,
-				cmd->sense_valid_len);
-		else {
-			sBUG_ON(cmd->sense != NULL);
+						      cmd->sense_valid_len);
+		} else {
 			rc = scst_set_cmd_error_status(cwr_cmd, cmd->status);
 		}
 		if (rc != 0) {
@@ -7081,7 +7196,6 @@ static void scst_cwr_write_cmd_finished(struct scst_cmd *cmd)
 	scst_cwr_finished(cwrp);
 
 	TRACE_EXIT();
-	return;
 }
 
 static void scst_cwr_read_cmd_finished(struct scst_cmd *cmd)
@@ -7089,7 +7203,7 @@ static void scst_cwr_read_cmd_finished(struct scst_cmd *cmd)
 	struct scst_cwr_priv *cwrp = cmd->tgt_i_priv;
 	struct scst_cmd *cwr_cmd = cwrp->cwr_orig_cmd;
 	bool c, dif;
-	uint8_t write16_cdb[16];
+	u8 write16_cdb[16];
 	struct scst_cmd *wcmd;
 	int data_len, miscompare_offs, rc;
 
@@ -7099,13 +7213,12 @@ static void scst_cwr_read_cmd_finished(struct scst_cmd *cmd)
 
 	if (cmd->status != 0) {
 		TRACE_DBG("Read cmd %p (cwr cmd %p) finished not successfully",
-			cmd, cwr_cmd);
-		sBUG_ON(cmd->resp_data_len != 0);
-		if (cmd->status == SAM_STAT_CHECK_CONDITION)
+			  cmd, cwr_cmd);
+		if (cmd->status == SAM_STAT_CHECK_CONDITION &&
+		    scst_sense_valid(cmd->sense)) {
 			rc = scst_set_cmd_error_sense(cwr_cmd, cmd->sense,
-				cmd->sense_valid_len);
-		else {
-			sBUG_ON(cmd->sense != NULL);
+						      cmd->sense_valid_len);
+		} else {
 			rc = scst_set_cmd_error_status(cwr_cmd, cmd->status);
 		}
 		if (rc != 0) {
@@ -7124,7 +7237,8 @@ static void scst_cwr_read_cmd_finished(struct scst_cmd *cmd)
 	c = sg_cmp(cmd->sg, cwr_cmd->sg, 0, 0, &miscompare_offs);
 	if (!c) {
 		scst_set_cmd_error_and_inf(cwr_cmd,
-			SCST_LOAD_SENSE(scst_sense_miscompare_error), miscompare_offs);
+					   SCST_LOAD_SENSE(scst_sense_miscompare_error),
+					   miscompare_offs);
 		goto out_finish;
 	}
 
@@ -7146,8 +7260,8 @@ static void scst_cwr_read_cmd_finished(struct scst_cmd *cmd)
 		write16_cdb[1] |= cwr_cmd->cdb[1] & 0xE0;
 
 	wcmd = scst_create_prepare_internal_cmd(cwr_cmd, write16_cdb,
-		sizeof(write16_cdb), SCST_CMD_QUEUE_HEAD_OF_QUEUE);
-	if (wcmd == NULL)
+						sizeof(write16_cdb), SCST_CMD_QUEUE_HEAD_OF_QUEUE);
+	if (!wcmd)
 		goto out_busy;
 
 	wcmd->expected_data_direction = SCST_DATA_WRITE;
@@ -7160,7 +7274,7 @@ static void scst_cwr_read_cmd_finished(struct scst_cmd *cmd)
 	wcmd->tgt_i_priv = cwrp;
 
 	rc = scst_adjust_sg_get_tail(cwr_cmd, &wcmd->tgt_i_sg,
-		&wcmd->tgt_i_sg_cnt, &wcmd->tgt_i_dif_sg,
+				     &wcmd->tgt_i_sg_cnt, &wcmd->tgt_i_dif_sg,
 		&wcmd->tgt_i_dif_sg_cnt, data_len, data_len);
 	/*
 	 * It must not happen, because get_cdb_info_compare_and_write()
@@ -7207,16 +7321,16 @@ enum scst_exec_res scst_cmp_wr_local(struct scst_cmd *cmd)
 {
 	enum scst_exec_res res = SCST_EXEC_COMPLETED;
 	struct scst_cwr_priv *cwrp;
-	uint8_t read16_cdb[16];
+	u8 read16_cdb[16];
 	struct scst_cmd *rcmd;
 	const int data_len = cmd->data_len;
-	const uint32_t num_lbas = data_len >> cmd->dev->block_shift;
+	const u32 num_lbas = data_len >> cmd->dev->block_shift;
 
 	TRACE_ENTRY();
 
 	if (cmd->sess->sess_mq) {
-		PRINT_WARNING_ONCE("MQ session (%p) from initiator %s (tgt %s), "
-			"COMPARE AND WRITE not supported", cmd->sess,
+		PRINT_WARNING_ONCE("MQ session (%p) from initiator %s (tgt %s), COMPARE AND WRITE not supported",
+				   cmd->sess,
 			cmd->sess->initiator_name, cmd->sess->tgt->tgt_name);
 		scst_set_cmd_error(cmd, SCST_LOAD_SENSE(scst_sense_invalid_opcode));
 		goto out_done;
@@ -7245,9 +7359,9 @@ enum scst_exec_res scst_cmp_wr_local(struct scst_cmd *cmd)
 
 	/* ToDo: HWALIGN'ed kmem_cache */
 	cwrp = kzalloc_obj(*cwrp);
-	if (cwrp == NULL) {
+	if (!cwrp) {
 		PRINT_ERROR("Unable to allocate cwr_priv (size %zd, cmd %p)",
-			sizeof(*cwrp), cmd);
+			    sizeof(*cwrp), cmd);
 		goto out_busy;
 	}
 
@@ -7265,8 +7379,8 @@ enum scst_exec_res scst_cmp_wr_local(struct scst_cmd *cmd)
 	put_unaligned_be32(num_lbas, &read16_cdb[10]);
 
 	rcmd = scst_create_prepare_internal_cmd(cmd, read16_cdb,
-		sizeof(read16_cdb), SCST_CMD_QUEUE_HEAD_OF_QUEUE);
-	if (rcmd == NULL) {
+						sizeof(read16_cdb), SCST_CMD_QUEUE_HEAD_OF_QUEUE);
+	if (!rcmd) {
 		res = -ENOMEM;
 		goto out_free;
 	}
@@ -7309,8 +7423,8 @@ int scst_finish_internal_cmd(struct scst_cmd *cmd)
 	sBUG_ON(!cmd->internal);
 
 	if (scst_cmd_atomic(cmd)) {
-		TRACE_DBG("Rescheduling finished internal atomic cmd %p in a "
-			"thread context", cmd);
+		TRACE_DBG("Rescheduling finished internal atomic cmd %p in a thread context",
+			  cmd);
 		res = SCST_CMD_STATE_RES_NEED_THREAD;
 		goto out;
 	}
@@ -7341,12 +7455,12 @@ static void scst_send_release(struct scst_device *dev)
 {
 	struct scsi_device *scsi_dev;
 	unsigned char cdb[6];
-	uint8_t sense[SCSI_SENSE_BUFFERSIZE];
+	u8 sense[SCSI_SENSE_BUFFERSIZE];
 	int rc, i;
 
 	TRACE_ENTRY();
 
-	if (dev->scsi_dev == NULL)
+	if (!dev->scsi_dev)
 		goto out;
 
 	scsi_dev = dev->scsi_dev;
@@ -7375,7 +7489,6 @@ static void scst_send_release(struct scst_device *dev)
 
 out:
 	TRACE_EXIT();
-	return;
 }
 
 /* scst_mutex supposed to be held */
@@ -7399,7 +7512,6 @@ static void scst_clear_reservation(struct scst_tgt_dev *tgt_dev)
 		scst_send_release(dev);
 
 	TRACE_EXIT();
-	return;
 }
 
 static void scst_sess_release(struct percpu_ref *ref)
@@ -7410,7 +7522,7 @@ static void scst_sess_release(struct percpu_ref *ref)
 }
 
 struct scst_session *scst_alloc_session(struct scst_tgt *tgt, gfp_t gfp_mask,
-	const char *initiator_name)
+					const char *initiator_name)
 {
 	struct scst_session *sess;
 	int i, ret;
@@ -7418,7 +7530,7 @@ struct scst_session *scst_alloc_session(struct scst_tgt *tgt, gfp_t gfp_mask,
 	TRACE_ENTRY();
 
 	sess = kmem_cache_zalloc(scst_sess_cachep, gfp_mask);
-	if (sess == NULL) {
+	if (!sess) {
 		PRINT_ERROR("%s", "Allocation of scst_session failed");
 		goto out;
 	}
@@ -7446,7 +7558,7 @@ struct scst_session *scst_alloc_session(struct scst_tgt *tgt, gfp_t gfp_mask,
 	spin_lock_init(&sess->lat_stats_lock);
 
 	sess->initiator_name = kstrdup(initiator_name, gfp_mask);
-	if (sess->initiator_name == NULL) {
+	if (!sess->initiator_name) {
 		PRINT_ERROR("%s", "Unable to dup sess->initiator_name");
 		goto out_free_refcnt;
 	}
@@ -7456,8 +7568,8 @@ struct scst_session *scst_alloc_session(struct scst_tgt *tgt, gfp_t gfp_mask,
 		 * To do: remove higher order allocation from the code below
 		 * for the GFP_ATOMIC case.
 		 */
-		sess->lat_stats = gfp_mask & GFP_ATOMIC ?
-			kzalloc(sizeof(*sess->lat_stats), gfp_mask) :
+		sess->lat_stats = (gfp_mask & GFP_ATOMIC) ?
+			kzalloc_obj(*sess->lat_stats, gfp_mask) :
 			vzalloc(sizeof(*sess->lat_stats));
 		if (!sess->lat_stats)
 			goto out_free_name;
@@ -7527,7 +7639,6 @@ void scst_free_session(struct scst_session *sess)
 	kmem_cache_free(scst_sess_cachep, sess);
 
 	TRACE_EXIT();
-	return;
 }
 
 void scst_free_session_callback(struct scst_session *sess)
@@ -7557,7 +7668,6 @@ void scst_free_session_callback(struct scst_session *sess)
 		complete_all(c);
 
 	TRACE_EXIT();
-	return;
 }
 
 void scst_sched_session_free(struct scst_session *sess)
@@ -7567,8 +7677,8 @@ void scst_sched_session_free(struct scst_session *sess)
 	TRACE_ENTRY();
 
 	if (sess->shut_phase != SCST_SESS_SPH_SHUTDOWN) {
-		PRINT_CRIT_ERROR("session %p is going to shutdown with unknown "
-			"shut phase %lx", sess, sess->shut_phase);
+		PRINT_CRIT_ERROR("session %p is going to shutdown with unknown shut phase %lx",
+				 sess, sess->shut_phase);
 		sBUG();
 	}
 
@@ -7580,7 +7690,6 @@ void scst_sched_session_free(struct scst_session *sess)
 	wake_up(&scst_mgmt_waitQ);
 
 	TRACE_EXIT();
-	return;
 }
 
 /*
@@ -7605,7 +7714,7 @@ EXPORT_SYMBOL(scst_cmd_put);
  * scst_cmd_set_ext_cdb() - sets cmd's extended CDB and its length
  */
 void scst_cmd_set_ext_cdb(struct scst_cmd *cmd,
-	uint8_t *ext_cdb, unsigned int ext_cdb_len,
+			  const u8 *ext_cdb, unsigned int ext_cdb_len,
 	gfp_t gfp_mask)
 {
 	unsigned int len = cmd->cdb_len + ext_cdb_len;
@@ -7618,13 +7727,13 @@ void scst_cmd_set_ext_cdb(struct scst_cmd *cmd,
 	if (unlikely(len > SCST_MAX_LONG_CDB_SIZE)) {
 		PRINT_ERROR("Too big CDB (%d)", len);
 		scst_set_cmd_error(cmd,
-			SCST_LOAD_SENSE(scst_sense_hardw_error));
+				   SCST_LOAD_SENSE(scst_sense_hardw_error));
 		goto out;
 	}
 
 	/* It's read-mostly, so cache alignment isn't needed */
 	cmd->cdb = kmalloc(len, gfp_mask);
-	if (unlikely(cmd->cdb == NULL)) {
+	if (unlikely(!cmd->cdb)) {
 		PRINT_ERROR("Unable to alloc extended CDB (size %d)", len);
 		goto out_err;
 	}
@@ -7647,8 +7756,8 @@ out_err:
 }
 EXPORT_SYMBOL(scst_cmd_set_ext_cdb);
 
-int scst_pre_init_cmd(struct scst_cmd *cmd, const uint8_t *cdb,
-	unsigned int cdb_len, gfp_t gfp_mask)
+int scst_pre_init_cmd(struct scst_cmd *cmd, const u8 *cdb,
+		      unsigned int cdb_len, gfp_t gfp_mask)
 {
 	int res;
 
@@ -7658,7 +7767,7 @@ int scst_pre_init_cmd(struct scst_cmd *cmd, const uint8_t *cdb,
 	/* cmd supposed to be zeroed */
 	{
 		int i;
-		uint8_t *b = (uint8_t *)cmd;
+		const u8 *b = (const u8 *)cmd;
 
 		for (i = 0; i < sizeof(*cmd); i++)
 			EXTRACHECKS_BUG_ON(b[i] != 0);
@@ -7667,7 +7776,7 @@ int scst_pre_init_cmd(struct scst_cmd *cmd, const uint8_t *cdb,
 
 	scst_set_cmd_state(cmd, SCST_CMD_STATE_INIT_WAIT);
 	cmd->start_time = jiffies;
-	atomic_set(&cmd->cmd_ref, 1);
+	kref_init(&cmd->cmd_ref);
 	cmd->cmd_threads = &scst_main_cmd_threads;
 	cmd->cmd_gfp_mask = GFP_KERNEL;
 	INIT_LIST_HEAD(&cmd->mgmt_cmd_list);
@@ -7703,9 +7812,9 @@ int scst_pre_init_cmd(struct scst_cmd *cmd, const uint8_t *cdb,
 		}
 		/* It's read-mostly, so cache alignment isn't needed */
 		cmd->cdb = kmalloc(cdb_len, gfp_mask);
-		if (unlikely(cmd->cdb == NULL)) {
+		if (unlikely(!cmd->cdb)) {
 			PRINT_ERROR("Unable to alloc extended CDB (size %d)",
-				cdb_len);
+				    cdb_len);
 			res = -ENOMEM;
 			goto out;
 		}
@@ -7721,8 +7830,8 @@ out:
 	return res;
 }
 
-struct scst_cmd *scst_alloc_cmd(const uint8_t *cdb,
-	unsigned int cdb_len, gfp_t gfp_mask)
+struct scst_cmd *scst_alloc_cmd(const u8 *cdb,
+				unsigned int cdb_len, gfp_t gfp_mask)
 {
 	struct scst_cmd *cmd;
 	int rc;
@@ -7730,7 +7839,7 @@ struct scst_cmd *scst_alloc_cmd(const uint8_t *cdb,
 	TRACE_ENTRY();
 
 	cmd = kmem_cache_zalloc(scst_cmd_cachep, gfp_mask);
-	if (cmd == NULL) {
+	if (!cmd) {
 		TRACE(TRACE_OUT_OF_MEM, "%s", "Allocation of scst_cmd failed");
 		goto out;
 	}
@@ -7764,7 +7873,7 @@ static void scst_destroy_cmd(struct scst_cmd *cmd)
 
 	EXTRACHECKS_BUG_ON(cmd->pre_alloced && cmd->internal);
 
-	if ((cmd->tgtt->on_free_cmd != NULL) && likely(!cmd->internal)) {
+	if (cmd->tgtt->on_free_cmd && likely(!cmd->internal)) {
 		TRACE_DBG("Calling target's on_free_cmd(%p)", cmd);
 		cmd->tgtt->on_free_cmd(cmd);
 		TRACE_DBG("%s", "Target's on_free_cmd() returned");
@@ -7776,7 +7885,6 @@ static void scst_destroy_cmd(struct scst_cmd *cmd)
 		kmem_cache_free(scst_cmd_cachep, cmd);
 
 	TRACE_EXIT();
-	return;
 }
 
 /* No locks */
@@ -7802,7 +7910,7 @@ void scst_stpg_del_unblock_next(struct scst_cmd *cmd)
 	}
 
 	c = list_first_entry(&scst_global_stpg_list, typeof(*c),
-			global_stpg_list_entry);
+			     global_stpg_list_entry);
 
 	spin_unlock_irq(&scst_global_stpg_list_lock);
 
@@ -7823,19 +7931,19 @@ void scst_stpg_del_unblock_next(struct scst_cmd *cmd)
 
 	spin_lock_irq(&c->cmd_threads->cmd_list_lock);
 	list_add(&c->cmd_list_entry,
-		&c->cmd_threads->active_cmd_list);
+		 &c->cmd_threads->active_cmd_list);
 	wake_up(&c->cmd_threads->cmd_list_waitQ);
 	spin_unlock_irq(&c->cmd_threads->cmd_list_lock);
 
 out:
 	TRACE_EXIT();
-	return;
 }
 EXPORT_SYMBOL_GPL(scst_stpg_del_unblock_next);
 
 /* No locks supposed to be held */
-void scst_free_cmd(struct scst_cmd *cmd)
+void scst_free_cmd(struct kref *ref)
 {
+	struct scst_cmd *cmd = container_of(ref, struct scst_cmd, cmd_ref);
 	int destroy = 1;
 
 	TRACE_ENTRY();
@@ -7856,34 +7964,34 @@ void scst_free_cmd(struct scst_cmd *cmd)
 	if (!cmd->tgt_i_data_buf_alloced)
 		scst_check_restore_sg_buff(cmd);
 
-	if (likely(cmd->dev != NULL)) {
+	if (likely(cmd->dev)) {
 		struct scst_dev_type *devt = cmd->devt;
 
-		if (devt->on_free_cmd != NULL) {
+		if (devt->on_free_cmd) {
 			TRACE_DBG("Calling dev handler %s on_free_cmd(%p)",
-				devt->name, cmd);
+				  devt->name, cmd);
 			devt->on_free_cmd(cmd);
 			TRACE_DBG("Dev handler %s on_free_cmd() returned",
-				devt->name);
+				  devt->name);
 		}
 	}
 
 	scst_release_space(cmd);
 
-	if (unlikely(cmd->sense != NULL)) {
+	if (unlikely(cmd->sense)) {
 		TRACE_MEM("Releasing sense %p (cmd %p)", cmd->sense, cmd);
 		mempool_free(cmd->sense, scst_sense_mempool);
 		cmd->sense = NULL;
 	}
 
-	if (likely(cmd->tgt_dev != NULL)) {
+	if (likely(cmd->tgt_dev)) {
 		EXTRACHECKS_BUG_ON(cmd->sn_set && !cmd->out_of_sn &&
-			!test_bit(SCST_CMD_INC_EXPECTED_SN_PASSED, &cmd->cmd_flags));
+				   !test_bit(SCST_CMD_INC_EXPECTED_SN_PASSED, &cmd->cmd_flags));
 		if (unlikely(cmd->out_of_sn)) {
 			destroy = test_and_set_bit(SCST_CMD_CAN_BE_DESTROYED,
-					&cmd->cmd_flags);
-			TRACE_SN("Out of SN cmd %p (tag %llu, sn %d), "
-				"destroy=%d", cmd,
+						   &cmd->cmd_flags);
+			TRACE_SN("Out of SN cmd %p (tag %llu, sn %d), destroy=%d",
+				 cmd,
 				(unsigned long long)cmd->tag,
 				cmd->sn, destroy);
 		}
@@ -7899,31 +8007,28 @@ void scst_free_cmd(struct scst_cmd *cmd)
 		scst_destroy_cmd(cmd);
 
 	TRACE_EXIT();
-	return;
 }
 
 /* No locks supposed to be held. */
 void scst_check_retries(struct scst_tgt *tgt)
 {
-	int need_wake_up = 0;
-
 	TRACE_ENTRY();
 
 	if (unlikely(tgt->retry_cmds > 0)) {
 		struct scst_cmd *c, *tc;
 		unsigned long flags;
+		int need_wake_up = 0;
 
 		TRACE_RETRY("Checking retry cmd list (retry_cmds %d)",
-		      tgt->retry_cmds);
+			    tgt->retry_cmds);
 
 		spin_lock_irqsave(&tgt->tgt_lock, flags);
 		list_for_each_entry_safe(c, tc, &tgt->retry_cmd_list,
-				cmd_list_entry) {
+					 cmd_list_entry) {
 			tgt->retry_cmds--;
 
-			TRACE_RETRY("Moving retry cmd %p to head of active "
-				"cmd list (retry_cmds left %d)",
-				c, tgt->retry_cmds);
+			TRACE_RETRY("Moving retry cmd %p to head of active cmd list (retry_cmds left %d)",
+				    c, tgt->retry_cmds);
 			spin_lock(&c->cmd_threads->cmd_list_lock);
 			list_move(&c->cmd_list_entry,
 				  &c->cmd_threads->active_cmd_list);
@@ -7938,7 +8043,6 @@ void scst_check_retries(struct scst_tgt *tgt)
 	}
 
 	TRACE_EXIT();
-	return;
 }
 
 static void scst_tgt_retry_timer_fn(struct timer_list *timer)
@@ -7955,7 +8059,7 @@ static void scst_tgt_retry_timer_fn(struct timer_list *timer)
 	scst_check_retries(tgt);
 
 	spin_lock_irqsave(&tgt->tgt_lock, flags);
-	if ((tgt->retry_cmds > 0) && !tgt->retry_timer_active) {
+	if (tgt->retry_cmds > 0 && !tgt->retry_timer_active) {
 		TRACE_DBG("Reactivating retry timer for tgt %p", tgt);
 		tgt->retry_timer.expires = jiffies + SCST_TGT_RETRY_TIMEOUT;
 		add_timer(&tgt->retry_timer);
@@ -7964,7 +8068,6 @@ static void scst_tgt_retry_timer_fn(struct timer_list *timer)
 	spin_unlock_irqrestore(&tgt->tgt_lock, flags);
 
 	TRACE_EXIT();
-	return;
 }
 
 struct scst_mgmt_cmd *scst_alloc_mgmt_cmd(gfp_t gfp_mask)
@@ -7974,9 +8077,8 @@ struct scst_mgmt_cmd *scst_alloc_mgmt_cmd(gfp_t gfp_mask)
 	TRACE_ENTRY();
 
 	mcmd = mempool_alloc(scst_mgmt_mempool, gfp_mask);
-	if (mcmd == NULL) {
-		PRINT_CRIT_ERROR("%s", "Allocation of management command "
-			"failed, some commands and their data could leak");
+	if (!mcmd) {
+		PRINT_CRIT_ERROR("Allocation of management command failed, some commands and their data could leak");
 		goto out;
 	}
 	memset(mcmd, 0, sizeof(*mcmd));
@@ -8006,7 +8108,6 @@ void scst_free_mgmt_cmd(struct scst_mgmt_cmd *mcmd)
 	mempool_free(mcmd, scst_mgmt_mempool);
 
 	TRACE_EXIT();
-	return;
 }
 
 static bool scst_on_sg_tablesize_low(struct scst_cmd *cmd, bool out)
@@ -8023,7 +8124,7 @@ static bool scst_on_sg_tablesize_low(struct scst_cmd *cmd, bool out)
 		goto failed;
 	}
 
-	if (cmd->devt->on_sg_tablesize_low == NULL)
+	if (!cmd->devt->on_sg_tablesize_low)
 		goto failed;
 
 	res = cmd->devt->on_sg_tablesize_low(cmd);
@@ -8036,10 +8137,9 @@ out:
 
 failed:
 	res = false;
-	if ((ll < 10) || TRACING_MINOR()) {
-		PRINT_INFO("Unable to complete command due to SG IO count "
-			"limitation (%srequested %d, available %d, tgt lim %d)",
-			out ? "OUT buffer, " : "", cmd->sg_cnt,
+	if (ll < 10 || TRACING_MINOR()) {
+		PRINT_INFO("Unable to complete command due to SG IO count limitation (%srequested %d, available %d, tgt lim %d)",
+			   out ? "OUT buffer, " : "", cmd->sg_cnt,
 			tgt_dev->max_sg_cnt, cmd->tgt->sg_tablesize);
 		ll++;
 	}
@@ -8060,14 +8160,13 @@ static void scst_restore_dif_sg(struct scst_cmd *cmd)
 		sg->length = min_t(int, PAGE_SIZE, left);
 		left -= sg->length;
 		TRACE_DBG("DIF sg %p, restored len %d (left %d)", sg,
-			sg->length, left);
+			  sg->length, left);
 		/* sg might be last here */
 		sg = sg_next_inline(sg);
 	} while (left > 0);
 
 out:
 	TRACE_EXIT();
-	return;
 }
 
 int scst_alloc_space(struct scst_cmd *cmd)
@@ -8087,17 +8186,19 @@ int scst_alloc_space(struct scst_cmd *cmd)
 		flags |= SGV_POOL_ALLOC_NO_CACHED;
 
 	cmd->sg = sgv_pool_alloc(tgt_dev->pools[raw_smp_processor_id()],
-			cmd->bufflen, gfp_mask, flags, &cmd->sg_cnt, &cmd->sgv,
+				 cmd->bufflen, gfp_mask, flags, &cmd->sg_cnt, &cmd->sgv,
 			&cmd->dev->dev_mem_lim, NULL);
-	if (unlikely(cmd->sg == NULL))
+	if (unlikely(!cmd->sg))
 		goto out;
 
 	if (unlikely(cmd->sg_cnt > tgt_dev->max_sg_cnt))
 		if (!scst_on_sg_tablesize_low(cmd, false))
 			goto out_sg_free;
 
-	if ((scst_get_dif_action(scst_get_scst_dif_actions(cmd->cmd_dif_actions)) != SCST_DIF_ACTION_NONE) ||
-	    (scst_get_dif_action(scst_get_dev_dif_actions(cmd->cmd_dif_actions)) != SCST_DIF_ACTION_NONE)) {
+	if ((scst_get_dif_action(scst_get_scst_dif_actions(cmd->cmd_dif_actions)) !=
+		SCST_DIF_ACTION_NONE) ||
+	    (scst_get_dif_action(scst_get_dev_dif_actions(cmd->cmd_dif_actions)) !=
+		SCST_DIF_ACTION_NONE)) {
 		int dif_bufflen;
 		bool same_layout;
 
@@ -8108,9 +8209,10 @@ int scst_alloc_space(struct scst_cmd *cmd)
 			dif_bufflen = cmd->bufflen;
 
 		cmd->dif_sg = sgv_pool_alloc(tgt_dev->pools[raw_smp_processor_id()],
-			dif_bufflen, gfp_mask, flags, &cmd->dif_sg_cnt, &cmd->dif_sgv,
+					     dif_bufflen, gfp_mask, flags, &cmd->dif_sg_cnt,
+					     &cmd->dif_sgv,
 			&cmd->dev->dev_mem_lim, NULL);
-		if (unlikely(cmd->dif_sg == NULL))
+		if (unlikely(!cmd->dif_sg))
 			goto out_sg_free;
 
 		if (same_layout) {
@@ -8138,9 +8240,9 @@ int scst_alloc_space(struct scst_cmd *cmd)
 		goto success;
 
 	cmd->out_sg = sgv_pool_alloc(tgt_dev->pools[raw_smp_processor_id()],
-			cmd->out_bufflen, gfp_mask, flags, &cmd->out_sg_cnt,
+				     cmd->out_bufflen, gfp_mask, flags, &cmd->out_sg_cnt,
 			&cmd->out_sgv, &cmd->dev->dev_mem_lim, NULL);
-	if (unlikely(cmd->out_sg == NULL))
+	if (unlikely(!cmd->out_sg))
 		goto out_dif_sg_free;
 
 	if (unlikely(cmd->out_sg_cnt > tgt_dev->max_sg_cnt))
@@ -8161,7 +8263,7 @@ out_out_sg_free:
 	cmd->out_sg_cnt = 0;
 
 out_dif_sg_free:
-	if (cmd->dif_sgv != NULL) {
+	if (cmd->dif_sgv) {
 		scst_restore_dif_sg(cmd);
 		sgv_pool_free(cmd->dif_sgv, &cmd->dev->dev_mem_lim);
 		cmd->dif_sgv = NULL;
@@ -8181,15 +8283,16 @@ static void scst_release_space(struct scst_cmd *cmd)
 {
 	TRACE_ENTRY();
 
-	if (cmd->sgv == NULL) {
-		if ((cmd->sg != NULL) &&
+	if (!cmd->sgv) {
+		if (cmd->sg &&
 		    !(cmd->tgt_i_data_buf_alloced || cmd->dh_data_buf_alloced)) {
 			TRACE_MEM("Freeing sg %p for cmd %p (cnt %d)", cmd->sg,
-				cmd, cmd->sg_cnt);
+				  cmd, cmd->sg_cnt);
 			scst_free_sg(cmd->sg, cmd->sg_cnt);
 			goto out_zero;
-		} else
+		} else {
 			goto out;
+		}
 	}
 
 	if (cmd->tgt_i_data_buf_alloced || cmd->dh_data_buf_alloced) {
@@ -8197,7 +8300,7 @@ static void scst_release_space(struct scst_cmd *cmd)
 		goto out;
 	}
 
-	if (cmd->out_sgv != NULL) {
+	if (cmd->out_sgv) {
 		sgv_pool_free(cmd->out_sgv, &cmd->dev->dev_mem_lim);
 		cmd->out_sgv = NULL;
 		cmd->out_sg_cnt = 0;
@@ -8205,7 +8308,7 @@ static void scst_release_space(struct scst_cmd *cmd)
 		cmd->out_bufflen = 0;
 	}
 
-	if (cmd->dif_sgv != NULL) {
+	if (cmd->dif_sgv) {
 		scst_restore_dif_sg(cmd);
 		sgv_pool_free(cmd->dif_sgv, &cmd->dev->dev_mem_lim);
 	}
@@ -8224,7 +8327,6 @@ out_zero:
 
 out:
 	TRACE_EXIT();
-	return;
 }
 
 struct blk_kern_sg_work {
@@ -8237,29 +8339,29 @@ static void blk_free_kern_sg_work(struct blk_kern_sg_work *bw)
 {
 	struct sg_table *sgt = &bw->sg_table;
 	struct scatterlist *sg;
-	struct page *pg;
 	int i;
 
 	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
-		pg = sg_page(sg);
-		if (pg == NULL)
+		struct page *pg = sg_page(sg);
+
+		if (!pg)
 			break;
 		__free_page(pg);
 	}
 
 	sg_free_table(sgt);
 	kfree(bw);
-	return;
 }
 
 static inline void scst_free_bio(struct bio *bio);
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 3, 0)
 static void blk_bio_map_kern_endio(struct bio *bio, int err)
-{
 #else
 static void blk_bio_map_kern_endio(struct bio *bio)
+#endif
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 3, 0)
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 13, 0) && \
 	!defined(CONFIG_SUSE_KERNEL)
 	int err = bio->bi_error;
@@ -8269,9 +8371,14 @@ static void blk_bio_map_kern_endio(struct bio *bio)
 #endif
 	struct blk_kern_sg_work *bw = bio->bi_private;
 
-	if (bw != NULL) {
+	if (bw) {
 		/* Decrement the bios in processing and, if zero, free */
 		BUG_ON(atomic_read(&bw->bios_inflight) <= 0);
+		/*
+		 * The prepared BIO count is set before submission and each completion decrements
+		 * once.
+		 */
+		/* coccinelle-suppress atomic_as_refcounter ; See the contract above. */
 		if (atomic_dec_and_test(&bw->bios_inflight)) {
 			if (bio_data_dir(bio) == READ && err == 0) {
 				unsigned long flags;
@@ -8285,15 +8392,14 @@ static void blk_bio_map_kern_endio(struct bio *bio)
 	}
 
 	scst_free_bio(bio);
-	return;
 }
 
 /*
  * Copy an sg-list. This function is related to bio_copy_kern() but duplicates
  * an sg-list instead of creating a bio out of a single kernel address range.
  */
-static struct blk_kern_sg_work *blk_copy_kern_sg(struct request_queue *q,
-	struct scatterlist *sgl, int nents, gfp_t gfp_mask, bool reading)
+static struct blk_kern_sg_work *blk_copy_kern_sg(struct request_queue *q, struct scatterlist *sgl,
+						 int nents, gfp_t gfp_mask, bool reading)
 {
 	int res = 0, i;
 	struct scatterlist *sg;
@@ -8304,7 +8410,7 @@ static struct blk_kern_sg_work *blk_copy_kern_sg(struct request_queue *q,
 
 	res = -ENOMEM;
 	bw = kzalloc_obj(*bw, gfp_mask);
-	if (bw == NULL)
+	if (!bw)
 		goto err;
 
 	bw->src_sgl = sgl;
@@ -8330,7 +8436,7 @@ static struct blk_kern_sg_work *blk_copy_kern_sg(struct request_queue *q,
 #else
 		pg = alloc_page(gfp_mask);
 #endif
-		if (pg == NULL)
+		if (!pg)
 			goto err_free_table;
 
 		sg_assign_page(sg, pg);
@@ -8400,7 +8506,7 @@ scst_alloc_passthrough_request(struct request_queue *q, int rw, gfp_t gfp_mask)
 			       gfp_mask);
 #elif LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 1))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 1))
 	return blk_get_request(q, rw == READ ? REQ_OP_SCSI_IN : REQ_OP_SCSI_OUT,
 			       scst_gfp_mask_to_flags(gfp_mask));
 #else
@@ -8414,11 +8520,16 @@ scst_alloc_passthrough_request(struct request_queue *q, int rw, gfp_t gfp_mask)
  * @rq: Request pointer.
  */
 static void
+/*
+ * The old-kernel branch initializes the request through scsi_req_init; keep its
+ * mutable pointer.
+ */
+/* cppcheck-suppress constParameterPointer */
 scst_init_passthrough_request(struct request *rq)
 {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 1))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 1))
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 13, 0) ||	\
 	defined(CONFIG_SUSE_KERNEL)
@@ -8439,7 +8550,7 @@ scst_free_passthrough_request(struct request *rq)
 {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 1))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 1))
 	blk_put_request(rq);
 #else
 	blk_mq_free_request(rq);
@@ -8459,7 +8570,7 @@ scst_alloc_bio(unsigned short nr_vecs, gfp_t gfp_mask)
 {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 19, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 1))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 1))
 	return bio_kmalloc(gfp_mask, nr_vecs);
 #else
 	/*
@@ -8472,7 +8583,9 @@ scst_alloc_bio(unsigned short nr_vecs, gfp_t gfp_mask)
 
 	bio = bio_kmalloc(nr_vecs, gfp_mask);
 	if (bio) {
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0) &&		\
+	(!defined(RHEL_RELEASE_CODE) ||				\
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(10, 3))
 		bio_init(bio, NULL, bio->bi_inline_vecs, nr_vecs, 0);
 #else
 		bio_init(bio, NULL, bio_inline_vecs(bio), nr_vecs, 0);
@@ -8492,7 +8605,7 @@ scst_free_bio(struct bio *bio)
 {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 19, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 1))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 1))
 	bio_put(bio);
 #else
 	/*
@@ -8556,7 +8669,7 @@ queue_dma_pad_mask(const struct request_queue *q)
 {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 6))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 6))
 	return q->dma_pad_mask;
 #else
 	return q->limits.dma_pad_mask;
@@ -8564,9 +8677,9 @@ queue_dma_pad_mask(const struct request_queue *q)
 }
 
 /* __blk_map_kern_sg - map kernel data to a request for REQ_TYPE_BLOCK_PC */
-static struct request *__blk_map_kern_sg(struct request_queue *q,
-	struct scatterlist *sgl, int nents, struct blk_kern_sg_work *bw,
-	gfp_t gfp_mask, bool reading)
+static struct request *__blk_map_kern_sg(struct request_queue *q, struct scatterlist *sgl,
+					 int nents, struct blk_kern_sg_work *bw, gfp_t gfp_mask,
+					 bool reading)
 {
 	struct request *rq;
 	int max_nr_vecs, i;
@@ -8576,7 +8689,7 @@ static struct request *__blk_map_kern_sg(struct request_queue *q,
 	struct bio *bio = NULL, *hbio = NULL, *tbio = NULL;
 	int bios;
 
-	if (unlikely(sgl == NULL || sgl->length == 0 || nents <= 0)) {
+	if (unlikely(!sgl || sgl->length == 0 || nents <= 0)) {
 		WARN_ON_ONCE(true);
 		rq = ERR_PTR(-EINVAL);
 		goto out;
@@ -8587,18 +8700,18 @@ static struct request *__blk_map_kern_sg(struct request_queue *q,
 	 * bio allocation fails.
 	 */
 	max_nr_vecs = min_t(int,
-		(PAGE_SIZE - sizeof(struct bio)) / sizeof(struct bio_vec),
+			    (PAGE_SIZE - sizeof(struct bio)) / sizeof(struct bio_vec),
 		BIO_MAX_VECS);
 
 	TRACE_DBG("max_nr_vecs %d, nents %d, reading %d", max_nr_vecs,
-		nents, reading);
+		  nents, reading);
 
 	need_new_bio = true;
 	tot_len = 0;
 	bios = 0;
 	for_each_sg(sgl, sg, nents, i) {
 		struct page *page = sg_page(sg);
-		void *page_addr = page_address(page);
+		u8 *page_addr = page_address(page);
 		size_t len = sg->length, l;
 		size_t offset = sg->offset;
 
@@ -8616,7 +8729,7 @@ static struct request *__blk_map_kern_sg(struct request_queue *q,
 			l = len;
 
 		TRACE_DBG("i %d, len %zd, tot_len %zd, l %zd, offset %zd",
-			i, len, tot_len, l, offset);
+			  i, len, tot_len, l, offset);
 
 		if (((sg->offset | l) & queue_dma_alignment(q)) ||
 		    (page_addr && object_is_on_stack(page_addr + sg->offset))) {
@@ -8630,7 +8743,7 @@ static struct request *__blk_map_kern_sg(struct request_queue *q,
 
 			if (need_new_bio) {
 				bio = scst_alloc_bio(max_nr_vecs, gfp_mask);
-				if (bio == NULL) {
+				if (!bio) {
 					rq = ERR_PTR(-ENOMEM);
 					goto out_free_bios;
 				}
@@ -8649,7 +8762,7 @@ static struct request *__blk_map_kern_sg(struct request_queue *q,
 
 				TRACE_DBG("new bio %p, bios %d", bio, bios);
 
-				if (hbio == NULL)
+				if (!hbio)
 					hbio = bio;
 				else
 					tbio->bi_next = bio;
@@ -8662,8 +8775,8 @@ static struct request *__blk_map_kern_sg(struct request_queue *q,
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 14, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 7) ||	\
-	 RHEL_RELEASE_CODE -0 == RHEL_RELEASE_VERSION(10, 0))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 7) ||	\
+	 RHEL_RELEASE_CODE - 0 == RHEL_RELEASE_VERSION(10, 0))
 			rc = bio_add_pc_page(q, bio, page, bytes, offset);
 #else
 			rc = bio_add_page(bio, page, bytes, offset);
@@ -8694,7 +8807,7 @@ static struct request *__blk_map_kern_sg(struct request_queue *q,
 		}
 	}
 
-	if (hbio == NULL) {
+	if (!hbio) {
 		rq = ERR_PTR(-EINVAL);
 		goto out_free_bios;
 	}
@@ -8724,7 +8837,7 @@ out:
 	return rq;
 
 out_free_bios:
-	while (hbio != NULL) {
+	while (hbio) {
 		bio = hbio;
 		hbio = hbio->bi_next;
 		scst_free_bio(bio);
@@ -8744,7 +8857,7 @@ out_free_bios:
  *    buffer will be used.
  */
 static struct request *blk_map_kern_sg(struct request_queue *q,
-		struct scatterlist *sgl, int nents, gfp_t gfp, bool reading)
+				       struct scatterlist *sgl, int nents, gfp_t gfp, bool reading)
 {
 	struct request *rq;
 
@@ -8764,7 +8877,7 @@ static struct request *blk_map_kern_sg(struct request_queue *q,
 
 		bw = blk_copy_kern_sg(q, sgl, nents, gfp, reading);
 		if (IS_ERR(bw)) {
-			rq = ERR_PTR(PTR_ERR(bw));
+			rq = ERR_CAST(bw);
 			goto out;
 		}
 
@@ -8785,9 +8898,9 @@ out:
  * one dst_sg element, it must be either last in the chain, or
  * copy_len == dst_sg->length.
  */
-static int sg_copy_elem(struct scatterlist **pdst_sg, size_t *pdst_len,
-			size_t *pdst_offs, struct scatterlist *src_sg,
-			size_t copy_len)
+SCST_KUNIT_VISIBLE
+int sg_copy_elem(struct scatterlist **pdst_sg, size_t *pdst_len,
+		 size_t *pdst_offs, struct scatterlist *src_sg, size_t copy_len)
 {
 	int res = 0;
 	struct scatterlist *dst_sg;
@@ -8804,23 +8917,23 @@ static int sg_copy_elem(struct scatterlist **pdst_sg, size_t *pdst_len,
 	src_offs = src_sg->offset;
 
 	do {
-		void *saddr, *daddr;
+		u8 *saddr, *daddr;
 		size_t n;
 
-		saddr = kmap_atomic(src_page + (src_offs >> PAGE_SHIFT)) +
-			(src_offs & ~PAGE_MASK);
-		daddr = kmap_atomic(dst_page + (dst_offs >> PAGE_SHIFT)) +
-			(dst_offs & ~PAGE_MASK);
+		saddr = kmap_local_page(src_page + (src_offs >> PAGE_SHIFT));
+		saddr += src_offs & ~PAGE_MASK;
+		daddr = kmap_local_page(dst_page + (dst_offs >> PAGE_SHIFT));
+		daddr += dst_offs & ~PAGE_MASK;
 
 		if (((src_offs & ~PAGE_MASK) == 0) &&
 		    ((dst_offs & ~PAGE_MASK) == 0) &&
-		    (src_len >= PAGE_SIZE) && (dst_len >= PAGE_SIZE) &&
-		    (copy_len >= PAGE_SIZE)) {
+		    src_len >= PAGE_SIZE && dst_len >= PAGE_SIZE &&
+		    copy_len >= PAGE_SIZE) {
 			copy_page(daddr, saddr);
 			n = PAGE_SIZE;
 		} else {
 			n = min_t(size_t, PAGE_SIZE - (dst_offs & ~PAGE_MASK),
-					  PAGE_SIZE - (src_offs & ~PAGE_MASK));
+				  PAGE_SIZE - (src_offs & ~PAGE_MASK));
 			n = min(n, src_len);
 			n = min(n, dst_len);
 			n = min_t(size_t, n, copy_len);
@@ -8829,8 +8942,9 @@ static int sg_copy_elem(struct scatterlist **pdst_sg, size_t *pdst_len,
 		dst_offs += n;
 		src_offs += n;
 
-		kunmap_atomic(saddr);
-		kunmap_atomic(daddr);
+		/* Local mappings must unwind in reverse order. */
+		kunmap_local(daddr);
+		kunmap_local(saddr);
 
 		res += n;
 		copy_len -= n;
@@ -8841,7 +8955,7 @@ static int sg_copy_elem(struct scatterlist **pdst_sg, size_t *pdst_len,
 		dst_len -= n;
 		if (dst_len == 0) {
 			dst_sg = sg_next_inline(dst_sg);
-			if (dst_sg == NULL)
+			if (!dst_sg)
 				goto out;
 			dst_page = sg_page(dst_sg);
 			dst_len = dst_sg->length;
@@ -8871,7 +8985,7 @@ out:
  *    NULL. Returns number of bytes copied.
  */
 static int sg_copy(struct scatterlist *dst_sg, struct scatterlist *src_sg,
-	    int nents_to_copy, size_t copy_len)
+		   int nents_to_copy, size_t copy_len)
 {
 	int res = 0;
 	size_t dst_len, dst_offs;
@@ -8890,7 +9004,7 @@ static int sg_copy(struct scatterlist *dst_sg, struct scatterlist *src_sg,
 				src_sg, copy_len);
 		copy_len -= copied;
 		res += copied;
-		if ((copy_len == 0) || (dst_sg == NULL))
+		if (copy_len == 0 || !dst_sg)
 			goto out;
 
 		nents_to_copy--;
@@ -8898,7 +9012,7 @@ static int sg_copy(struct scatterlist *dst_sg, struct scatterlist *src_sg,
 			goto out;
 
 		src_sg = sg_next_inline(src_sg);
-	} while (src_sg != NULL);
+	} while (src_sg);
 
 out:
 	return res;
@@ -8910,7 +9024,7 @@ out:
  */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 2))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 2))
 #define RQ_END_IO_RET void
 #else
 #define RQ_END_IO_RET enum rq_end_io_ret
@@ -8941,7 +9055,7 @@ static RQ_END_IO_RET scsi_end_async(struct request *req, blk_status_t error,
 #if LINUX_VERSION_CODE < KERNEL_VERSION(3, 17, 0)
 	lockdep_assert_held(req->q->queue_lock);
 #elif LINUX_VERSION_CODE < KERNEL_VERSION(4, 21, 0) &&	\
-	(!defined(RHEL_MAJOR) || RHEL_MAJOR -0 < 8)
+	(!defined(RHEL_MAJOR) || RHEL_MAJOR - 0 < 8)
 	if (!req->q->mq_ops)
 		lockdep_assert_held(req->q->queue_lock);
 #endif
@@ -8977,9 +9091,9 @@ static RQ_END_IO_RET scsi_end_async(struct request *req, blk_status_t error,
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 2))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 2))
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 21, 0) &&	\
-	(!defined(RHEL_MAJOR) || RHEL_MAJOR -0 < 8)
+	(!defined(RHEL_MAJOR) || RHEL_MAJOR - 0 < 8)
 	/* See also commit 92bc5a24844a ("block: remove __blk_put_request()") */
 	__blk_put_request(req->q, req);
 #else
@@ -8998,7 +9112,7 @@ static RQ_END_IO_RET scsi_end_async(struct request *req, blk_status_t error,
  * @done:	callback function when done
  */
 int scst_scsi_exec_async(struct scst_cmd *cmd, void *data,
-	void (*done)(void *data, char *sense, int result, int resid))
+			 void (*done)(void *data, char *sense, int result, int resid))
 {
 	int res = 0;
 	struct request_queue *q = cmd->dev->scsi_dev->request_queue;
@@ -9016,7 +9130,7 @@ int scst_scsi_exec_async(struct scst_cmd *cmd, void *data,
 	int cmd_len = cmd->cdb_len;
 
 	sioc = kmem_cache_zalloc(scsi_io_context_cache, gfp);
-	if (sioc == NULL) {
+	if (!sioc) {
 		res = -ENOMEM;
 		goto out;
 	}
@@ -9067,7 +9181,7 @@ int scst_scsi_exec_async(struct scst_cmd *cmd, void *data,
 	req->cmd_len = cmd_len;
 	if (req->cmd_len > MAX_COMMAND_SIZE) {
 		PRINT_ERROR("SCSI command length %d exceeds the limit %d",
-				req->cmd_len, MAX_COMMAND_SIZE);
+			    req->cmd_len, MAX_COMMAND_SIZE);
 		res = -EINVAL;
 #ifdef QUEUE_FLAG_BIDI
 		goto out_free_unmap;
@@ -9104,7 +9218,7 @@ int scst_scsi_exec_async(struct scst_cmd *cmd, void *data,
 	rq->cmd_flags |= REQ_FAILFAST_MASK;
 
 	blk_execute_rq_nowait(rq,
-		(cmd->queue_type == SCST_CMD_QUEUE_HEAD_OF_QUEUE));
+			      (cmd->queue_type == SCST_CMD_QUEUE_HEAD_OF_QUEUE));
 out:
 	return res;
 
@@ -9140,21 +9254,53 @@ out_free_sioc:
 }
 EXPORT_SYMBOL(scst_scsi_exec_async);
 
+/* Locate the first differing byte after memcmp() reported a mismatch. */
+static int scst_miscompare_offset(const void *source, const void *destination, int len)
+{
+	const u8 *s = source, *d = destination;
+	const int word_size = sizeof(unsigned long long);
+	int i, offset = 0;
+
+	if (IS_ALIGNED((unsigned long)source, word_size) &&
+	    IS_ALIGNED((unsigned long)destination, word_size) &&
+	    IS_ALIGNED(len, word_size)) {
+		const unsigned long long *sw = source, *dw = destination;
+
+		/* Skip equal words before inspecting bytes in the differing word. */
+		for (i = 0; i < len / word_size; i++) {
+			if (sw[i] != dw[i]) {
+				offset = i * word_size;
+				s += offset;
+				d += offset;
+				len = word_size;
+				goto bytes;
+			}
+		}
+		return -1;
+	}
+bytes:
+	for (i = 0; i < len; i++) {
+		if (s[i] != d[i])
+			return offset + i;
+	}
+	return -1;
+}
+
 /*
  * Can switch to the next dst_sg element, so, to cmp to strictly only
  * one dst_sg element, it must be either last in the chain, or
  * cmp_len == dst_sg->length.
  */
-static int sg_cmp_elem(struct scatterlist **pdst_sg, size_t *pdst_len,
-			size_t *pdst_offs, struct scatterlist *src_sg,
-			size_t cmp_len, int *miscompare_offs,
-			bool *cmp_res)
+SCST_KUNIT_VISIBLE
+int sg_cmp_elem(struct scatterlist **pdst_sg, size_t *pdst_len,
+		size_t *pdst_offs, struct scatterlist *src_sg, size_t cmp_len,
+		int *miscompare_offs, bool *cmp_res)
 {
 	int res = 0;
 	struct scatterlist *dst_sg;
 	size_t src_len, dst_len, src_offs, dst_offs;
 	struct page *src_page, *dst_page;
-	void *saddr, *daddr;
+	u8 *saddr, *daddr;
 
 	*cmp_res = true;
 
@@ -9171,19 +9317,19 @@ static int sg_cmp_elem(struct scatterlist **pdst_sg, size_t *pdst_len,
 		size_t n;
 		int rc;
 
-		saddr = kmap_atomic(src_page + (src_offs >> PAGE_SHIFT)) +
-			(src_offs & ~PAGE_MASK);
-		daddr = kmap_atomic(dst_page + (dst_offs >> PAGE_SHIFT)) +
-			(dst_offs & ~PAGE_MASK);
+		saddr = kmap_local_page(src_page + (src_offs >> PAGE_SHIFT));
+		saddr += src_offs & ~PAGE_MASK;
+		daddr = kmap_local_page(dst_page + (dst_offs >> PAGE_SHIFT));
+		daddr += dst_offs & ~PAGE_MASK;
 
 		if (((src_offs & ~PAGE_MASK) == 0) &&
 		    ((dst_offs & ~PAGE_MASK) == 0) &&
-		    (src_len >= PAGE_SIZE) && (dst_len >= PAGE_SIZE) &&
-		    (cmp_len >= PAGE_SIZE))
+		    src_len >= PAGE_SIZE && dst_len >= PAGE_SIZE &&
+		    cmp_len >= PAGE_SIZE) {
 			n = PAGE_SIZE;
-		else {
+		} else {
 			n = min_t(size_t, PAGE_SIZE - (dst_offs & ~PAGE_MASK),
-					  PAGE_SIZE - (src_offs & ~PAGE_MASK));
+				  PAGE_SIZE - (src_offs & ~PAGE_MASK));
 			n = min(n, src_len);
 			n = min(n, dst_len);
 			n = min_t(size_t, n, cmp_len);
@@ -9194,50 +9340,8 @@ static int sg_cmp_elem(struct scatterlist **pdst_sg, size_t *pdst_len,
 		rc = memcmp(daddr, saddr, n);
 		if (rc != 0) {
 			*cmp_res = false;
-			if (miscompare_offs != NULL) {
-				int i, len = n;
-				unsigned long saddr_int = (unsigned long)saddr;
-				unsigned long daddr_int = (unsigned long)daddr;
-				int align_size = sizeof(unsigned long long);
-				int align_mask = align_size-1;
-
-				*miscompare_offs = -1;
-
-				if (((saddr_int & align_mask) == 0) &&
-				    ((daddr_int & align_mask) == 0) &&
-				    ((len & align_mask) == 0)) {
-					/* Fast path: both buffers and len aligned */
-					unsigned long long *s = saddr;
-					unsigned long long *d = daddr;
-
-					EXTRACHECKS_BUG_ON(len % align_size != 0);
-					len /= align_size;
-					for (i = 0; i < len; i++) {
-						if (s[i] != d[i]) {
-							uint8_t *s8 = (uint8_t *)&s[i];
-							uint8_t *d8 = (uint8_t *)&d[i];
-							int j;
-
-							for (j = 0; j < align_size; j++) {
-								if (s8[j] != d8[j]) {
-									*miscompare_offs = i * align_size + j;
-									break;
-								}
-							}
-							break;
-						}
-					}
-				} else {
-					uint8_t *s = saddr;
-					uint8_t *d = daddr;
-
-					for (i = 0; i < len; i++) {
-						if (s[i] != d[i]) {
-							*miscompare_offs = i;
-							break;
-						}
-					}
-				}
+			if (miscompare_offs) {
+				*miscompare_offs = scst_miscompare_offset(saddr, daddr, n);
 				EXTRACHECKS_BUG_ON(*miscompare_offs == -1);
 			}
 			goto out_unmap;
@@ -9246,8 +9350,9 @@ static int sg_cmp_elem(struct scatterlist **pdst_sg, size_t *pdst_len,
 		dst_offs += n;
 		src_offs += n;
 
-		kunmap_atomic(saddr);
-		kunmap_atomic(daddr);
+		/* Local mappings must unwind in reverse order. */
+		kunmap_local(daddr);
+		kunmap_local(saddr);
 
 		res += n;
 		cmp_len -= n;
@@ -9258,7 +9363,7 @@ static int sg_cmp_elem(struct scatterlist **pdst_sg, size_t *pdst_len,
 		dst_len -= n;
 		if (dst_len == 0) {
 			dst_sg = sg_next_inline(dst_sg);
-			if (dst_sg == NULL)
+			if (!dst_sg)
 				goto out;
 			dst_page = sg_page(dst_sg);
 			dst_len = dst_sg->length;
@@ -9273,8 +9378,8 @@ out:
 	return res;
 
 out_unmap:
-	kunmap_atomic(saddr);
-	kunmap_atomic(daddr);
+	kunmap_local(daddr);
+	kunmap_local(saddr);
 	goto out;
 }
 
@@ -9295,7 +9400,7 @@ out_unmap:
  * the same data in min(sg1_size, sg2_size) size will match!
  */
 static bool sg_cmp(struct scatterlist *dst_sg, struct scatterlist *src_sg,
-	    int nents_to_cmp, size_t cmp_len, int *miscompare_offs)
+		   int nents_to_cmp, size_t cmp_len, int *miscompare_offs)
 {
 	bool res = true;
 	size_t dst_len, dst_offs;
@@ -9304,7 +9409,7 @@ static bool sg_cmp(struct scatterlist *dst_sg, struct scatterlist *src_sg,
 	TRACE_ENTRY();
 
 	TRACE_DBG("dst_sg %p, src_sg %p, nents_to_cmp %d, cmp_len %zd",
-		dst_sg, src_sg, nents_to_cmp, cmp_len);
+		  dst_sg, src_sg, nents_to_cmp, cmp_len);
 
 	if (cmp_len == 0)
 		cmp_len = 0x7FFFFFFF; /* cmp all */
@@ -9318,25 +9423,24 @@ static bool sg_cmp(struct scatterlist *dst_sg, struct scatterlist *src_sg,
 	do {
 		int compared;
 
-		TRACE_DBG("dst_sg %p, dst_len %zd, dst_offs %zd, src_sg %p, "
-			"nents_to_cmp %d, cmp_len %zd, compared_all %d",
-			dst_sg, dst_len, dst_offs, src_sg, nents_to_cmp,
+		TRACE_DBG("dst_sg %p, dst_len %zd, dst_offs %zd, src_sg %p, nents_to_cmp %d, cmp_len %zd, compared_all %d",
+			  dst_sg, dst_len, dst_offs, src_sg, nents_to_cmp,
 			cmp_len, compared_all);
 
 		compared = sg_cmp_elem(&dst_sg, &dst_len, &dst_offs,
-				src_sg, cmp_len, miscompare_offs,
+				       src_sg, cmp_len, miscompare_offs,
 				&res);
 		if (!res) {
-			if (miscompare_offs != NULL) {
+			if (miscompare_offs) {
 				*miscompare_offs += compared_all;
 				TRACE_DBG("miscompare_offs %d",
-					*miscompare_offs);
+					  *miscompare_offs);
 			}
 			goto out;
 		}
 		cmp_len -= compared;
 		compared_all += compared;
-		if ((cmp_len == 0) || (dst_sg == NULL))
+		if (cmp_len == 0 || !dst_sg)
 			goto out;
 
 		nents_to_cmp--;
@@ -9344,7 +9448,7 @@ static bool sg_cmp(struct scatterlist *dst_sg, struct scatterlist *src_sg,
 			goto out;
 
 		src_sg = sg_next_inline(src_sg);
-	} while (src_sg != NULL);
+	} while (src_sg);
 
 out:
 	TRACE_EXIT_RES(res);
@@ -9392,12 +9496,11 @@ void scst_copy_sg(struct scst_cmd *cmd, enum scst_sg_copy_dir copy_dir)
 		to_copy_dif = scst_cmd_get_bufflen_dif(cmd);
 	}
 
-	TRACE_MEM("cmd %p, copy_dir %d, src_sg %p, dst_sg %p, to_copy %lld, "
-		"src_sg_dif %p, dst_sg_dif %p, to_copy_dif %lld",
-		cmd, copy_dir, src_sg, dst_sg, (long long)to_copy,
+	TRACE_MEM("cmd %p, copy_dir %d, src_sg %p, dst_sg %p, to_copy %lld, src_sg_dif %p, dst_sg_dif %p, to_copy_dif %lld",
+		  cmd, copy_dir, src_sg, dst_sg, (long long)to_copy,
 		src_sg_dif, dst_sg_dif, (long long)to_copy_dif);
 
-	if (unlikely(src_sg == NULL) || unlikely(dst_sg == NULL) ||
+	if (unlikely(!src_sg) || unlikely(!dst_sg) ||
 	    unlikely(to_copy == 0)) {
 		/*
 		 * It can happened, e.g., with scst_user for cmd with delay
@@ -9408,14 +9511,13 @@ void scst_copy_sg(struct scst_cmd *cmd, enum scst_sg_copy_dir copy_dir)
 
 	sg_copy(dst_sg, src_sg, 0, to_copy);
 
-	if ((src_sg_dif == NULL) || (dst_sg_dif == NULL) || (to_copy_dif == 0))
+	if (!src_sg_dif || !dst_sg_dif || to_copy_dif == 0)
 		goto out;
 
 	sg_copy(dst_sg_dif, src_sg_dif, 0, to_copy_dif);
 
 out:
 	TRACE_EXIT();
-	return;
 }
 EXPORT_SYMBOL_GPL(scst_copy_sg);
 
@@ -9429,7 +9531,7 @@ EXPORT_SYMBOL_GPL(scst_copy_sg);
  * and copies the buffer there. Returns length of the buffer or negative
  * error code otherwise.
  */
-int scst_get_buf_full(struct scst_cmd *cmd, uint8_t **buf, bool always_copy)
+int scst_get_buf_full(struct scst_cmd *cmd, u8 **buf, bool always_copy)
 {
 	int res = 0;
 
@@ -9439,7 +9541,7 @@ int scst_get_buf_full(struct scst_cmd *cmd, uint8_t **buf, bool always_copy)
 
 	if (scst_get_buf_count(cmd) > 1) {
 		int len;
-		uint8_t *tmp_buf;
+		u8 *tmp_buf;
 		int full_size;
 
 		full_size = 0;
@@ -9456,9 +9558,9 @@ int scst_get_buf_full(struct scst_cmd *cmd, uint8_t **buf, bool always_copy)
 #else
 		*buf = vmalloc(full_size);
 #endif
-		if (*buf == NULL) {
-			TRACE(TRACE_OUT_OF_MEM, "vmalloc() failed for opcode "
-				"%s", scst_get_opcode_name(cmd));
+		if (!*buf) {
+			TRACE(TRACE_OUT_OF_MEM, "vmalloc() failed for opcode %s",
+			      scst_get_opcode_name(cmd));
 			res = -ENOMEM;
 			goto out;
 		}
@@ -9466,7 +9568,7 @@ int scst_get_buf_full(struct scst_cmd *cmd, uint8_t **buf, bool always_copy)
 
 		if (scst_cmd_get_data_direction(cmd) == SCST_DATA_WRITE ||
 		    always_copy) {
-			uint8_t *buf_ptr;
+			u8 *buf_ptr;
 
 			buf_ptr = *buf;
 
@@ -9480,8 +9582,9 @@ int scst_get_buf_full(struct scst_cmd *cmd, uint8_t **buf, bool always_copy)
 			}
 		}
 		res = full_size;
-	} else
+	} else {
 		res = scst_get_buf_first(cmd, buf);
+	}
 
 out:
 	TRACE_EXIT_RES(res);
@@ -9497,7 +9600,7 @@ EXPORT_SYMBOL(scst_get_buf_full);
  * Does the same as scst_get_buf_full(), but in case of error
  * additionally sets in cmd status code and sense.
  */
-int scst_get_buf_full_sense(struct scst_cmd *cmd, uint8_t **buf)
+int scst_get_buf_full_sense(struct scst_cmd *cmd, u8 **buf)
 {
 	int res = 0;
 
@@ -9510,7 +9613,7 @@ int scst_get_buf_full_sense(struct scst_cmd *cmd, uint8_t **buf)
 			scst_set_busy(cmd);
 		else
 			scst_set_cmd_error(cmd,
-				SCST_LOAD_SENSE(scst_sense_internal_failure));
+					   SCST_LOAD_SENSE(scst_sense_internal_failure));
 		goto out;
 	}
 
@@ -9528,17 +9631,17 @@ EXPORT_SYMBOL(scst_get_buf_full_sense);
  * Reverse operation for scst_get_buf_full()/scst_get_buf_full_sense().
  * If the buffer was vmalloced(), it vfree() the buffer.
  */
-void scst_put_buf_full(struct scst_cmd *cmd, uint8_t *buf)
+void scst_put_buf_full(struct scst_cmd *cmd, u8 *buf)
 {
 	TRACE_ENTRY();
 
-	if (buf == NULL)
+	if (!buf)
 		goto out;
 
 	if (cmd->sg_buff_vmallocated) {
 		if (scst_cmd_get_data_direction(cmd) == SCST_DATA_READ) {
 			int len;
-			uint8_t *tmp_buf, *buf_p;
+			u8 *tmp_buf, *buf_p;
 
 			buf_p = buf;
 
@@ -9550,18 +9653,17 @@ void scst_put_buf_full(struct scst_cmd *cmd, uint8_t *buf)
 				scst_put_buf(cmd, tmp_buf);
 				len = scst_get_buf_next(cmd, &tmp_buf);
 			}
-
 		}
 
 		cmd->sg_buff_vmallocated = 0;
 
 		vfree(buf);
-	} else
+	} else {
 		scst_put_buf(cmd, buf);
+	}
 
 out:
 	TRACE_EXIT();
-	return;
 }
 EXPORT_SYMBOL(scst_put_buf_full);
 
@@ -9582,9 +9684,9 @@ static int scst_verify_dif_type1(struct scst_cmd *cmd)
 	enum scst_dif_actions checks = scst_get_dif_checks(cmd->cmd_dif_actions);
 	int len, tags_len = 0, tag_size = 1 << SCST_DIF_TAG_SHIFT;
 	struct scatterlist *tags_sg = NULL;
-	uint8_t *buf, *tags_buf = NULL;
+	u8 *buf, *tags_buf = NULL;
 	const struct t10_pi_tuple *t = NULL; /* to silence compiler warning */
-	uint64_t lba = cmd->lba;
+	u64 lba = cmd->lba;
 	int block_size = dev->block_size, block_shift = dev->block_shift;
 	__be16 (*crc_fn)(const void *buffer, unsigned int len);
 
@@ -9609,35 +9711,37 @@ static int scst_verify_dif_type1(struct scst_cmd *cmd)
 	len = scst_get_buf_first(cmd, &buf);
 	while (len > 0) {
 		int i;
-		uint8_t *cur_buf = buf;
+		u8 *cur_buf = buf;
 
 		for (i = 0; i < (len >> block_shift); i++) {
-			if (tags_buf == NULL) {
+			if (!tags_buf) {
 				tags_buf = scst_get_dif_buf(cmd, &tags_sg, &tags_len);
 				EXTRACHECKS_BUG_ON(tags_len <= 0);
 				TRACE_DBG("tags_buf %p", tags_buf);
 				TRACE_BUFF_FLAG(TRACE_DEBUG, "Tags to verify",
-					tags_buf, tags_len);
+						tags_buf, tags_len);
 				t = (struct t10_pi_tuple *)tags_buf;
 			}
 
 			if (t->app_tag == SCST_DIF_NO_CHECK_ALL_APP_TAG) {
 				TRACE_DBG("Skipping tag %lld (cmd %p)",
-					(long long)lba, cmd);
+					  (long long)lba, cmd);
 				goto next;
 			}
 
 			if (checks & SCST_DIF_CHECK_APP_TAG) {
 				if (t->app_tag != dev->dev_dif_static_app_tag) {
-					PRINT_WARNING("APP TAG check failed, "
-						"expected 0x%x, seeing "
-						"0x%x (cmd %p (op %s), lba %lld, "
-						"dev %s)", dev->dev_dif_static_app_tag,
+					PRINT_WARNING("APP TAG check failed, expected 0x%x, seeing 0x%x (cmd %p (op %s), lba %lld, dev %s)",
+						      dev->dev_dif_static_app_tag,
 						t->app_tag, cmd, scst_get_opcode_name(cmd),
 						(long long)lba, dev->virt_name);
 					scst_dif_acc_app_check_failed_scst(cmd);
 					scst_set_cmd_error(cmd,
-						SCST_LOAD_SENSE(scst_logical_block_app_tag_check_failed));
+							   /*
+							    * checkpatch-suppress LONG_LINE ; Keep
+							    * the complete symbolic sense name.
+							    */
+							   SCST_LOAD_SENSE(scst_logical_block_app_tag_check_failed));
 					res = -EIO;
 					goto out_put;
 				}
@@ -9645,15 +9749,17 @@ static int scst_verify_dif_type1(struct scst_cmd *cmd)
 
 			if (checks & SCST_DIF_CHECK_REF_TAG) {
 				if (t->ref_tag != cpu_to_be32(lba & 0xFFFFFFFF)) {
-					PRINT_WARNING("REF TAG check failed, "
-						"expected 0x%x, seeing "
-						"0x%x (cmd %p (op %s), lba %lld, "
-						"dev %s)", cpu_to_be32(lba & 0xFFFFFFFF),
+					PRINT_WARNING("REF TAG check failed, expected 0x%x, seeing 0x%x (cmd %p (op %s), lba %lld, dev %s)",
+						      cpu_to_be32(lba & 0xFFFFFFFF),
 						t->ref_tag, cmd, scst_get_opcode_name(cmd),
 						(long long)lba, dev->virt_name);
 					scst_dif_acc_ref_check_failed_scst(cmd);
 					scst_set_cmd_error(cmd,
-						SCST_LOAD_SENSE(scst_logical_block_ref_tag_check_failed));
+							   /*
+							    * checkpatch-suppress LONG_LINE ; Keep
+							    * the complete symbolic sense name.
+							    */
+							   SCST_LOAD_SENSE(scst_logical_block_ref_tag_check_failed));
 					res = -EIO;
 					goto out_put;
 				}
@@ -9665,15 +9771,17 @@ static int scst_verify_dif_type1(struct scst_cmd *cmd)
 				__be16 crc = crc_fn(cur_buf, block_size);
 
 				if (t->guard_tag != crc) {
-					PRINT_WARNING("GUARD TAG check failed, "
-						"expected 0x%x, seeing 0x%x "
-						"(cmd %p (op %s), lba %lld, "
-						"dev %s)", crc, t->guard_tag, cmd,
+					PRINT_WARNING("GUARD TAG check failed, expected 0x%x, seeing 0x%x (cmd %p (op %s), lba %lld, dev %s)",
+						      crc, t->guard_tag, cmd,
 						scst_get_opcode_name(cmd), (long long)lba,
 						dev->virt_name);
 					scst_dif_acc_guard_check_failed_scst(cmd);
 					scst_set_cmd_error(cmd,
-						SCST_LOAD_SENSE(scst_logical_block_guard_check_failed));
+							   /*
+							    * checkpatch-suppress LONG_LINE ; Keep
+							    * the complete symbolic sense name.
+							    */
+							   SCST_LOAD_SENSE(scst_logical_block_guard_check_failed));
 					res = -EIO;
 					goto out_put;
 				}
@@ -9695,7 +9803,7 @@ next:
 		len = scst_get_buf_next(cmd, &buf);
 	}
 
-	EXTRACHECKS_BUG_ON(tags_buf != NULL);
+	EXTRACHECKS_BUG_ON(tags_buf);
 
 out:
 	TRACE_EXIT_RES(res);
@@ -9714,13 +9822,13 @@ static void scst_check_fail_ref_tag(struct scst_cmd *cmd)
 
 	if (((cmd->dev->dev_dif_mode & SCST_DIF_MODE_TGT) == 0) &&
 	    (checks & SCST_DIF_CHECK_REF_TAG)) {
-		TRACE(TRACE_SCSI|TRACE_MINOR, "No tgt dif_mode, failing "
-			"cmd %p with ref tag check failed", cmd);
+		TRACE(TRACE_SCSI | TRACE_MINOR,
+		      "No tgt dif_mode, failing cmd %p with ref tag check failed",
+		      cmd);
 		scst_dif_acc_ref_check_failed_scst(cmd);
 		scst_set_cmd_error(cmd,
-			SCST_LOAD_SENSE(scst_logical_block_ref_tag_check_failed));
+				   SCST_LOAD_SENSE(scst_logical_block_ref_tag_check_failed));
 	}
-	return;
 }
 
 static void scst_check_fail_guard_tag(struct scst_cmd *cmd)
@@ -9729,25 +9837,25 @@ static void scst_check_fail_guard_tag(struct scst_cmd *cmd)
 
 	if (((cmd->dev->dev_dif_mode & SCST_DIF_MODE_TGT) == 0) &&
 	    (checks & SCST_DIF_CHECK_GUARD_TAG)) {
-		TRACE(TRACE_SCSI|TRACE_MINOR, "No tgt dif_mode, failing "
-			"cmd %p with guard tag check failed", cmd);
+		TRACE(TRACE_SCSI | TRACE_MINOR,
+		      "No tgt dif_mode, failing cmd %p with guard tag check failed",
+		      cmd);
 		scst_dif_acc_guard_check_failed_scst(cmd);
 		scst_set_cmd_error(cmd,
-			SCST_LOAD_SENSE(scst_logical_block_guard_check_failed));
+				   SCST_LOAD_SENSE(scst_logical_block_guard_check_failed));
 	}
-	return;
 }
 #endif
 
 static int scst_generate_dif_type1(struct scst_cmd *cmd)
 {
 	int res = 0;
-	struct scst_device *dev = cmd->dev;
+	const struct scst_device *dev = cmd->dev;
 	int len, tags_len = 0, tag_size = 1 << SCST_DIF_TAG_SHIFT;
 	struct scatterlist *tags_sg = NULL;
-	uint8_t *buf, *tags_buf = NULL;
+	u8 *buf, *tags_buf = NULL;
 	struct t10_pi_tuple *t = NULL; /* to silence compiler warning */
-	uint64_t lba = cmd->lba;
+	u64 lba = cmd->lba;
 	int block_size = dev->block_size, block_shift = dev->block_shift;
 	__be16 (*crc_fn)(const void *buffer, unsigned int len);
 
@@ -9770,17 +9878,17 @@ static int scst_generate_dif_type1(struct scst_cmd *cmd)
 	len = scst_get_buf_first(cmd, &buf);
 	while (len > 0) {
 		int i;
-		uint8_t *cur_buf = buf;
+		u8 *cur_buf = buf;
 
 		TRACE_DBG("len %d", len);
 
 		for (i = 0; i < (len >> block_shift); i++) {
 			TRACE_DBG("lba %lld, tags_len %d", (long long)lba, tags_len);
 
-			if (tags_buf == NULL) {
+			if (!tags_buf) {
 				tags_buf = scst_get_dif_buf(cmd, &tags_sg, &tags_len);
 				TRACE_DBG("tags_sg %p, tags_buf %p, tags_len %d",
-					tags_sg, tags_buf, tags_len);
+					  tags_sg, tags_buf, tags_len);
 				EXTRACHECKS_BUG_ON(tags_len <= 0);
 				t = (struct t10_pi_tuple *)tags_buf;
 			}
@@ -9796,17 +9904,15 @@ static int scst_generate_dif_type1(struct scst_cmd *cmd)
 			case 1:
 				if (lba == cmd->lba) {
 					if (cmd->cdb[1] & 0x80) {
-						TRACE(TRACE_SCSI|TRACE_MINOR,
-							"Corrupting ref tag at lba "
-							"%lld (case %d, cmd %p)",
+						TRACE(TRACE_SCSI | TRACE_MINOR,
+						      "Corrupting ref tag at lba %lld (case %d, cmd %p)",
 							(long long)lba,
 							cmd->cmd_corrupt_dif_tag, cmd);
 						t->ref_tag = cpu_to_be32(0xebfeedad);
 						scst_check_fail_ref_tag(cmd);
 					} else {
-						TRACE(TRACE_SCSI|TRACE_MINOR,
-							"Corrupting guard tag at lba "
-							"%lld (case %d, cmd %p)",
+						TRACE(TRACE_SCSI | TRACE_MINOR,
+						      "Corrupting guard tag at lba %lld (case %d, cmd %p)",
 							(long long)lba,
 							cmd->cmd_corrupt_dif_tag, cmd);
 						t->guard_tag = cpu_to_be16(0xebed);
@@ -9817,17 +9923,15 @@ static int scst_generate_dif_type1(struct scst_cmd *cmd)
 			case 2:
 				if (lba == (cmd->lba + 1)) {
 					if (cmd->cdb[1] & 0x80) {
-						TRACE(TRACE_SCSI|TRACE_MINOR,
-							"Corrupting ref tag at lba "
-							"%lld (case %d, cmd %p)",
+						TRACE(TRACE_SCSI | TRACE_MINOR,
+						      "Corrupting ref tag at lba %lld (case %d, cmd %p)",
 							(long long)lba,
 							cmd->cmd_corrupt_dif_tag, cmd);
 						t->ref_tag = cpu_to_be32(0xebfeedad);
 						scst_check_fail_ref_tag(cmd);
 					} else {
-						TRACE(TRACE_SCSI|TRACE_MINOR,
-							"Corrupting guard tag at lba "
-							"%lld (case %d, cmd %p)",
+						TRACE(TRACE_SCSI | TRACE_MINOR,
+						      "Corrupting guard tag at lba %lld (case %d, cmd %p)",
 							(long long)lba,
 							cmd->cmd_corrupt_dif_tag, cmd);
 						t->guard_tag = cpu_to_be16(0xebed);
@@ -9838,17 +9942,15 @@ static int scst_generate_dif_type1(struct scst_cmd *cmd)
 			case 3:
 				if (lba == (cmd->lba + 2)) {
 					if (cmd->cdb[1] & 0x80) {
-						TRACE(TRACE_SCSI|TRACE_MINOR,
-							"Corrupting ref tag at lba "
-							"%lld (case %d, cmd %p)",
+						TRACE(TRACE_SCSI | TRACE_MINOR,
+						      "Corrupting ref tag at lba %lld (case %d, cmd %p)",
 							(long long)lba,
 							cmd->cmd_corrupt_dif_tag, cmd);
 						t->ref_tag = cpu_to_be32(0xebfeedad);
 						scst_check_fail_ref_tag(cmd);
 					} else {
-						TRACE(TRACE_SCSI|TRACE_MINOR,
-							"Corrupting guard tag at lba "
-							"%lld (case %d, cmd %p)",
+						TRACE(TRACE_SCSI | TRACE_MINOR,
+						      "Corrupting guard tag at lba %lld (case %d, cmd %p)",
 							(long long)lba,
 							cmd->cmd_corrupt_dif_tag, cmd);
 						t->guard_tag = cpu_to_be16(0xebed);
@@ -9857,19 +9959,18 @@ static int scst_generate_dif_type1(struct scst_cmd *cmd)
 				}
 				break;
 			case 4:
-				if (lba == (cmd->lba + ((cmd->data_len >> dev->block_shift) >> 1))) {
+				if (lba == (cmd->lba +
+					    ((cmd->data_len >> dev->block_shift) >> 1))) {
 					if (cmd->cdb[1] & 0x80) {
-						TRACE(TRACE_SCSI|TRACE_MINOR,
-							"Corrupting ref tag at lba "
-							"%lld (case %d, cmd %p)",
+						TRACE(TRACE_SCSI | TRACE_MINOR,
+						      "Corrupting ref tag at lba %lld (case %d, cmd %p)",
 							(long long)lba,
 							cmd->cmd_corrupt_dif_tag, cmd);
 						t->ref_tag = cpu_to_be32(0xebfeedad);
 						scst_check_fail_ref_tag(cmd);
 					} else {
-						TRACE(TRACE_SCSI|TRACE_MINOR,
-							"Corrupting guard tag at lba "
-							"%lld (case %d, cmd %p)",
+						TRACE(TRACE_SCSI | TRACE_MINOR,
+						      "Corrupting guard tag at lba %lld (case %d, cmd %p)",
 							(long long)lba,
 							cmd->cmd_corrupt_dif_tag, cmd);
 						t->guard_tag = cpu_to_be16(0xebed);
@@ -9880,17 +9981,15 @@ static int scst_generate_dif_type1(struct scst_cmd *cmd)
 			case 5:
 				if (lba == (cmd->lba + ((cmd->data_len >> dev->block_shift) - 3))) {
 					if (cmd->cdb[1] & 0x80) {
-						TRACE(TRACE_SCSI|TRACE_MINOR,
-							"Corrupting ref tag at lba "
-							"%lld (case %d, cmd %p)",
+						TRACE(TRACE_SCSI | TRACE_MINOR,
+						      "Corrupting ref tag at lba %lld (case %d, cmd %p)",
 							(long long)lba,
 							cmd->cmd_corrupt_dif_tag, cmd);
 						t->ref_tag = cpu_to_be32(0xebfeedad);
 						scst_check_fail_ref_tag(cmd);
 					} else {
-						TRACE(TRACE_SCSI|TRACE_MINOR,
-							"Corrupting guard tag at lba "
-							"%lld (case %d, cmd %p)",
+						TRACE(TRACE_SCSI | TRACE_MINOR,
+						      "Corrupting guard tag at lba %lld (case %d, cmd %p)",
 							(long long)lba,
 							cmd->cmd_corrupt_dif_tag, cmd);
 						t->guard_tag = cpu_to_be16(0xebed);
@@ -9901,17 +10000,15 @@ static int scst_generate_dif_type1(struct scst_cmd *cmd)
 			case 6:
 				if (lba == (cmd->lba + ((cmd->data_len >> dev->block_shift) - 2))) {
 					if (cmd->cdb[1] & 0x80) {
-						TRACE(TRACE_SCSI|TRACE_MINOR,
-							"Corrupting ref tag at lba "
-							"%lld (case %d, cmd %p)",
+						TRACE(TRACE_SCSI | TRACE_MINOR,
+						      "Corrupting ref tag at lba %lld (case %d, cmd %p)",
 							(long long)lba,
 							cmd->cmd_corrupt_dif_tag, cmd);
 						t->ref_tag = cpu_to_be32(0xebfeedad);
 						scst_check_fail_ref_tag(cmd);
 					} else {
-						TRACE(TRACE_SCSI|TRACE_MINOR,
-							"Corrupting guard tag at lba "
-							"%lld (case %d, cmd %p)",
+						TRACE(TRACE_SCSI | TRACE_MINOR,
+						      "Corrupting guard tag at lba %lld (case %d, cmd %p)",
 							(long long)lba,
 							cmd->cmd_corrupt_dif_tag, cmd);
 						t->guard_tag = cpu_to_be16(0xebed);
@@ -9922,17 +10019,15 @@ static int scst_generate_dif_type1(struct scst_cmd *cmd)
 			case 7:
 				if (lba == (cmd->lba + ((cmd->data_len >> dev->block_shift) - 1))) {
 					if (cmd->cdb[1] & 0x80) {
-						TRACE(TRACE_SCSI|TRACE_MINOR,
-							"Corrupting ref tag at lba "
-							"%lld (case %d, cmd %p)",
+						TRACE(TRACE_SCSI | TRACE_MINOR,
+						      "Corrupting ref tag at lba %lld (case %d, cmd %p)",
 							(long long)lba,
 							cmd->cmd_corrupt_dif_tag, cmd);
 						t->ref_tag = cpu_to_be32(0xebfeedad);
 						scst_check_fail_ref_tag(cmd);
 					} else {
-						TRACE(TRACE_SCSI|TRACE_MINOR,
-							"Corrupting guard tag at lba "
-							"%lld (case %d, cmd %p)",
+						TRACE(TRACE_SCSI | TRACE_MINOR,
+						      "Corrupting guard tag at lba %lld (case %d, cmd %p)",
 							(long long)lba,
 							cmd->cmd_corrupt_dif_tag, cmd);
 						t->guard_tag = cpu_to_be16(0xebed);
@@ -9957,19 +10052,19 @@ static int scst_generate_dif_type1(struct scst_cmd *cmd)
 		len = scst_get_buf_next(cmd, &buf);
 	}
 
-	EXTRACHECKS_BUG_ON(tags_buf != NULL);
+	EXTRACHECKS_BUG_ON(tags_buf);
 
 	TRACE_EXIT_RES(res);
 	return res;
 }
 
 static int scst_do_dif(struct scst_cmd *cmd,
-	int (*generate_fn)(struct scst_cmd *cmd),
+		       int (*generate_fn)(struct scst_cmd *cmd),
 	int (*verify_fn)(struct scst_cmd *cmd))
 {
 	int res;
-	enum scst_dif_actions action = scst_get_dif_action(
-			scst_get_scst_dif_actions(cmd->cmd_dif_actions));
+	enum scst_dif_actions action =
+		scst_get_dif_action(scst_get_scst_dif_actions(cmd->cmd_dif_actions));
 
 	TRACE_ENTRY();
 
@@ -10036,12 +10131,12 @@ static int scst_verify_dif_type2(struct scst_cmd *cmd)
 	enum scst_dif_actions checks = scst_get_dif_checks(cmd->cmd_dif_actions);
 	int len, tags_len = 0, tag_size = 1 << SCST_DIF_TAG_SHIFT;
 	struct scatterlist *tags_sg = NULL;
-	uint8_t *buf, *tags_buf = NULL;
+	u8 *buf, *tags_buf = NULL;
 	const struct t10_pi_tuple *t = NULL; /* to silence compiler warning */
-	uint64_t lba = cmd->lba;
+	u64 lba = cmd->lba;
 	int block_size = dev->block_size, block_shift = dev->block_shift;
 	__be16 (*crc_fn)(const void *buffer, unsigned int len);
-	uint32_t ref_tag = scst_cmd_get_dif_exp_ref_tag(cmd);
+	u32 ref_tag = scst_cmd_get_dif_exp_ref_tag(cmd);
 	/* Let's keep both in BE */
 	__be16 app_tag_mask = cpu_to_be16(scst_cmd_get_dif_app_tag_mask(cmd));
 	__be16 app_tag_masked = cpu_to_be16(scst_cmd_get_dif_exp_app_tag(cmd)) & app_tag_mask;
@@ -10067,10 +10162,10 @@ static int scst_verify_dif_type2(struct scst_cmd *cmd)
 	len = scst_get_buf_first(cmd, &buf);
 	while (len > 0) {
 		int i;
-		uint8_t *cur_buf = buf;
+		u8 *cur_buf = buf;
 
 		for (i = 0; i < (len >> block_shift); i++) {
-			if (tags_buf == NULL) {
+			if (!tags_buf) {
 				tags_buf = scst_get_dif_buf(cmd, &tags_sg, &tags_len);
 				EXTRACHECKS_BUG_ON(tags_len <= 0);
 				t = (struct t10_pi_tuple *)tags_buf;
@@ -10083,14 +10178,16 @@ static int scst_verify_dif_type2(struct scst_cmd *cmd)
 
 			if (checks & SCST_DIF_CHECK_APP_TAG) {
 				if ((t->app_tag & app_tag_mask) != app_tag_masked) {
-					PRINT_WARNING("APP TAG check failed, "
-						"expected 0x%x, seeing "
-						"0x%x (cmd %p (op %s), dev %s)",
-						app_tag_masked, t->app_tag & app_tag_mask,
+					PRINT_WARNING("APP TAG check failed, expected 0x%x, seeing 0x%x (cmd %p (op %s), dev %s)",
+						      app_tag_masked, t->app_tag & app_tag_mask,
 						cmd, scst_get_opcode_name(cmd), dev->virt_name);
 					scst_dif_acc_app_check_failed_scst(cmd);
 					scst_set_cmd_error(cmd,
-						SCST_LOAD_SENSE(scst_logical_block_app_tag_check_failed));
+							   /*
+							    * checkpatch-suppress LONG_LINE ; Keep
+							    * the complete symbolic sense name.
+							    */
+							   SCST_LOAD_SENSE(scst_logical_block_app_tag_check_failed));
 					res = -EIO;
 					goto out_put;
 				}
@@ -10098,15 +10195,17 @@ static int scst_verify_dif_type2(struct scst_cmd *cmd)
 
 			if (checks & SCST_DIF_CHECK_REF_TAG) {
 				if (t->ref_tag != cpu_to_be32(ref_tag)) {
-					PRINT_WARNING("REF TAG check failed, "
-						"expected 0x%x, seeing "
-						"0x%x (cmd %p (op %s), dev %s)",
-						cpu_to_be32(ref_tag),
+					PRINT_WARNING("REF TAG check failed, expected 0x%x, seeing 0x%x (cmd %p (op %s), dev %s)",
+						      cpu_to_be32(ref_tag),
 						t->ref_tag, cmd, scst_get_opcode_name(cmd),
 						dev->virt_name);
 					scst_dif_acc_ref_check_failed_scst(cmd);
 					scst_set_cmd_error(cmd,
-						SCST_LOAD_SENSE(scst_logical_block_ref_tag_check_failed));
+							   /*
+							    * checkpatch-suppress LONG_LINE ; Keep
+							    * the complete symbolic sense name.
+							    */
+							   SCST_LOAD_SENSE(scst_logical_block_ref_tag_check_failed));
 					res = -EIO;
 					goto out_put;
 				}
@@ -10118,15 +10217,17 @@ static int scst_verify_dif_type2(struct scst_cmd *cmd)
 				__be16 crc = crc_fn(cur_buf, block_size);
 
 				if (t->guard_tag != crc) {
-					PRINT_WARNING("GUARD TAG check failed, "
-						"expected 0x%x, seeing 0x%x "
-						"(cmd %p (op %s), lba %lld, "
-						"dev %s)", crc, t->guard_tag, cmd,
+					PRINT_WARNING("GUARD TAG check failed, expected 0x%x, seeing 0x%x (cmd %p (op %s), lba %lld, dev %s)",
+						      crc, t->guard_tag, cmd,
 						scst_get_opcode_name(cmd), (long long)lba,
 						dev->virt_name);
 					scst_dif_acc_guard_check_failed_scst(cmd);
 					scst_set_cmd_error(cmd,
-						SCST_LOAD_SENSE(scst_logical_block_guard_check_failed));
+							   /*
+							    * checkpatch-suppress LONG_LINE ; Keep
+							    * the complete symbolic sense name.
+							    */
+							   SCST_LOAD_SENSE(scst_logical_block_guard_check_failed));
 					res = -EIO;
 					goto out_put;
 				}
@@ -10149,7 +10250,7 @@ next:
 		len = scst_get_buf_next(cmd, &buf);
 	}
 
-	EXTRACHECKS_BUG_ON(tags_buf != NULL);
+	EXTRACHECKS_BUG_ON(tags_buf);
 
 out:
 	TRACE_EXIT_RES(res);
@@ -10164,14 +10265,14 @@ out_put:
 static int scst_generate_dif_type2(struct scst_cmd *cmd)
 {
 	int res = 0;
-	struct scst_device *dev = cmd->dev;
+	const struct scst_device *dev = cmd->dev;
 	int len, tags_len = 0, tag_size = 1 << SCST_DIF_TAG_SHIFT;
 	struct scatterlist *tags_sg = NULL;
-	uint8_t *buf, *tags_buf = NULL;
+	u8 *buf, *tags_buf = NULL;
 	struct t10_pi_tuple *t = NULL; /* to silence compiler warning */
 	int block_size = dev->block_size, block_shift = dev->block_shift;
 	__be16 (*crc_fn)(const void *buffer, unsigned int len);
-	uint32_t ref_tag = scst_cmd_get_dif_exp_ref_tag(cmd);
+	u32 ref_tag = scst_cmd_get_dif_exp_ref_tag(cmd);
 	/* Let's keep both in BE */
 	__be16 app_tag_mask = cpu_to_be16(scst_cmd_get_dif_app_tag_mask(cmd));
 	__be16 app_tag_masked = cpu_to_be16(scst_cmd_get_dif_exp_app_tag(cmd)) & app_tag_mask;
@@ -10195,17 +10296,17 @@ static int scst_generate_dif_type2(struct scst_cmd *cmd)
 	len = scst_get_buf_first(cmd, &buf);
 	while (len > 0) {
 		int i;
-		uint8_t *cur_buf = buf;
+		u8 *cur_buf = buf;
 
 		TRACE_DBG("len %d", len);
 
 		for (i = 0; i < (len >> block_shift); i++) {
 			TRACE_DBG("tags_len %d", tags_len);
 
-			if (tags_buf == NULL) {
+			if (!tags_buf) {
 				tags_buf = scst_get_dif_buf(cmd, &tags_sg, &tags_len);
 				TRACE_DBG("tags_sg %p, tags_buf %p, tags_len %d",
-					tags_sg, tags_buf, tags_len);
+					  tags_sg, tags_buf, tags_len);
 				EXTRACHECKS_BUG_ON(tags_len <= 0);
 				t = (struct t10_pi_tuple *)tags_buf;
 			}
@@ -10229,7 +10330,7 @@ static int scst_generate_dif_type2(struct scst_cmd *cmd)
 		len = scst_get_buf_next(cmd, &buf);
 	}
 
-	EXTRACHECKS_BUG_ON(tags_buf != NULL);
+	EXTRACHECKS_BUG_ON(tags_buf);
 
 	TRACE_EXIT_RES(res);
 	return res;
@@ -10256,9 +10357,9 @@ static int scst_verify_dif_type3(struct scst_cmd *cmd)
 	enum scst_dif_actions checks = scst_get_dif_checks(cmd->cmd_dif_actions);
 	int len, tags_len = 0, tag_size = 1 << SCST_DIF_TAG_SHIFT;
 	struct scatterlist *tags_sg = NULL;
-	uint8_t *buf, *tags_buf = NULL;
+	u8 *buf, *tags_buf = NULL;
 	const struct t10_pi_tuple *t = NULL; /* to silence compiler warning */
-	uint64_t lba = cmd->lba;
+	u64 lba = cmd->lba;
 	int block_size = dev->block_size, block_shift = dev->block_shift;
 	__be16 (*crc_fn)(const void *buffer, unsigned int len);
 
@@ -10283,32 +10384,34 @@ static int scst_verify_dif_type3(struct scst_cmd *cmd)
 	len = scst_get_buf_first(cmd, &buf);
 	while (len > 0) {
 		int i;
-		uint8_t *cur_buf = buf;
+		u8 *cur_buf = buf;
 
 		for (i = 0; i < (len >> block_shift); i++) {
-			if (tags_buf == NULL) {
+			if (!tags_buf) {
 				tags_buf = scst_get_dif_buf(cmd, &tags_sg, &tags_len);
 				EXTRACHECKS_BUG_ON(tags_len <= 0);
 				t = (struct t10_pi_tuple *)tags_buf;
 			}
 
-			if ((t->app_tag == SCST_DIF_NO_CHECK_ALL_APP_TAG) &&
-			    (t->ref_tag == SCST_DIF_NO_CHECK_ALL_REF_TAG)) {
+			if (t->app_tag == SCST_DIF_NO_CHECK_ALL_APP_TAG &&
+			    t->ref_tag == SCST_DIF_NO_CHECK_ALL_REF_TAG) {
 				TRACE_DBG("Skipping tag (cmd %p)", cmd);
 				goto next;
 			}
 
 			if (checks & SCST_DIF_CHECK_APP_TAG) {
 				if (t->app_tag != dev->dev_dif_static_app_tag) {
-					PRINT_WARNING("APP TAG check failed, "
-						"expected 0x%x, seeing "
-						"0x%x (cmd %p (op %s), dev %s)",
-						dev->dev_dif_static_app_tag,
+					PRINT_WARNING("APP TAG check failed, expected 0x%x, seeing 0x%x (cmd %p (op %s), dev %s)",
+						      dev->dev_dif_static_app_tag,
 						t->app_tag, cmd, scst_get_opcode_name(cmd),
 						dev->virt_name);
 					scst_dif_acc_app_check_failed_scst(cmd);
 					scst_set_cmd_error(cmd,
-						SCST_LOAD_SENSE(scst_logical_block_app_tag_check_failed));
+							   /*
+							    * checkpatch-suppress LONG_LINE ; Keep
+							    * the complete symbolic sense name.
+							    */
+							   SCST_LOAD_SENSE(scst_logical_block_app_tag_check_failed));
 					res = -EIO;
 					goto out_put;
 				}
@@ -10316,15 +10419,17 @@ static int scst_verify_dif_type3(struct scst_cmd *cmd)
 
 			if (checks & SCST_DIF_CHECK_REF_TAG) {
 				if (t->ref_tag != dev->dev_dif_static_app_ref_tag) {
-					PRINT_WARNING("REF TAG check failed, "
-						"expected 0x%x, seeing "
-						"0x%x (cmd %p (op %s), dev %s)",
-						dev->dev_dif_static_app_ref_tag,
+					PRINT_WARNING("REF TAG check failed, expected 0x%x, seeing 0x%x (cmd %p (op %s), dev %s)",
+						      dev->dev_dif_static_app_ref_tag,
 						t->ref_tag, cmd, scst_get_opcode_name(cmd),
 						dev->virt_name);
 					scst_dif_acc_ref_check_failed_scst(cmd);
 					scst_set_cmd_error(cmd,
-						SCST_LOAD_SENSE(scst_logical_block_ref_tag_check_failed));
+							   /*
+							    * checkpatch-suppress LONG_LINE ; Keep
+							    * the complete symbolic sense name.
+							    */
+							   SCST_LOAD_SENSE(scst_logical_block_ref_tag_check_failed));
 					res = -EIO;
 					goto out_put;
 				}
@@ -10336,15 +10441,17 @@ static int scst_verify_dif_type3(struct scst_cmd *cmd)
 				__be16 crc = crc_fn(cur_buf, block_size);
 
 				if (t->guard_tag != crc) {
-					PRINT_WARNING("GUARD TAG check failed, "
-						"expected 0x%x, seeing 0x%x "
-						"(cmd %p (op %s), lba %lld, "
-						"dev %s)", crc, t->guard_tag, cmd,
+					PRINT_WARNING("GUARD TAG check failed, expected 0x%x, seeing 0x%x (cmd %p (op %s), lba %lld, dev %s)",
+						      crc, t->guard_tag, cmd,
 						scst_get_opcode_name(cmd), (long long)lba,
 						dev->virt_name);
 					scst_dif_acc_guard_check_failed_scst(cmd);
 					scst_set_cmd_error(cmd,
-						SCST_LOAD_SENSE(scst_logical_block_guard_check_failed));
+							   /*
+							    * checkpatch-suppress LONG_LINE ; Keep
+							    * the complete symbolic sense name.
+							    */
+							   SCST_LOAD_SENSE(scst_logical_block_guard_check_failed));
 					res = -EIO;
 					goto out_put;
 				}
@@ -10366,7 +10473,7 @@ next:
 		len = scst_get_buf_next(cmd, &buf);
 	}
 
-	EXTRACHECKS_BUG_ON(tags_buf != NULL);
+	EXTRACHECKS_BUG_ON(tags_buf);
 
 out:
 	TRACE_EXIT_RES(res);
@@ -10381,10 +10488,10 @@ out_put:
 static int scst_generate_dif_type3(struct scst_cmd *cmd)
 {
 	int res = 0;
-	struct scst_device *dev = cmd->dev;
+	const struct scst_device *dev = cmd->dev;
 	int len, tags_len = 0, tag_size = 1 << SCST_DIF_TAG_SHIFT;
 	struct scatterlist *tags_sg = NULL;
-	uint8_t *buf, *tags_buf = NULL;
+	u8 *buf, *tags_buf = NULL;
 	struct t10_pi_tuple *t = NULL; /* to silence compiler warning */
 	int block_size = dev->block_size, block_shift = dev->block_shift;
 	__be16 (*crc_fn)(const void *buffer, unsigned int len);
@@ -10408,17 +10515,17 @@ static int scst_generate_dif_type3(struct scst_cmd *cmd)
 	len = scst_get_buf_first(cmd, &buf);
 	while (len > 0) {
 		int i;
-		uint8_t *cur_buf = buf;
+		u8 *cur_buf = buf;
 
 		TRACE_DBG("len %d", len);
 
 		for (i = 0; i < (len >> block_shift); i++) {
 			TRACE_DBG("tags_len %d", tags_len);
 
-			if (tags_buf == NULL) {
+			if (!tags_buf) {
 				tags_buf = scst_get_dif_buf(cmd, &tags_sg, &tags_len);
 				TRACE_DBG("tags_sg %p, tags_buf %p, tags_len %d",
-					tags_sg, tags_buf, tags_len);
+					  tags_sg, tags_buf, tags_len);
 				EXTRACHECKS_BUG_ON(tags_len <= 0);
 				t = (struct t10_pi_tuple *)tags_buf;
 			}
@@ -10441,7 +10548,7 @@ static int scst_generate_dif_type3(struct scst_cmd *cmd)
 		len = scst_get_buf_next(cmd, &buf);
 	}
 
-	EXTRACHECKS_BUG_ON(tags_buf != NULL);
+	EXTRACHECKS_BUG_ON(tags_buf);
 
 	TRACE_EXIT_RES(res);
 	return res;
@@ -10492,7 +10599,6 @@ static void scst_init_dif_checks(struct scst_device *dev)
 		WARN_ON(1);
 		break;
 	}
-	return;
 }
 
 /*
@@ -10501,16 +10607,14 @@ static void scst_init_dif_checks(struct scst_device *dev)
  * Description:
  *    Sets static app tag for both APP TAG and REF TAG (DIF mode 3)
  */
-void scst_dev_set_dif_static_app_tag_combined(
-	struct scst_device *dev, __be64 app_tag)
+void scst_dev_set_dif_static_app_tag_combined(struct scst_device *dev, __be64 app_tag)
 {
-	uint64_t a = be64_to_cpu(app_tag);
+	u64 a = be64_to_cpu(app_tag);
 
 	dev->dev_dif_static_app_tag = cpu_to_be16(a & 0xFFFF);
 	if (dev->dev_dif_type == 3)
 		dev->dev_dif_static_app_ref_tag = cpu_to_be32((a >> 16) & 0xFFFFFFFF);
 	scst_init_dif_checks(dev);
-	return;
 }
 EXPORT_SYMBOL_GPL(scst_dev_set_dif_static_app_tag_combined);
 
@@ -10520,9 +10624,13 @@ static int scst_init_dif_actions(struct scst_device *dev)
 
 	TRACE_ENTRY();
 
+	/*
+	 * Verify the numeric protocol constant at compile time.
+	 */
+	/* cppcheck-suppress knownConditionTrueFalse */
 	BUILD_BUG_ON(SCST_DIF_ACTION_NONE != 0);
 
-	if ((dev->dev_dif_type == 0) || (dev->dev_dif_mode == 0)) {
+	if (dev->dev_dif_type == 0 || dev->dev_dif_mode == 0) {
 		dev->dev_dif_rd_actions = SCST_DIF_ACTION_NONE;
 		dev->dev_dif_wr_actions = SCST_DIF_ACTION_NONE;
 		dev->dev_dif_rd_prot0_actions = SCST_DIF_ACTION_NONE;
@@ -10532,8 +10640,8 @@ static int scst_init_dif_actions(struct scst_device *dev)
 
 	if ((dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) &&
 	    !(dev->dev_dif_mode & SCST_DIF_MODE_DEV_STORE)) {
-		PRINT_ERROR("DEV CHECK is not allowed without DEV STORE! "
-			"(dev %s)", dev->virt_name);
+		PRINT_ERROR("DEV CHECK is not allowed without DEV STORE! (dev %s)",
+			    dev->virt_name);
 		res = -EINVAL;
 		goto out;
 	}
@@ -10555,114 +10663,176 @@ static int scst_init_dif_actions(struct scst_device *dev)
 	if (dev->dev_dif_mode & SCST_DIF_MODE_TGT) {
 		if (dev->dev_dif_mode & SCST_DIF_MODE_SCST) {
 			if (dev->dev_dif_mode & SCST_DIF_MODE_DEV) { /* TGT, SCST, DEV */
-				scst_set_tgt_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS_CHECK);
-				scst_set_scst_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS_CHECK);
+				scst_set_tgt_dif_action(&dev->dev_dif_rd_actions,
+							SCST_DIF_ACTION_PASS_CHECK);
+				scst_set_scst_dif_action(&dev->dev_dif_rd_actions,
+							 SCST_DIF_ACTION_PASS_CHECK);
 				if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
 					/* STORE might be set as well */
-					scst_set_dev_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS_CHECK);
-				} else
-					scst_set_dev_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS);
-
-				if (dev->dpicz) {
-					scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
-					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
-					scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
+					scst_set_dev_dif_action(&dev->dev_dif_rd_actions,
+								SCST_DIF_ACTION_PASS_CHECK);
 				} else {
-					scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_STRIP);
-					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_PASS_CHECK);
-					if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
-						/* STORE might be set as well */
-						scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_PASS_CHECK);
-					} else
-						scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_PASS);
+					scst_set_dev_dif_action(&dev->dev_dif_rd_actions,
+								SCST_DIF_ACTION_PASS);
 				}
 
-				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS_CHECK);
-				scst_set_scst_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS_CHECK);
-				if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
+				if (dev->dpicz) {
+					scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions,
+								SCST_DIF_ACTION_NONE);
+					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions,
+								 SCST_DIF_ACTION_NONE);
+					scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions,
+								SCST_DIF_ACTION_NONE);
+				} else {
+					scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions,
+								SCST_DIF_ACTION_STRIP);
+					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions,
+								 SCST_DIF_ACTION_PASS_CHECK);
 					/* STORE might be set as well */
-					scst_set_dev_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS_CHECK);
-				} else
-					scst_set_dev_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS);
+					scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions,
+								(dev->dev_dif_mode &
+								 SCST_DIF_MODE_DEV_CHECK) ?
+								SCST_DIF_ACTION_PASS_CHECK :
+								SCST_DIF_ACTION_PASS);
+				}
 
-				scst_set_tgt_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_INSERT);
-				scst_set_scst_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_PASS_CHECK);
+				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions,
+							SCST_DIF_ACTION_PASS_CHECK);
+				scst_set_scst_dif_action(&dev->dev_dif_wr_actions,
+							 SCST_DIF_ACTION_PASS_CHECK);
 				if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
 					/* STORE might be set as well */
-					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_PASS_CHECK);
-				} else
-					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_PASS);
+					scst_set_dev_dif_action(&dev->dev_dif_wr_actions,
+								SCST_DIF_ACTION_PASS_CHECK);
+				} else {
+					scst_set_dev_dif_action(&dev->dev_dif_wr_actions,
+								SCST_DIF_ACTION_PASS);
+				}
+
+				scst_set_tgt_dif_action(&dev->dev_dif_wr_prot0_actions,
+							SCST_DIF_ACTION_INSERT);
+				scst_set_scst_dif_action(&dev->dev_dif_wr_prot0_actions,
+							 SCST_DIF_ACTION_PASS_CHECK);
+				if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
+					/* STORE might be set as well */
+					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions,
+								SCST_DIF_ACTION_PASS_CHECK);
+				} else {
+					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions,
+								SCST_DIF_ACTION_PASS);
+				}
 			} else { /* TGT, SCST, no DEV */
-				scst_set_tgt_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS_CHECK);
-				scst_set_scst_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_INSERT);
-				scst_set_dev_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_NONE);
+				scst_set_tgt_dif_action(&dev->dev_dif_rd_actions,
+							SCST_DIF_ACTION_PASS_CHECK);
+				scst_set_scst_dif_action(&dev->dev_dif_rd_actions,
+							 SCST_DIF_ACTION_INSERT);
+				scst_set_dev_dif_action(&dev->dev_dif_rd_actions,
+							SCST_DIF_ACTION_NONE);
 
 				if (dev->dpicz) {
-					scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
-					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
+					scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions,
+								SCST_DIF_ACTION_NONE);
+					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions,
+								 SCST_DIF_ACTION_NONE);
 				} else {
-					scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_STRIP);
-					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_INSERT);
+					scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions,
+								SCST_DIF_ACTION_STRIP);
+					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions,
+								 SCST_DIF_ACTION_INSERT);
 				}
-				scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
+				scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions,
+							SCST_DIF_ACTION_NONE);
 
-				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS_CHECK);
-				scst_set_scst_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_STRIP);
-				scst_set_dev_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_NONE);
+				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions,
+							SCST_DIF_ACTION_PASS_CHECK);
+				scst_set_scst_dif_action(&dev->dev_dif_wr_actions,
+							 SCST_DIF_ACTION_STRIP);
+				scst_set_dev_dif_action(&dev->dev_dif_wr_actions,
+							SCST_DIF_ACTION_NONE);
 
-				scst_set_tgt_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_INSERT);
-				scst_set_scst_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_STRIP);
-				scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_NONE);
+				scst_set_tgt_dif_action(&dev->dev_dif_wr_prot0_actions,
+							SCST_DIF_ACTION_INSERT);
+				scst_set_scst_dif_action(&dev->dev_dif_wr_prot0_actions,
+							 SCST_DIF_ACTION_STRIP);
+				scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions,
+							SCST_DIF_ACTION_NONE);
 			}
 		} else { /* TGT, no SCST */
 			if (dev->dev_dif_mode & SCST_DIF_MODE_DEV) { /* TGT, no SCST, DEV */
-				scst_set_tgt_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS_CHECK);
-				scst_set_scst_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS);
+				scst_set_tgt_dif_action(&dev->dev_dif_rd_actions,
+							SCST_DIF_ACTION_PASS_CHECK);
+				scst_set_scst_dif_action(&dev->dev_dif_rd_actions,
+							 SCST_DIF_ACTION_PASS);
 				if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
 					/* STORE might be set as well */
-					scst_set_dev_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS_CHECK);
+					scst_set_dev_dif_action(&dev->dev_dif_rd_actions,
+								SCST_DIF_ACTION_PASS_CHECK);
 				} else {
-					scst_set_dev_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS);
+					scst_set_dev_dif_action(&dev->dev_dif_rd_actions,
+								SCST_DIF_ACTION_PASS);
 				}
 
 				if (dev->dpicz) {
-					scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
-					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
-					scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
+					scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions,
+								SCST_DIF_ACTION_NONE);
+					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions,
+								 SCST_DIF_ACTION_NONE);
+					scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions,
+								SCST_DIF_ACTION_NONE);
 				} else {
-					scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_STRIP);
-					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_PASS);
-					if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
-						/* STORE might be set as well */
-						scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_PASS_CHECK);
-					} else
-						scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_PASS);
+					scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions,
+								SCST_DIF_ACTION_STRIP);
+					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions,
+								 SCST_DIF_ACTION_PASS);
+					/* STORE might be set as well */
+					scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions,
+								(dev->dev_dif_mode &
+								 SCST_DIF_MODE_DEV_CHECK) ?
+								SCST_DIF_ACTION_PASS_CHECK :
+								SCST_DIF_ACTION_PASS);
 				}
 
-				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS_CHECK);
-				scst_set_scst_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS);
+				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions,
+							SCST_DIF_ACTION_PASS_CHECK);
+				scst_set_scst_dif_action(&dev->dev_dif_wr_actions,
+							 SCST_DIF_ACTION_PASS);
 				if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
 					/* STORE might be set as well */
-					scst_set_dev_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS_CHECK);
-				} else
-					scst_set_dev_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS);
+					scst_set_dev_dif_action(&dev->dev_dif_wr_actions,
+								SCST_DIF_ACTION_PASS_CHECK);
+				} else {
+					scst_set_dev_dif_action(&dev->dev_dif_wr_actions,
+								SCST_DIF_ACTION_PASS);
+				}
 
-				scst_set_tgt_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_INSERT);
-				scst_set_scst_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_PASS);
+				scst_set_tgt_dif_action(&dev->dev_dif_wr_prot0_actions,
+							SCST_DIF_ACTION_INSERT);
+				scst_set_scst_dif_action(&dev->dev_dif_wr_prot0_actions,
+							 SCST_DIF_ACTION_PASS);
 				if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
 					/* STORE might be set as well */
-					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_PASS_CHECK);
-				} else
-					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_PASS);
+					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions,
+								SCST_DIF_ACTION_PASS_CHECK);
+				} else {
+					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions,
+								SCST_DIF_ACTION_PASS);
+				}
 			} else {  /* TGT, no SCST, no DEV */
-				scst_set_tgt_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_INSERT);
-				scst_set_scst_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_NONE);
-				scst_set_dev_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_NONE);
+				scst_set_tgt_dif_action(&dev->dev_dif_rd_actions,
+							SCST_DIF_ACTION_INSERT);
+				scst_set_scst_dif_action(&dev->dev_dif_rd_actions,
+							 SCST_DIF_ACTION_NONE);
+				scst_set_dev_dif_action(&dev->dev_dif_rd_actions,
+							SCST_DIF_ACTION_NONE);
 
-				scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
-				scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
-				scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
+				scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions,
+							SCST_DIF_ACTION_NONE);
+				scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions,
+							 SCST_DIF_ACTION_NONE);
+				scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions,
+							SCST_DIF_ACTION_NONE);
 
+/* checkpatch-suppress IF_1 ; Retain the existing debug or alternative implementation. */
 #if 1	/*
 	 * Workaround for Emulex ASIC errata to pass Oracle certification.
 	 *
@@ -10672,121 +10842,181 @@ static int scst_init_dif_actions(struct scst_device *dev)
 	 * then, if HW is signaling that there is some tag mismatch, manually recheck
 	 * in the driver, then set correct tag mismatch sense.
 	 */
-				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS_CHECK);
-				scst_set_scst_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS);
+				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions,
+							SCST_DIF_ACTION_PASS_CHECK);
+				scst_set_scst_dif_action(&dev->dev_dif_wr_actions,
+							 SCST_DIF_ACTION_PASS);
 #else
-				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_STRIP);
-				scst_set_scst_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_NONE);
+				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions,
+							SCST_DIF_ACTION_STRIP);
+				scst_set_scst_dif_action(&dev->dev_dif_wr_actions,
+							 SCST_DIF_ACTION_NONE);
 #endif
-				scst_set_dev_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_NONE);
+				scst_set_dev_dif_action(&dev->dev_dif_wr_actions,
+							SCST_DIF_ACTION_NONE);
 
-				scst_set_tgt_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_NONE);
-				scst_set_scst_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_NONE);
-				scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_NONE);
+				scst_set_tgt_dif_action(&dev->dev_dif_wr_prot0_actions,
+							SCST_DIF_ACTION_NONE);
+				scst_set_scst_dif_action(&dev->dev_dif_wr_prot0_actions,
+							 SCST_DIF_ACTION_NONE);
+				scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions,
+							SCST_DIF_ACTION_NONE);
 			}
 		}
 	} else { /* No TGT */
 		if (dev->dev_dif_mode & SCST_DIF_MODE_SCST) {  /* No TGT, SCST */
 			if (dev->dev_dif_mode & SCST_DIF_MODE_DEV) { /* No TGT, SCST, DEV */
-				scst_set_tgt_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS);
-				scst_set_scst_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS_CHECK);
+				scst_set_tgt_dif_action(&dev->dev_dif_rd_actions,
+							SCST_DIF_ACTION_PASS);
+				scst_set_scst_dif_action(&dev->dev_dif_rd_actions,
+							 SCST_DIF_ACTION_PASS_CHECK);
 				if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
 					/* STORE might be set as well */
-					scst_set_dev_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS_CHECK);
-				} else
-					scst_set_dev_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS);
-
-				scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
-				if (dev->dpicz) {
-					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
-					scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
+					scst_set_dev_dif_action(&dev->dev_dif_rd_actions,
+								SCST_DIF_ACTION_PASS_CHECK);
 				} else {
-					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_STRIP);
-					if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
-						/* STORE might be set as well */
-						scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_PASS_CHECK);
-					} else
-						scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_PASS);
+					scst_set_dev_dif_action(&dev->dev_dif_rd_actions,
+								SCST_DIF_ACTION_PASS);
 				}
 
-				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS);
-				scst_set_scst_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS_CHECK);
-				if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
+				scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions,
+							SCST_DIF_ACTION_NONE);
+				if (dev->dpicz) {
+					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions,
+								 SCST_DIF_ACTION_NONE);
+					scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions,
+								SCST_DIF_ACTION_NONE);
+				} else {
+					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions,
+								 SCST_DIF_ACTION_STRIP);
 					/* STORE might be set as well */
-					scst_set_dev_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS_CHECK);
-				} else
-					scst_set_dev_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS);
+					scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions,
+								(dev->dev_dif_mode &
+								 SCST_DIF_MODE_DEV_CHECK) ?
+								SCST_DIF_ACTION_PASS_CHECK :
+								SCST_DIF_ACTION_PASS);
+				}
 
-				scst_set_tgt_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_NONE);
-				scst_set_scst_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_INSERT);
+				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions,
+							SCST_DIF_ACTION_PASS);
+				scst_set_scst_dif_action(&dev->dev_dif_wr_actions,
+							 SCST_DIF_ACTION_PASS_CHECK);
 				if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
 					/* STORE might be set as well */
-					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_PASS_CHECK);
-				} else
-					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_PASS);
+					scst_set_dev_dif_action(&dev->dev_dif_wr_actions,
+								SCST_DIF_ACTION_PASS_CHECK);
+				} else {
+					scst_set_dev_dif_action(&dev->dev_dif_wr_actions,
+								SCST_DIF_ACTION_PASS);
+				}
+
+				scst_set_tgt_dif_action(&dev->dev_dif_wr_prot0_actions,
+							SCST_DIF_ACTION_NONE);
+				scst_set_scst_dif_action(&dev->dev_dif_wr_prot0_actions,
+							 SCST_DIF_ACTION_INSERT);
+				if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
+					/* STORE might be set as well */
+					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions,
+								SCST_DIF_ACTION_PASS_CHECK);
+				} else {
+					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions,
+								SCST_DIF_ACTION_PASS);
+				}
 			} else { /* No TGT, SCST, no DEV */
-				scst_set_tgt_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS);
-				scst_set_scst_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_INSERT);
-				scst_set_dev_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_NONE);
+				scst_set_tgt_dif_action(&dev->dev_dif_rd_actions,
+							SCST_DIF_ACTION_PASS);
+				scst_set_scst_dif_action(&dev->dev_dif_rd_actions,
+							 SCST_DIF_ACTION_INSERT);
+				scst_set_dev_dif_action(&dev->dev_dif_rd_actions,
+							SCST_DIF_ACTION_NONE);
 
-				scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
-				scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
-				scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
+				scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions,
+							SCST_DIF_ACTION_NONE);
+				scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions,
+							 SCST_DIF_ACTION_NONE);
+				scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions,
+							SCST_DIF_ACTION_NONE);
 
-				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS);
-				scst_set_scst_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_STRIP);
-				scst_set_dev_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_NONE);
+				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions,
+							SCST_DIF_ACTION_PASS);
+				scst_set_scst_dif_action(&dev->dev_dif_wr_actions,
+							 SCST_DIF_ACTION_STRIP);
+				scst_set_dev_dif_action(&dev->dev_dif_wr_actions,
+							SCST_DIF_ACTION_NONE);
 
-				scst_set_tgt_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_NONE);
-				scst_set_scst_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_NONE);
-				scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_NONE);
+				scst_set_tgt_dif_action(&dev->dev_dif_wr_prot0_actions,
+							SCST_DIF_ACTION_NONE);
+				scst_set_scst_dif_action(&dev->dev_dif_wr_prot0_actions,
+							 SCST_DIF_ACTION_NONE);
+				scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions,
+							SCST_DIF_ACTION_NONE);
 			}
 		} else { /* No TGT, no SCST */
 			if (dev->dev_dif_mode & SCST_DIF_MODE_DEV) { /* No TGT, no SCST, DEV */
-				scst_set_tgt_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS);
-				scst_set_scst_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS);
+				scst_set_tgt_dif_action(&dev->dev_dif_rd_actions,
+							SCST_DIF_ACTION_PASS);
+				scst_set_scst_dif_action(&dev->dev_dif_rd_actions,
+							 SCST_DIF_ACTION_PASS);
 				if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
 					/* STORE might be set as well */
-					scst_set_dev_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS_CHECK);
-				} else
-					scst_set_dev_dif_action(&dev->dev_dif_rd_actions, SCST_DIF_ACTION_PASS);
-
-				scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
-				if (dev->dpicz) {
-					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
-					scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_NONE);
+					scst_set_dev_dif_action(&dev->dev_dif_rd_actions,
+								SCST_DIF_ACTION_PASS_CHECK);
 				} else {
-					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_PASS);
-					if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
-						/* STORE might be set as well */
-						scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_PASS_CHECK);
-					} else
-						scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions, SCST_DIF_ACTION_PASS);
+					scst_set_dev_dif_action(&dev->dev_dif_rd_actions,
+								SCST_DIF_ACTION_PASS);
 				}
 
-				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS);
-				scst_set_scst_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS);
-				if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
+				scst_set_tgt_dif_action(&dev->dev_dif_rd_prot0_actions,
+							SCST_DIF_ACTION_NONE);
+				if (dev->dpicz) {
+					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions,
+								 SCST_DIF_ACTION_NONE);
+					scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions,
+								SCST_DIF_ACTION_NONE);
+				} else {
+					scst_set_scst_dif_action(&dev->dev_dif_rd_prot0_actions,
+								 SCST_DIF_ACTION_PASS);
 					/* STORE might be set as well */
-					scst_set_dev_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS_CHECK);
-				} else
-					scst_set_dev_dif_action(&dev->dev_dif_wr_actions, SCST_DIF_ACTION_PASS);
+					scst_set_dev_dif_action(&dev->dev_dif_rd_prot0_actions,
+								(dev->dev_dif_mode &
+								 SCST_DIF_MODE_DEV_CHECK) ?
+								SCST_DIF_ACTION_PASS_CHECK :
+								SCST_DIF_ACTION_PASS);
+				}
 
-				scst_set_tgt_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_NONE);
-				scst_set_scst_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_INSERT);
+				scst_set_tgt_dif_action(&dev->dev_dif_wr_actions,
+							SCST_DIF_ACTION_PASS);
+				scst_set_scst_dif_action(&dev->dev_dif_wr_actions,
+							 SCST_DIF_ACTION_PASS);
 				if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
 					/* STORE might be set as well */
-					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_PASS_CHECK);
-				} else
-					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions, SCST_DIF_ACTION_PASS);
+					scst_set_dev_dif_action(&dev->dev_dif_wr_actions,
+								SCST_DIF_ACTION_PASS_CHECK);
+				} else {
+					scst_set_dev_dif_action(&dev->dev_dif_wr_actions,
+								SCST_DIF_ACTION_PASS);
+				}
+
+				scst_set_tgt_dif_action(&dev->dev_dif_wr_prot0_actions,
+							SCST_DIF_ACTION_NONE);
+				scst_set_scst_dif_action(&dev->dev_dif_wr_prot0_actions,
+							 SCST_DIF_ACTION_INSERT);
+				if (dev->dev_dif_mode & SCST_DIF_MODE_DEV_CHECK) {
+					/* STORE might be set as well */
+					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions,
+								SCST_DIF_ACTION_PASS_CHECK);
+				} else {
+					scst_set_dev_dif_action(&dev->dev_dif_wr_prot0_actions,
+								SCST_DIF_ACTION_PASS);
+				}
 			} else { /* No TGT, no SCST, no DEV */
 				sBUG_ON(1);
 			}
 		}
 	}
 
-	TRACE_DBG("rd_actions %x, rd_prot0_actions %x, wr_actions %x, "
-		"wr_prot0_actions %x", dev->dev_dif_rd_actions,
+	TRACE_DBG("rd_actions %x, rd_prot0_actions %x, wr_actions %x, wr_prot0_actions %x",
+		  dev->dev_dif_rd_actions,
 		dev->dev_dif_rd_prot0_actions, dev->dev_dif_wr_actions,
 		dev->dev_dif_wr_prot0_actions);
 
@@ -10804,27 +11034,31 @@ out:
  *    Returns: 0 on success, negative error code otherwise.
  */
 int scst_set_dif_params(struct scst_device *dev, enum scst_dif_mode dif_mode,
-	int dif_type)
+			int dif_type)
 {
 	int res = -EINVAL;
 
 	TRACE_ENTRY();
 
+	/*
+	 * Verify the numeric protocol constant at compile time.
+	 */
+	/* cppcheck-suppress knownConditionTrueFalse */
 	BUILD_BUG_ON(SCST_DIF_ACTION_NONE != 0);
 
-	if (((dif_mode & ~(SCST_DIF_MODE_TGT|SCST_DIF_MODE_SCST|SCST_DIF_MODE_DEV)) != 0)) {
+	if (((dif_mode & ~(SCST_DIF_MODE_TGT | SCST_DIF_MODE_SCST | SCST_DIF_MODE_DEV)) != 0)) {
 		PRINT_ERROR("Invalid DIF mode %x", dif_mode);
 		goto out;
 	}
 
-	if ((dif_type < 0) || (dif_type > 3)) {
+	if (dif_type < 0 || dif_type > 3) {
 		PRINT_ERROR("DIF type %d not supported", dif_type);
 		goto out;
 	}
 
-	if ((dif_mode == 0) && (dif_type != 0)) {
+	if (dif_mode == 0 && dif_type != 0) {
 		PRINT_ERROR("With DIF mode 0 DIF type must be 0 (dev %s)",
-			dev->virt_name);
+			    dev->virt_name);
 		goto out;
 	}
 
@@ -10859,7 +11093,7 @@ int scst_set_dif_params(struct scst_device *dev, enum scst_dif_mode dif_mode,
 			break;
 		}
 	} else {
-		if ((dif_type == 1) && !(dif_mode & SCST_DIF_MODE_TGT))
+		if (dif_type == 1 && !(dif_mode & SCST_DIF_MODE_TGT))
 			dev->dev_dif_fn = scst_dif_type1;
 		else if ((dif_type == 1) && (dif_mode & SCST_DIF_MODE_TGT))
 			dev->dev_dif_fn = scst_dif_none_type1;
@@ -10876,7 +11110,7 @@ int scst_set_dif_params(struct scst_device *dev, enum scst_dif_mode dif_mode,
 		goto out;
 
 	PRINT_INFO("device %s: DIF mode %x, DIF type %d", dev->virt_name,
-		dev->dev_dif_mode, dev->dev_dif_type);
+		   dev->dev_dif_mode, dev->dev_dif_type);
 	TRACE_DBG("app_chk %x, ref_chk %x", dev->dif_app_chk, dev->dif_ref_chk);
 
 out:
@@ -10895,6 +11129,8 @@ out_none:
 }
 EXPORT_SYMBOL_GPL(scst_set_dif_params);
 
+/* dev_dif_fn shares the mutable command interface of DIF-processing callbacks. */
+/* cppcheck-suppress constParameterCallback symbolName=cmd */
 static int scst_dif_none(struct scst_cmd *cmd)
 {
 	int res = 0;
@@ -10929,7 +11165,7 @@ static int scst_dif_none_type1(struct scst_cmd *cmd)
  * scst_get_cdb_info() semantic)
  */
 static int __scst_parse_rdprotect(struct scst_cmd *cmd, int rdprotect,
-	int rdprotect_offs)
+				  int rdprotect_offs)
 {
 	int res = 0;
 	const struct scst_device *dev = cmd->dev;
@@ -10968,16 +11204,16 @@ static int __scst_parse_rdprotect(struct scst_cmd *cmd, int rdprotect,
 		cmd->tgt_dif_data_expected = 1;
 		break;
 	default:
-		TRACE(TRACE_SCSI|TRACE_MINOR, "Invalid RDPROTECT value %x "
-			"(dev %s, cmd %p)", rdprotect, dev->virt_name, cmd);
+		TRACE(TRACE_SCSI | TRACE_MINOR, "Invalid RDPROTECT value %x (dev %s, cmd %p)",
+		      rdprotect, dev->virt_name, cmd);
 		scst_set_invalid_field_in_cdb(cmd, rdprotect_offs,
-				5|SCST_INVAL_FIELD_BIT_OFFS_VALID);
+					      5 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		res = EINVAL;
 		goto out;
 	}
 
 	TRACE_DBG("cmd_dif_actions %x, tgt_dif_data_expected %d (cmd %p)",
-		cmd->cmd_dif_actions, cmd->tgt_dif_data_expected, cmd);
+		  cmd->cmd_dif_actions, cmd->tgt_dif_data_expected, cmd);
 
 out:
 	TRACE_EXIT_RES(res);
@@ -11000,32 +11236,32 @@ static int scst_parse_rdprotect(struct scst_cmd *cmd)
 		if (likely(rdprotect == 0))
 			goto out;
 
-		TRACE(TRACE_SCSI|TRACE_MINOR, "RDPROTECT %x and no DIF "
-			"device %s (cmd %p)", rdprotect,
+		TRACE(TRACE_SCSI | TRACE_MINOR, "RDPROTECT %x and no DIF device %s (cmd %p)",
+		      rdprotect,
 			dev->virt_name, cmd);
 		scst_set_invalid_field_in_cdb(cmd, 1,
-			5|SCST_INVAL_FIELD_BIT_OFFS_VALID);
+					      5 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		res = EINVAL;
 		goto out;
 	}
 
-	if (unlikely((dev->dev_dif_type == 2) && (rdprotect != 0))) {
-		TRACE(TRACE_SCSI|TRACE_MINOR, "Non-32-byte CDBs with non-zero "
-			"rdprotect (%d) are not allowed in DIF type 2 "
-			"(dev %s, cmd %p, op %s)", rdprotect, dev->virt_name,
+	if (unlikely(dev->dev_dif_type == 2 && rdprotect != 0)) {
+		TRACE(TRACE_SCSI | TRACE_MINOR,
+		      "Non-32-byte CDBs with non-zero rdprotect (%d) are not allowed in DIF type 2 (dev %s, cmd %p, op %s)",
+		      rdprotect, dev->virt_name,
 			cmd, scst_get_opcode_name(cmd));
 		scst_set_cmd_error(cmd,
-			   SCST_LOAD_SENSE(scst_sense_invalid_opcode));
+				   SCST_LOAD_SENSE(scst_sense_invalid_opcode));
 		res = EINVAL;
 		goto out;
 	}
 
 #ifdef CONFIG_SCST_DIF_INJECT_CORRUPTED_TAGS
 	if (unlikely(cmd->cmd_corrupt_dif_tag != 0)) {
-		if ((cmd->dev->dev_dif_type == 1) &&
+		if (cmd->dev->dev_dif_type == 1 &&
 		    ((dev->dev_dif_mode & SCST_DIF_MODE_DEV_STORE) == 0)) {
 			TRACE_DBG("cmd_corrupt_dif_tag %x, rdprotect %x, cmd %p",
-				cmd->cmd_corrupt_dif_tag, rdprotect, cmd);
+				  cmd->cmd_corrupt_dif_tag, rdprotect, cmd);
 			/* Reset the highest bit used to choose which tag to corrupt */
 			rdprotect &= 3;
 		} else {
@@ -11040,20 +11276,22 @@ static int scst_parse_rdprotect(struct scst_cmd *cmd)
 #ifdef CONFIG_SCST_DIF_INJECT_CORRUPTED_TAGS
 	if (unlikely(cmd->cmd_corrupt_dif_tag != 0)) {
 		if (res == 0) {
-			TRACE_DBG("Corrupt DIF tag, (re)set cmd_dif_actions "
-				"(cmd %p)", cmd);
+			TRACE_DBG("Corrupt DIF tag, (re)set cmd_dif_actions (cmd %p)",
+				  cmd);
 			/*
 			 * Then (re)set it just in case if dif_mode is tgt-only.
 			 * It's OK, because we have ensured that dif_mode
 			 * doesn't contain dev_store.
 			 */
 			scst_set_scst_dif_action(&cmd->cmd_dif_actions,
-				SCST_DIF_ACTION_INSERT);
-			if (scst_get_dif_action(scst_get_read_dif_tgt_actions(cmd)) == SCST_DIF_ACTION_INSERT)
+						 SCST_DIF_ACTION_INSERT);
+			if (scst_get_dif_action(scst_get_read_dif_tgt_actions(cmd)) ==
+			    SCST_DIF_ACTION_INSERT)
 				scst_set_tgt_dif_action(&cmd->cmd_dif_actions,
-					SCST_DIF_ACTION_PASS_CHECK);
-		} else
+							SCST_DIF_ACTION_PASS_CHECK);
+		} else {
 			TRACE_DBG("parse rdprotect failed: %d", res);
+		}
 	}
 #endif
 
@@ -11075,12 +11313,12 @@ static int scst_parse_rdprotect32(struct scst_cmd *cmd)
 	TRACE_ENTRY();
 
 	if (unlikely(dev->dev_dif_type != 2)) {
-		TRACE(TRACE_SCSI|TRACE_MINOR, "32-byte CDBs are not "
-			"allowed in DIF type %d (dev %s, cmd %p, op %s)",
-			dev->dev_dif_type, dev->virt_name, cmd,
+		TRACE(TRACE_SCSI | TRACE_MINOR,
+		      "32-byte CDBs are not allowed in DIF type %d (dev %s, cmd %p, op %s)",
+		      dev->dev_dif_type, dev->virt_name, cmd,
 			scst_get_opcode_name(cmd));
 		scst_set_cmd_error(cmd,
-			   SCST_LOAD_SENSE(scst_sense_invalid_opcode));
+				   SCST_LOAD_SENSE(scst_sense_invalid_opcode));
 		res = EINVAL;
 		goto out;
 	}
@@ -11097,7 +11335,7 @@ out:
  * scst_get_cdb_info() semantic)
  */
 static int __scst_parse_wrprotect(struct scst_cmd *cmd, int wrprotect,
-	int wrprotect_offs)
+				  int wrprotect_offs)
 {
 	int res = 0;
 	struct scst_device *dev = cmd->dev;
@@ -11141,16 +11379,16 @@ static int __scst_parse_wrprotect(struct scst_cmd *cmd, int wrprotect,
 		cmd->tgt_dif_data_expected = 1;
 		break;
 	default:
-		TRACE(TRACE_SCSI|TRACE_MINOR, "Invalid WRPROTECT value %x "
-			"(dev %s, cmd %p)", wrprotect, dev->virt_name, cmd);
+		TRACE(TRACE_SCSI | TRACE_MINOR, "Invalid WRPROTECT value %x (dev %s, cmd %p)",
+		      wrprotect, dev->virt_name, cmd);
 		scst_set_invalid_field_in_cdb(cmd, wrprotect_offs,
-			5|SCST_INVAL_FIELD_BIT_OFFS_VALID);
+					      5 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		res = EINVAL;
 		goto out;
 	}
 
 	TRACE_DBG("cmd_dif_actions %x, tgt_dif_data_expected %d (cmd %p)",
-		cmd->cmd_dif_actions, cmd->tgt_dif_data_expected, cmd);
+		  cmd->cmd_dif_actions, cmd->tgt_dif_data_expected, cmd);
 
 out:
 	TRACE_EXIT_RES(res);
@@ -11173,22 +11411,22 @@ static int scst_parse_wrprotect(struct scst_cmd *cmd)
 		if (likely(wrprotect == 0))
 			goto out;
 
-		TRACE(TRACE_SCSI|TRACE_MINOR, "WRPROTECT %x and no DIF "
-			"device %s (cmd %p)", wrprotect,
+		TRACE(TRACE_SCSI | TRACE_MINOR, "WRPROTECT %x and no DIF device %s (cmd %p)",
+		      wrprotect,
 			dev->virt_name, cmd);
 		scst_set_invalid_field_in_cdb(cmd, 1,
-			5|SCST_INVAL_FIELD_BIT_OFFS_VALID);
+					      5 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		res = EINVAL;
 		goto out;
 	}
 
-	if (unlikely((dev->dev_dif_type == 2) && (wrprotect != 0))) {
-		TRACE(TRACE_SCSI|TRACE_MINOR, "Non-32-byte CDBs with non-zero "
-			"wrprotect (%d) are not allowed in DIF type 2 "
-			"(dev %s, cmd %p, op %s)", wrprotect, dev->virt_name,
+	if (unlikely(dev->dev_dif_type == 2 && wrprotect != 0)) {
+		TRACE(TRACE_SCSI | TRACE_MINOR,
+		      "Non-32-byte CDBs with non-zero wrprotect (%d) are not allowed in DIF type 2 (dev %s, cmd %p, op %s)",
+		      wrprotect, dev->virt_name,
 			cmd, scst_get_opcode_name(cmd));
 		scst_set_cmd_error(cmd,
-			   SCST_LOAD_SENSE(scst_sense_invalid_opcode));
+				   SCST_LOAD_SENSE(scst_sense_invalid_opcode));
 		res = EINVAL;
 		goto out;
 	}
@@ -11213,12 +11451,12 @@ static int scst_parse_wrprotect32(struct scst_cmd *cmd)
 	TRACE_ENTRY();
 
 	if (unlikely(dev->dev_dif_type != 2)) {
-		TRACE(TRACE_SCSI|TRACE_MINOR, "32-byte CDBs are not "
-			"allowed in DIF type %d (dev %s, cmd %p, op %s)",
-			dev->dev_dif_type, dev->virt_name, cmd,
+		TRACE(TRACE_SCSI | TRACE_MINOR,
+		      "32-byte CDBs are not allowed in DIF type %d (dev %s, cmd %p, op %s)",
+		      dev->dev_dif_type, dev->virt_name, cmd,
 			scst_get_opcode_name(cmd));
 		scst_set_cmd_error(cmd,
-			   SCST_LOAD_SENSE(scst_sense_invalid_opcode));
+				   SCST_LOAD_SENSE(scst_sense_invalid_opcode));
 		res = EINVAL;
 		goto out;
 	}
@@ -11271,10 +11509,11 @@ static int __scst_parse_vrprotect(struct scst_cmd *cmd, int vrprotect_offs)
 			cmd->cmd_dif_actions = SCST_DIF_CHECK_GUARD_TAG;
 			break;
 		default:
-			TRACE(TRACE_SCSI|TRACE_MINOR, "Invalid VRPROTECT value %x "
-				"(dev %s, cmd %p)", vrprotect, dev->virt_name, cmd);
+			TRACE(TRACE_SCSI | TRACE_MINOR,
+			      "Invalid VRPROTECT value %x (dev %s, cmd %p)",
+			      vrprotect, dev->virt_name, cmd);
 			scst_set_invalid_field_in_cdb(cmd, vrprotect_offs,
-				5|SCST_INVAL_FIELD_BIT_OFFS_VALID);
+						      5 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
 			res = EINVAL;
 			goto out;
 		}
@@ -11298,10 +11537,11 @@ static int __scst_parse_vrprotect(struct scst_cmd *cmd, int vrprotect_offs)
 			cmd->cmd_dif_actions = 0;
 			break;
 		default:
-			TRACE(TRACE_SCSI|TRACE_MINOR, "Invalid VRPROTECT value %x "
-				"(dev %s, cmd %p)", vrprotect, dev->virt_name, cmd);
+			TRACE(TRACE_SCSI | TRACE_MINOR,
+			      "Invalid VRPROTECT value %x (dev %s, cmd %p)",
+			      vrprotect, dev->virt_name, cmd);
 			scst_set_invalid_field_in_cdb(cmd, vrprotect_offs,
-				5|SCST_INVAL_FIELD_BIT_OFFS_VALID);
+						      5 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
 			res = EINVAL;
 			goto out;
 		}
@@ -11311,8 +11551,8 @@ static int __scst_parse_vrprotect(struct scst_cmd *cmd, int vrprotect_offs)
 		break;
 	}
 
-	TRACE_DBG("cmd_dif_actions %x, tgt_dif_data_expected %d (cmd %p, "
-		"bytchk %d)", cmd->cmd_dif_actions, cmd->tgt_dif_data_expected,
+	TRACE_DBG("cmd_dif_actions %x, tgt_dif_data_expected %d (cmd %p, bytchk %d)",
+		  cmd->cmd_dif_actions, cmd->tgt_dif_data_expected,
 		cmd, bytchk);
 
 out:
@@ -11336,22 +11576,22 @@ static int scst_parse_vrprotect(struct scst_cmd *cmd)
 		if (likely(vrprotect == 0))
 			goto out;
 
-		TRACE(TRACE_SCSI|TRACE_MINOR, "VRPROTECT %x and no DIF "
-			"device %s (cmd %p)", vrprotect,
+		TRACE(TRACE_SCSI | TRACE_MINOR, "VRPROTECT %x and no DIF device %s (cmd %p)",
+		      vrprotect,
 			dev->virt_name, cmd);
 		scst_set_invalid_field_in_cdb(cmd, 1,
-			5|SCST_INVAL_FIELD_BIT_OFFS_VALID);
+					      5 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		res = EINVAL;
 		goto out;
 	}
 
-	if (unlikely((dev->dev_dif_type == 2) && (vrprotect != 0))) {
-		TRACE(TRACE_SCSI|TRACE_MINOR, "Non-32-byte CDBs with non-zero "
-			"vrprotect (%d) are not allowed in DIF type 2 "
-			"(dev %s, cmd %p, op %s)", vrprotect,
+	if (unlikely(dev->dev_dif_type == 2 && vrprotect != 0)) {
+		TRACE(TRACE_SCSI | TRACE_MINOR,
+		      "Non-32-byte CDBs with non-zero vrprotect (%d) are not allowed in DIF type 2 (dev %s, cmd %p, op %s)",
+		      vrprotect,
 			dev->virt_name, cmd, scst_get_opcode_name(cmd));
 		scst_set_cmd_error(cmd,
-			   SCST_LOAD_SENSE(scst_sense_invalid_opcode));
+				   SCST_LOAD_SENSE(scst_sense_invalid_opcode));
 		res = EINVAL;
 		goto out;
 	}
@@ -11375,12 +11615,12 @@ static int scst_parse_vrprotect32(struct scst_cmd *cmd)
 	TRACE_ENTRY();
 
 	if (unlikely(dev->dev_dif_type != 2)) {
-		TRACE(TRACE_SCSI|TRACE_MINOR, "32-byte CDBs are not "
-			"allowed in DIF type %d (dev %s, cmd %p, op %s)",
-			dev->dev_dif_type, dev->virt_name, cmd,
+		TRACE(TRACE_SCSI | TRACE_MINOR,
+		      "32-byte CDBs are not allowed in DIF type %d (dev %s, cmd %p, op %s)",
+		      dev->dev_dif_type, dev->virt_name, cmd,
 			scst_get_opcode_name(cmd));
 		scst_set_cmd_error(cmd,
-			   SCST_LOAD_SENSE(scst_sense_invalid_opcode));
+				   SCST_LOAD_SENSE(scst_sense_invalid_opcode));
 		res = EINVAL;
 		goto out;
 	}
@@ -11399,11 +11639,11 @@ out:
  */
 static const int scst_cdb_length[8] = { 6, 10, 10, 32, 16, 12, 0, 0 };
 
-#define SCST_CDB_GROUP(opcode)   ((opcode >> 5) & 0x7)
+#define SCST_CDB_GROUP(opcode)   (((opcode) >> 5) & 0x7)
 #define SCST_GET_CDB_LEN(opcode) scst_cdb_length[SCST_CDB_GROUP(opcode)]
 
 static int get_cdb_info_len_10(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+			       const struct scst_sdbops *sdbops)
 {
 	cmd->cdb_len = 10;
 	cmd->op_flags |= SCST_LBA_NOT_VALID;
@@ -11417,7 +11657,7 @@ static int get_cdb_info_len_10(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_block_limit(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				    const struct scst_sdbops *sdbops)
 {
 	cmd->op_flags |= SCST_LBA_NOT_VALID;
 	cmd->lba = 0;
@@ -11427,7 +11667,7 @@ static int get_cdb_info_block_limit(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_read_capacity(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				      const struct scst_sdbops *sdbops)
 {
 	cmd->op_flags |= SCST_LBA_NOT_VALID;
 	cmd->lba = 0;
@@ -11437,7 +11677,7 @@ static int get_cdb_info_read_capacity(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_serv_act_in(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				    const struct scst_sdbops *sdbops)
 {
 	int res = 0;
 
@@ -11473,7 +11713,7 @@ static int get_cdb_info_serv_act_in(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_single(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+			       const struct scst_sdbops *sdbops)
 {
 	cmd->op_flags |= SCST_LBA_NOT_VALID;
 	cmd->lba = 0;
@@ -11483,7 +11723,7 @@ static int get_cdb_info_single(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_read_pos(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				 const struct scst_sdbops *sdbops)
 {
 	int res = 0;
 
@@ -11505,7 +11745,7 @@ static int get_cdb_info_read_pos(struct scst_cmd *cmd,
 		break;
 	default:
 		PRINT_ERROR("READ POSITION: Invalid service action %x",
-			cmd->cdb[1] & 0x1f);
+			    cmd->cdb[1] & 0x1f);
 		goto out_inval_field1;
 	}
 
@@ -11521,7 +11761,7 @@ out_inval_field1:
 }
 
 static int get_cdb_info_prevent_allow_medium_removal(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+						     const struct scst_sdbops *sdbops)
 {
 	cmd->op_flags |= SCST_LBA_NOT_VALID;
 	cmd->lba = 0;
@@ -11536,7 +11776,7 @@ static int get_cdb_info_prevent_allow_medium_removal(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_start_stop(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				   const struct scst_sdbops *sdbops)
 {
 	cmd->op_flags |= SCST_LBA_NOT_VALID;
 	cmd->lba = 0;
@@ -11551,7 +11791,7 @@ static int get_cdb_info_start_stop(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_len_3_read_elem_stat(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+					     const struct scst_sdbops *sdbops)
 {
 	cmd->op_flags |= SCST_LBA_NOT_VALID;
 	cmd->lba = 0;
@@ -11566,7 +11806,7 @@ static int get_cdb_info_len_3_read_elem_stat(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_bidi_lba_4_len_2(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+					 const struct scst_sdbops *sdbops)
 {
 	cmd->lba = get_unaligned_be32(cmd->cdb + sdbops->info_lba_off);
 	cmd->bufflen = get_unaligned_be16(cmd->cdb + sdbops->info_len_off);
@@ -11576,7 +11816,7 @@ static int get_cdb_info_bidi_lba_4_len_2(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_fmt(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+			    const struct scst_sdbops *sdbops)
 {
 	cmd->op_flags |= SCST_LBA_NOT_VALID;
 	cmd->lba = 0;
@@ -11584,20 +11824,21 @@ static int get_cdb_info_fmt(struct scst_cmd *cmd,
 		cmd->data_direction = SCST_DATA_WRITE;
 		cmd->op_flags |= SCST_UNKNOWN_LENGTH;
 		cmd->bufflen = 4096; /* guess */
-	} else
+	} else {
 		cmd->bufflen = 0;
+	}
 	cmd->data_len = cmd->bufflen;
 	return 0;
 }
 
 static int get_cdb_info_verify10(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				 const struct scst_sdbops *sdbops)
 {
 	if (unlikely(cmd->cdb[1] & 4)) {
 		PRINT_ERROR("VERIFY(10): BYTCHK 1x not supported (dev %s)",
-				cmd->dev ? cmd->dev->virt_name : NULL);
+			    cmd->dev ? cmd->dev->virt_name : NULL);
 		scst_set_invalid_field_in_cdb(cmd, 1,
-			2 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
+					      2 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		return 1;
 	}
 
@@ -11615,16 +11856,16 @@ static int get_cdb_info_verify10(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_verify6(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				const struct scst_sdbops *sdbops)
 {
 	cmd->op_flags |= SCST_LBA_NOT_VALID;
 	cmd->lba = 0;
 
 	if (unlikely(cmd->cdb[1] & 4)) {
 		PRINT_ERROR("VERIFY(6): BYTCHK 1x not supported (dev %s)",
-				cmd->dev ? cmd->dev->virt_name : NULL);
+			    cmd->dev ? cmd->dev->virt_name : NULL);
 		scst_set_invalid_field_in_cdb(cmd, 1,
-			2 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
+					      2 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		return 1;
 	}
 
@@ -11641,13 +11882,13 @@ static int get_cdb_info_verify6(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_verify12(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				 const struct scst_sdbops *sdbops)
 {
 	if (unlikely(cmd->cdb[1] & 4)) {
 		PRINT_ERROR("VERIFY(12): BYTCHK 1x not supported (dev %s)",
-				cmd->dev ? cmd->dev->virt_name : NULL);
+			    cmd->dev ? cmd->dev->virt_name : NULL);
 		scst_set_invalid_field_in_cdb(cmd, 1,
-			2 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
+					      2 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		return 1;
 	}
 
@@ -11665,13 +11906,13 @@ static int get_cdb_info_verify12(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_verify16(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				 const struct scst_sdbops *sdbops)
 {
 	if (unlikely(cmd->cdb[1] & 4)) {
 		PRINT_ERROR("VERIFY(16): BYTCHK 1x not supported (dev %s)",
-				cmd->dev ? cmd->dev->virt_name : NULL);
+			    cmd->dev ? cmd->dev->virt_name : NULL);
 		scst_set_invalid_field_in_cdb(cmd, 1,
-			2 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
+					      2 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		return 1;
 	}
 
@@ -11689,13 +11930,13 @@ static int get_cdb_info_verify16(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_verify32(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				 const struct scst_sdbops *sdbops)
 {
 	if (unlikely(cmd->cdb[10] & 4)) {
 		PRINT_ERROR("VERIFY(16): BYTCHK 1x not supported (dev %s)",
-				cmd->dev ? cmd->dev->virt_name : NULL);
+			    cmd->dev ? cmd->dev->virt_name : NULL);
 		scst_set_invalid_field_in_cdb(cmd, 1,
-			2 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
+					      2 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		return 1;
 	}
 
@@ -11713,7 +11954,7 @@ static int get_cdb_info_verify32(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_len_1(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+			      const struct scst_sdbops *sdbops)
 {
 	cmd->op_flags |= SCST_LBA_NOT_VALID;
 	cmd->lba = 0;
@@ -11723,8 +11964,8 @@ static int get_cdb_info_len_1(struct scst_cmd *cmd,
 	return 0;
 }
 
-static inline int get_cdb_info_lba_3_len_1_256(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+static inline void get_cdb_info_lba_3_len_1_256(struct scst_cmd *cmd,
+						const struct scst_sdbops *sdbops)
 {
 	cmd->lba = (cmd->cdb[sdbops->info_lba_off] & 0x1F) << 16;
 	cmd->lba |= get_unaligned_be16(cmd->cdb + sdbops->info_lba_off + 1);
@@ -11741,49 +11982,38 @@ static inline int get_cdb_info_lba_3_len_1_256(struct scst_cmd *cmd,
 	 */
 	cmd->bufflen = (u8)(cmd->cdb[sdbops->info_len_off] - 1) + 1;
 	cmd->data_len = cmd->bufflen;
-	return 0;
 }
 
 static int get_cdb_info_lba_3_len_1_256_read(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+					     const struct scst_sdbops *sdbops)
 {
-	int res = get_cdb_info_lba_3_len_1_256(cmd, sdbops);
+	const struct scst_device *dev = cmd->dev;
 
-	if (res != 0)
-		goto out;
-	else {
-		struct scst_device *dev = cmd->dev;
+	get_cdb_info_lba_3_len_1_256(cmd, sdbops);
 
-		if ((dev->dev_dif_mode != SCST_DIF_MODE_NONE) && !dev->dpicz)
-			cmd->cmd_dif_actions = dev->dev_dif_rd_prot0_actions |
-				SCST_DIF_CHECK_GUARD_TAG | dev->dif_app_chk |
-				SCST_DIF_CHECK_REF_TAG;
-	}
-out:
-	return res;
+	if (dev->dev_dif_mode != SCST_DIF_MODE_NONE && !dev->dpicz)
+		cmd->cmd_dif_actions = dev->dev_dif_rd_prot0_actions |
+			SCST_DIF_CHECK_GUARD_TAG | dev->dif_app_chk |
+			SCST_DIF_CHECK_REF_TAG;
+	return 0;
 }
 
 static int get_cdb_info_lba_3_len_1_256_write(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+					      const struct scst_sdbops *sdbops)
 {
-	int res = get_cdb_info_lba_3_len_1_256(cmd, sdbops);
+	const struct scst_device *dev = cmd->dev;
 
-	if (res != 0)
-		goto out;
-	else {
-		struct scst_device *dev = cmd->dev;
+	get_cdb_info_lba_3_len_1_256(cmd, sdbops);
 
-		if (dev->dev_dif_mode != SCST_DIF_MODE_NONE)
-			cmd->cmd_dif_actions = dev->dev_dif_wr_prot0_actions |
-				SCST_DIF_CHECK_GUARD_TAG | dev->dif_app_chk |
-				SCST_DIF_CHECK_REF_TAG;
-	}
-out:
-	return res;
+	if (dev->dev_dif_mode != SCST_DIF_MODE_NONE)
+		cmd->cmd_dif_actions = dev->dev_dif_wr_prot0_actions |
+			SCST_DIF_CHECK_GUARD_TAG | dev->dif_app_chk |
+			SCST_DIF_CHECK_REF_TAG;
+	return 0;
 }
 
 static int get_cdb_info_len_2(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+			      const struct scst_sdbops *sdbops)
 {
 	cmd->op_flags |= SCST_LBA_NOT_VALID;
 	cmd->lba = 0;
@@ -11793,7 +12023,7 @@ static int get_cdb_info_len_2(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_len_3(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+			      const struct scst_sdbops *sdbops)
 {
 	cmd->op_flags |= SCST_LBA_NOT_VALID;
 	cmd->lba = 0;
@@ -11803,7 +12033,7 @@ static int get_cdb_info_len_3(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_len_4(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+			      const struct scst_sdbops *sdbops)
 {
 	cmd->op_flags |= SCST_LBA_NOT_VALID;
 	cmd->lba = 0;
@@ -11813,7 +12043,7 @@ static int get_cdb_info_len_4(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_none(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+			     const struct scst_sdbops *sdbops)
 {
 	cmd->op_flags |= SCST_LBA_NOT_VALID;
 	cmd->lba = 0;
@@ -11826,7 +12056,7 @@ static int get_cdb_info_none(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_lba_2_none(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				   const struct scst_sdbops *sdbops)
 {
 	cmd->lba = get_unaligned_be16(cmd->cdb + sdbops->info_lba_off);
 
@@ -11838,7 +12068,7 @@ static int get_cdb_info_lba_2_none(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_lba_4_none(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				   const struct scst_sdbops *sdbops)
 {
 	cmd->lba = get_unaligned_be32(cmd->cdb + sdbops->info_lba_off);
 
@@ -11850,7 +12080,7 @@ static int get_cdb_info_lba_4_none(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_lba_8_none(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				   const struct scst_sdbops *sdbops)
 {
 	cmd->lba = get_unaligned_be64(cmd->cdb + sdbops->info_lba_off);
 
@@ -11862,7 +12092,7 @@ static int get_cdb_info_lba_8_none(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_lba_4_len_2(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				    const struct scst_sdbops *sdbops)
 {
 	cmd->lba = get_unaligned_be32(cmd->cdb + sdbops->info_lba_off);
 	cmd->bufflen = get_unaligned_be16(cmd->cdb + sdbops->info_len_off);
@@ -11871,12 +12101,9 @@ static int get_cdb_info_lba_4_len_2(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_read_10(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				const struct scst_sdbops *sdbops)
 {
-	int res = get_cdb_info_lba_4_len_2(cmd, sdbops);
-
-	if (res != 0)
-		return res;
+	get_cdb_info_lba_4_len_2(cmd, sdbops);
 
 #ifdef CONFIG_SCST_DIF_INJECT_CORRUPTED_TAGS
 	EXTRACHECKS_BUG_ON(cmd->cdb[0] != READ_10);
@@ -11886,63 +12113,46 @@ static int get_cdb_info_read_10(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_lba_4_len_2_wrprotect(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+					      const struct scst_sdbops *sdbops)
 {
-	int res = get_cdb_info_lba_4_len_2(cmd, sdbops);
-
-	if (res != 0)
-		return res;
-	else
-		return scst_parse_wrprotect(cmd);
+	get_cdb_info_lba_4_len_2(cmd, sdbops);
+	return scst_parse_wrprotect(cmd);
 }
 
-static inline int get_cdb_info_lba_4_len_4(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+static inline void get_cdb_info_lba_4_len_4(struct scst_cmd *cmd,
+					    const struct scst_sdbops *sdbops)
 {
 	cmd->lba = get_unaligned_be32(cmd->cdb + sdbops->info_lba_off);
 	cmd->bufflen = get_unaligned_be32(cmd->cdb + sdbops->info_len_off);
 	cmd->data_len = cmd->bufflen;
-	return 0;
 }
 
 static int get_cdb_info_lba_4_len_4_rdprotect(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+					      const struct scst_sdbops *sdbops)
 {
-	int res = get_cdb_info_lba_4_len_4(cmd, sdbops);
-
-	if (res != 0)
-		return res;
-	else
-		return scst_parse_rdprotect(cmd);
+	get_cdb_info_lba_4_len_4(cmd, sdbops);
+	return scst_parse_rdprotect(cmd);
 }
 
 static int get_cdb_info_lba_4_len_4_wrprotect(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+					      const struct scst_sdbops *sdbops)
 {
-	int res = get_cdb_info_lba_4_len_4(cmd, sdbops);
-
-	if (res != 0)
-		return res;
-	else
-		return scst_parse_wrprotect(cmd);
+	get_cdb_info_lba_4_len_4(cmd, sdbops);
+	return scst_parse_wrprotect(cmd);
 }
 
-static inline int get_cdb_info_lba_8_len_4(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+static inline void get_cdb_info_lba_8_len_4(struct scst_cmd *cmd,
+					    const struct scst_sdbops *sdbops)
 {
 	cmd->lba = get_unaligned_be64(cmd->cdb + sdbops->info_lba_off);
 	cmd->bufflen = get_unaligned_be32(cmd->cdb + sdbops->info_len_off);
 	cmd->data_len = cmd->bufflen;
-	return 0;
 }
 
 static int get_cdb_info_read_16(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				const struct scst_sdbops *sdbops)
 {
-	int res = get_cdb_info_lba_8_len_4(cmd, sdbops);
-
-	if (res != 0)
-		return res;
+	get_cdb_info_lba_8_len_4(cmd, sdbops);
 
 #ifdef CONFIG_SCST_DIF_INJECT_CORRUPTED_TAGS
 	EXTRACHECKS_BUG_ON(cmd->cdb[0] != READ_16);
@@ -11952,43 +12162,31 @@ static int get_cdb_info_read_16(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_lba_8_len_4_wrprotect(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+					      const struct scst_sdbops *sdbops)
 {
-	int res = get_cdb_info_lba_8_len_4(cmd, sdbops);
-
-	if (res != 0)
-		return res;
-	else
-		return scst_parse_wrprotect(cmd);
+	get_cdb_info_lba_8_len_4(cmd, sdbops);
+	return scst_parse_wrprotect(cmd);
 }
 
 static int get_cdb_info_lba_8_len_4_wrprotect32(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+						const struct scst_sdbops *sdbops)
 {
-	int res = get_cdb_info_lba_8_len_4(cmd, sdbops);
-
-	if (res != 0)
-		return res;
-	else
-		return scst_parse_wrprotect32(cmd);
+	get_cdb_info_lba_8_len_4(cmd, sdbops);
+	return scst_parse_wrprotect32(cmd);
 }
 
 static int get_cdb_info_lba_8_len_4_rdprotect32(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+						const struct scst_sdbops *sdbops)
 {
-	int res = get_cdb_info_lba_8_len_4(cmd, sdbops);
-
-	if (res != 0)
-		return res;
-	else
-		return scst_parse_rdprotect32(cmd);
+	get_cdb_info_lba_8_len_4(cmd, sdbops);
+	return scst_parse_rdprotect32(cmd);
 }
 
 static int get_cdb_info_write_same(struct scst_cmd *cmd,
 				   const struct scst_sdbops *sdbops,
 				   const bool ndob)
 {
-	const uint8_t ctrl_offs = cmd->cdb_len < 32 ? 1 : 10;
+	const u8 ctrl_offs = cmd->cdb_len < 32 ? 1 : 10;
 	const bool anchor = (cmd->cdb[ctrl_offs] >> 4) & 1;
 	const bool unmap  = (cmd->cdb[ctrl_offs] >> 3) & 1;
 
@@ -11997,7 +12195,7 @@ static int get_cdb_info_write_same(struct scst_cmd *cmd,
 			    " ANCHOR = %d; NDOB = %d)",
 			    scst_get_opcode_name(cmd), unmap, anchor, ndob);
 		scst_set_invalid_field_in_cdb(cmd, ctrl_offs,
-			SCST_INVAL_FIELD_BIT_OFFS_VALID | (ndob ? 0 : 4));
+					      SCST_INVAL_FIELD_BIT_OFFS_VALID | (ndob ? 0 : 4));
 		return 1;
 	}
 
@@ -12014,7 +12212,7 @@ static int get_cdb_info_write_same(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_write_same10(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				     const struct scst_sdbops *sdbops)
 {
 	cmd->lba = get_unaligned_be32(cmd->cdb + sdbops->info_lba_off);
 	cmd->data_len = get_unaligned_be16(cmd->cdb + sdbops->info_len_off);
@@ -12022,7 +12220,7 @@ static int get_cdb_info_write_same10(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_write_same16(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				     const struct scst_sdbops *sdbops)
 {
 	cmd->lba = get_unaligned_be64(cmd->cdb + sdbops->info_lba_off);
 	cmd->data_len = get_unaligned_be32(cmd->cdb + sdbops->info_len_off);
@@ -12030,7 +12228,7 @@ static int get_cdb_info_write_same16(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_write_same32(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				     const struct scst_sdbops *sdbops)
 {
 	cmd->lba = get_unaligned_be64(cmd->cdb + sdbops->info_lba_off);
 	cmd->data_len = get_unaligned_be32(cmd->cdb + sdbops->info_len_off);
@@ -12038,7 +12236,7 @@ static int get_cdb_info_write_same32(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_dyn_runtime_attr(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+					 const struct scst_sdbops *sdbops)
 {
 	/*
 	 * Read/write dyn runtime attr commands are non-standard, CDB len is 12
@@ -12055,7 +12253,7 @@ static int get_cdb_info_dyn_runtime_attr(struct scst_cmd *cmd,
  * Return: 0 on success or >0 if the SCSI command is invalid.
  */
 static int scst_set_cmd_from_cdb_info(struct scst_cmd *cmd,
-	const struct scst_sdbops *ptr)
+				      const struct scst_sdbops *ptr)
 {
 	int res;
 
@@ -12089,7 +12287,7 @@ static int scst_set_cmd_from_cdb_info(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_var_len(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				const struct scst_sdbops *sdbops)
 {
 	int res;
 	/*
@@ -12101,9 +12299,9 @@ static int get_cdb_info_var_len(struct scst_cmd *cmd,
 		{.ops = 0x7F, .devkey = "O               ",
 		 .info_op_name = "READ(32)",
 		 .info_data_direction = SCST_DATA_READ,
-		 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|
+		 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED |
 #ifdef CONFIG_SCST_TEST_IO_IN_SIRQ
-			 SCST_TEST_IO_IN_SIRQ_ALLOWED|
+			 SCST_TEST_IO_IN_SIRQ_ALLOWED |
 #endif
 			 SCST_WRITE_EXCL_ALLOWED,
 		 .info_lba_off = 12, .info_lba_len = 8,
@@ -12112,16 +12310,16 @@ static int get_cdb_info_var_len(struct scst_cmd *cmd,
 		{.ops = 0x7F, .devkey = "O               ",
 		 .info_op_name = "VERIFY(32)",
 		 .info_data_direction = SCST_DATA_UNKNOWN,
-		 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|SCST_WRITE_EXCL_ALLOWED,
+		 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED | SCST_WRITE_EXCL_ALLOWED,
 		 .info_lba_off = 12, .info_lba_len = 8,
 		 .info_len_off = 28, .info_len_len = 4,
 		 .get_cdb_info = get_cdb_info_verify32},
 		{.ops = 0x7F, .devkey = "O               ",
 		 .info_op_name = "WRITE(32)",
 		 .info_data_direction = SCST_DATA_WRITE,
-		 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|
+		 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED |
 #ifdef CONFIG_SCST_TEST_IO_IN_SIRQ
-			SCST_TEST_IO_IN_SIRQ_ALLOWED|
+			SCST_TEST_IO_IN_SIRQ_ALLOWED |
 #endif
 			SCST_WRITE_MEDIUM,
 		 .info_lba_off = 12, .info_lba_len = 8,
@@ -12130,14 +12328,14 @@ static int get_cdb_info_var_len(struct scst_cmd *cmd,
 		{.ops = 0x7F, .devkey = "O               ",
 		 .info_op_name = "WRITE AND VERIFY(32)",
 		 .info_data_direction = SCST_DATA_WRITE,
-		 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|SCST_WRITE_MEDIUM,
+		 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED | SCST_WRITE_MEDIUM,
 		 .info_lba_off = 12, .info_lba_len = 8,
 		 .info_len_off = 28, .info_len_len = 4,
 		 .get_cdb_info = get_cdb_info_lba_8_len_4_wrprotect32},
 		{.ops = 0x7F, .devkey = "O               ",
 		 .info_op_name = "WRITE SAME(32)",
 		 .info_data_direction = SCST_DATA_WRITE,
-		 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED|SCST_WRITE_MEDIUM,
+		 .info_op_flags = SCST_TRANSFER_LEN_TYPE_FIXED | SCST_WRITE_MEDIUM,
 		 .info_lba_off = 12, .info_lba_len = 8,
 		 .info_len_off = 28, .info_len_len = 4,
 		 .get_cdb_info = get_cdb_info_write_same32},
@@ -12152,19 +12350,20 @@ static int get_cdb_info_var_len(struct scst_cmd *cmd,
 	/* i is unsigned, so this will handle subcodes < READ_32 as well */
 	if (unlikely(i >= ARRAY_SIZE(scst_scsi_op32_table))) {
 		TRACE(TRACE_MINOR, "Too big cmd index %d for 0x7F CDB (cmd %p)",
-			i, cmd);
+		      i, cmd);
 		goto out_unknown;
 	}
 
 	ptr = &scst_scsi_op32_table[i];
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0 /* not possible */
-	if (unlikely(ptr == NULL))
+	if (unlikely(!ptr))
 		goto out_unknown;
 #endif
 
 	if (unlikely(cmd->cdb[7] != 0x18)) {
-		TRACE(TRACE_MINOR, "Incorrect ADDITIONAL CDB LENGTH %d for "
-			"0x7F CDB (cmd %p)", cmd->cdb[7], cmd);
+		TRACE(TRACE_MINOR, "Incorrect ADDITIONAL CDB LENGTH %d for 0x7F CDB (cmd %p)",
+		      cmd->cdb[7], cmd);
 		cmd->op_flags |= SCST_LBA_NOT_VALID;
 		scst_set_invalid_field_in_cdb(cmd, 7, 0);
 		res = 1; /* command invalid */
@@ -12179,7 +12378,7 @@ out:
 
 out_unknown:
 	TRACE(TRACE_MINOR, "Unknown opcode 0x%x, subcode %d for type %d",
-		cmd->cdb[0], subcode, cmd->dev->type);
+	      cmd->cdb[0], subcode, cmd->dev->type);
 	cmd->op_flags &= ~SCST_INFO_VALID;
 	res = -1; /* command unknown */
 	goto out;
@@ -12195,13 +12394,13 @@ static int get_cdb_info_compare_and_write(struct scst_cmd *cmd,
 }
 
 static int get_cdb_info_ext_copy(struct scst_cmd *cmd,
-	const struct scst_sdbops *sdbops)
+				 const struct scst_sdbops *sdbops)
 {
 	if (unlikely(cmd->cdb[1] != 0)) {
 		PRINT_WARNING("Not supported %s service action 0x%x",
-			scst_get_opcode_name(cmd), cmd->cdb[1]);
+			      scst_get_opcode_name(cmd), cmd->cdb[1]);
 		scst_set_invalid_field_in_cdb(cmd, 1,
-			0 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
+					      SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		return 1;
 	}
 
@@ -12320,7 +12519,7 @@ static int get_cdb_info_min(struct scst_cmd *cmd,
 	case MI_REPORT_SUPPORTED_OPERATION_CODES:
 		cmd->op_name = "REPORT SUPPORTED OPERATION CODES";
 		cmd->op_flags |= SCST_WRITE_EXCL_ALLOWED;
-		if (cmd->devt->get_supported_opcodes != NULL)
+		if (cmd->devt->get_supported_opcodes)
 			cmd->op_flags |= SCST_LOCAL_CMD | SCST_FULLY_LOCAL_CMD;
 		break;
 	case MI_REPORT_SUPPORTED_TASK_MANAGEMENT_FUNCTIONS:
@@ -12375,7 +12574,7 @@ int scst_get_cdb_info(struct scst_cmd *cmd)
 {
 	int dev_type = cmd->dev->type;
 	int i, res = 0;
-	uint8_t op;
+	u8 op;
 	const struct scst_sdbops *ptr = NULL;
 
 	TRACE_ENTRY();
@@ -12383,14 +12582,14 @@ int scst_get_cdb_info(struct scst_cmd *cmd)
 	op = cmd->cdb[0];	/* get clear opcode */
 
 	TRACE_DBG("opcode=%02x, cdblen=%d bytes, dev_type=%d", op,
-		SCST_GET_CDB_LEN(op), dev_type);
+		  SCST_GET_CDB_LEN(op), dev_type);
 
 	i = scst_scsi_op_list[op];
 	while (i < SCST_CDB_TBL_SIZE && scst_scsi_op_table[i].ops == op) {
 		if (scst_scsi_op_table[i].devkey[dev_type] != SCST_CDB_NOTSUPP) {
 			ptr = &scst_scsi_op_table[i];
 			TRACE_DBG("op = 0x%02x+'%c%c%c%c%c%c%c%c%c%c'+<%s>",
-			      ptr->ops, ptr->devkey[0],	/* disk     */
+				  ptr->ops, ptr->devkey[0],	/* disk     */
 			      ptr->devkey[1],	/* tape     */
 			      ptr->devkey[2],	/* printer */
 			      ptr->devkey[3],	/* cpu      */
@@ -12401,9 +12600,8 @@ int scst_get_cdb_info(struct scst_cmd *cmd)
 			      ptr->devkey[8],	/* changer */
 			      ptr->devkey[9],	/* commdev */
 			      ptr->info_op_name);
-			TRACE_DBG("data direction %d, op flags 0x%x, lba off %d, "
-				"lba len %d, len off %d, len of len %d",
-				ptr->info_data_direction, ptr->info_op_flags,
+			TRACE_DBG("data direction %d, op flags 0x%x, lba off %d, lba len %d, len off %d, len of len %d",
+				  ptr->info_data_direction, ptr->info_op_flags,
 				ptr->info_lba_off, ptr->info_lba_len,
 				ptr->info_len_off, ptr->info_len_len);
 			break;
@@ -12411,7 +12609,7 @@ int scst_get_cdb_info(struct scst_cmd *cmd)
 		i++;
 	}
 
-	if (unlikely(ptr == NULL)) {
+	if (unlikely(!ptr)) {
 		/* opcode not found or now not used */
 		TRACE(TRACE_MINOR, "Unknown opcode 0x%x for type %d", op,
 		      dev_type);
@@ -12429,9 +12627,9 @@ out:
 EXPORT_SYMBOL_GPL(scst_get_cdb_info);
 
 /* Packs SCST LUN back to SCSI form */
-__be64 scst_pack_lun(const uint64_t lun, enum scst_lun_addr_method addr_method)
+__be64 scst_pack_lun(const u64 lun, enum scst_lun_addr_method addr_method)
 {
-	uint64_t res = 0;
+	u64 res = 0;
 
 	if (lun) {
 		res = (addr_method << 14) | (lun & 0x3fff);
@@ -12448,9 +12646,9 @@ EXPORT_SYMBOL(scst_pack_lun);
  * order (big endian). Supports three LUN addressing methods: peripheral, flat
  * and logical unit. See also SAM-2, section 4.9.4 (page 40).
  */
-uint64_t scst_unpack_lun(const uint8_t *lun, int len)
+u64 scst_unpack_lun(const u8 *lun, int len)
 {
-	uint64_t res = NO_SUCH_LUN;
+	u64 res = NO_SUCH_LUN;
 	int address_method;
 
 	TRACE_ENTRY();
@@ -12461,21 +12659,21 @@ uint64_t scst_unpack_lun(const uint8_t *lun, int len)
 	case 2:
 		break;
 	case 8:
-		if ((*((__be64 const *)lun) & cpu_to_be64(0x0000FFFFFFFFFFFFLL)) != 0)
+		if (get_unaligned_be64(lun) & 0x0000FFFFFFFFFFFFULL)
 			goto out_err;
 		break;
 	case 4:
-		if (*((__be16 const *)&lun[2]) != 0)
+		if (get_unaligned_be16(lun + 2) != 0)
 			goto out_err;
 		break;
 	case 6:
-		if (*((__be32 const *)&lun[2]) != 0)
+		if (get_unaligned_be32(lun + 2) != 0)
 			goto out_err;
 		break;
 	case 1:
 	case 0:
-		PRINT_ERROR("Illegal lun length %d, expected 2 bytes "
-			    "or more", len);
+		PRINT_ERROR("Illegal lun length %d, expected 2 bytes or more",
+			    len);
 		goto out;
 	default:
 		goto out_err;
@@ -12524,13 +12722,11 @@ int scst_calc_block_shift(int sector_size)
 	if (sector_size == 0)
 		sector_size = 512;
 
-	block_shift = ilog2(sector_size);
-	WARN_ONCE(1 << block_shift != sector_size, "1 << %d != %d\n",
-		  block_shift, sector_size);
-
-	if (block_shift < 9) {
+	if (sector_size < 512 || !is_power_of_2(sector_size)) {
 		PRINT_ERROR("Wrong sector size %d", sector_size);
 		block_shift = -1;
+	} else {
+		block_shift = ilog2(sector_size);
 	}
 
 	TRACE_EXIT_RES(block_shift);
@@ -12577,14 +12773,12 @@ static inline int scst_generic_parse(struct scst_cmd *cmd, const int timeout[3])
 				shift_left_overflows(cmd->data_len, block_shift) ||
 				shift_left_overflows(cmd->out_bufflen, block_shift);
 		if (unlikely(overflow)) {
-			PRINT_WARNING("bufflen %u, data_len %llu or out_bufflen"
-				      " %u too large for device %s (block size"
-				      " %u)", cmd->bufflen, cmd->data_len,
+			PRINT_WARNING("bufflen %u, data_len %llu or out_bufflen %u too large for device %s (block size %u)",
+				      cmd->bufflen, cmd->data_len,
 				      cmd->out_bufflen, cmd->dev->virt_name,
 				      1 << block_shift);
 			PRINT_BUFFER("CDB", cmd->cdb, cmd->cdb_len);
-			scst_set_cmd_error(cmd, SCST_LOAD_SENSE(
-					scst_sense_block_out_range_error));
+			scst_set_cmd_error(cmd, SCST_LOAD_SENSE(scst_sense_block_out_range_error));
 			goto out;
 		}
 		cmd->bufflen = cmd->bufflen << block_shift;
@@ -12595,10 +12789,9 @@ static inline int scst_generic_parse(struct scst_cmd *cmd, const int timeout[3])
 	if (unlikely(!(cmd->op_flags & SCST_LBA_NOT_VALID) &&
 		     shift_left_overflows(cmd->lba, block_shift))) {
 		PRINT_WARNING("offset %llu * %u >= 2**63 for device %s (len %lld)",
-			   cmd->lba, 1 << block_shift, cmd->dev->virt_name,
+			      cmd->lba, 1 << block_shift, cmd->dev->virt_name,
 			   cmd->data_len);
-		scst_set_cmd_error(cmd, SCST_LOAD_SENSE(
-					scst_sense_block_out_range_error));
+		scst_set_cmd_error(cmd, SCST_LOAD_SENSE(scst_sense_block_out_range_error));
 		goto out;
 	}
 
@@ -12607,7 +12800,7 @@ static inline int scst_generic_parse(struct scst_cmd *cmd, const int timeout[3])
 
 out:
 	TRACE_DBG("res %d, bufflen %d, data_len %lld, direct %d", res,
-		cmd->bufflen, (long long)cmd->data_len, cmd->data_direction);
+		  cmd->bufflen, (long long)cmd->data_len, cmd->data_direction);
 
 	TRACE_EXIT_RES(res);
 	return res;
@@ -12626,7 +12819,15 @@ int scst_sbc_generic_parse(struct scst_cmd *cmd)
 		[SCST_LONG_TIMEOUT] = SCST_GENERIC_DISK_LONG_TIMEOUT,
 		[SCST_BOTH_TIMEOUTS] = SCST_GENERIC_DISK_LONG_TIMEOUT,
 	};
+	/*
+	 * Verify the numeric protocol constant at compile time.
+	 */
+	/* cppcheck-suppress knownConditionTrueFalse */
 	BUILD_BUG_ON(SCST_SMALL_TIMEOUT != 1);
+	/*
+	 * Verify the numeric protocol constant at compile time.
+	 */
+	/* cppcheck-suppress knownConditionTrueFalse */
 	BUILD_BUG_ON(SCST_LONG_TIMEOUT != 2);
 	BUILD_BUG_ON(SCST_BOTH_TIMEOUTS != 3);
 
@@ -12647,7 +12848,15 @@ int scst_cdrom_generic_parse(struct scst_cmd *cmd)
 		[SCST_LONG_TIMEOUT] = SCST_GENERIC_CDROM_LONG_TIMEOUT,
 		[SCST_BOTH_TIMEOUTS] = SCST_GENERIC_CDROM_LONG_TIMEOUT,
 	};
+	/*
+	 * Verify the numeric protocol constant at compile time.
+	 */
+	/* cppcheck-suppress knownConditionTrueFalse */
 	BUILD_BUG_ON(SCST_SMALL_TIMEOUT != 1);
+	/*
+	 * Verify the numeric protocol constant at compile time.
+	 */
+	/* cppcheck-suppress knownConditionTrueFalse */
 	BUILD_BUG_ON(SCST_LONG_TIMEOUT != 2);
 	BUILD_BUG_ON(SCST_BOTH_TIMEOUTS != 3);
 
@@ -12669,7 +12878,15 @@ int scst_modisk_generic_parse(struct scst_cmd *cmd)
 		[SCST_LONG_TIMEOUT] = SCST_GENERIC_MODISK_LONG_TIMEOUT,
 		[SCST_BOTH_TIMEOUTS] = SCST_GENERIC_MODISK_LONG_TIMEOUT,
 	};
+	/*
+	 * Verify the numeric protocol constant at compile time.
+	 */
+	/* cppcheck-suppress knownConditionTrueFalse */
 	BUILD_BUG_ON(SCST_SMALL_TIMEOUT != 1);
+	/*
+	 * Verify the numeric protocol constant at compile time.
+	 */
+	/* cppcheck-suppress knownConditionTrueFalse */
 	BUILD_BUG_ON(SCST_LONG_TIMEOUT != 2);
 	BUILD_BUG_ON(SCST_BOTH_TIMEOUTS != 3);
 
@@ -12695,30 +12912,35 @@ int scst_tape_generic_parse(struct scst_cmd *cmd)
 	 */
 
 	if (cmd->op_flags & SCST_TRANSFER_LEN_TYPE_FIXED && cmd->cdb[1] & 1) {
-		uint32_t block_size = cmd->dev->block_size;
-		uint32_t block_shift = cmd->dev->block_shift;
-		bool overflow = shift_left_overflows(cmd->bufflen, block_shift) ||
-				shift_left_overflows(cmd->data_len, block_shift) ||
-				shift_left_overflows(cmd->out_bufflen, block_shift);
+		u32 block_size = cmd->dev->block_size;
+		u64 max_blocks = LLONG_MAX;
+		bool overflow;
+
+		/* Tape block sizes need not be powers of two. */
+		if (block_size)
+			do_div(max_blocks, block_size);
+		overflow = !block_size || cmd->bufflen < 0 || cmd->data_len < 0 ||
+			   cmd->out_bufflen < 0 ||
+			   cmd->bufflen > INT_MAX / block_size ||
+			   cmd->out_bufflen > INT_MAX / block_size ||
+			   cmd->data_len > max_blocks;
 
 		BUILD_BUG_ON(sizeof(cmd->bufflen) != 4);
 		BUILD_BUG_ON(sizeof(cmd->out_bufflen) != 4);
 		if (unlikely(overflow)) {
-			PRINT_WARNING("bufflen %u, data_len %llu or out_bufflen"
-				      " %u too large for device %s (block size"
-				      " %u)", cmd->bufflen,
+			PRINT_WARNING("bufflen %u, data_len %llu or out_bufflen %u too large for device %s (block size %u)",
+				      cmd->bufflen,
 				      cmd->data_len, cmd->out_bufflen,
 				      cmd->dev->virt_name, block_size);
 			PRINT_BUFFER("CDB", cmd->cdb, cmd->cdb_len);
-			scst_set_cmd_error(cmd, SCST_LOAD_SENSE(
-					scst_sense_block_out_range_error));
+			scst_set_cmd_error(cmd, SCST_LOAD_SENSE(scst_sense_block_out_range_error));
 			res = -EINVAL;
 			goto out;
 		}
 
-		cmd->bufflen <<= block_shift;
-		cmd->out_bufflen <<= block_shift;
-		cmd->data_len <<= block_shift;
+		cmd->bufflen *= block_size;
+		cmd->out_bufflen *= block_size;
+		cmd->data_len *= block_size;
 	}
 
 	if ((cmd->op_flags & (SCST_SMALL_TIMEOUT | SCST_LONG_TIMEOUT)) == 0)
@@ -12745,6 +12967,7 @@ static int scst_null_parse(struct scst_cmd *cmd)
 	 * therefore change them only if necessary
 	 */
 
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 	switch (cmd->cdb[0]) {
 	default:
@@ -12754,7 +12977,7 @@ static int scst_null_parse(struct scst_cmd *cmd)
 #endif
 
 	TRACE_DBG("res %d bufflen %d direct %d",
-	      res, cmd->bufflen, cmd->data_direction);
+		  res, cmd->bufflen, cmd->data_direction);
 
 	TRACE_EXIT();
 	return res;
@@ -12844,7 +13067,7 @@ int scst_do_internal_parsing(struct scst_cmd *cmd)
 		break;
 	default:
 		PRINT_ERROR("Internal parse for type %d not supported",
-			cmd->dev->type);
+			    cmd->dev->type);
 		goto out_hw_err;
 	}
 
@@ -12877,7 +13100,7 @@ out_abn:
  * Generic dev_done() for block (SBC) devices
  */
 int scst_block_generic_dev_done(struct scst_cmd *cmd,
-	void (*set_block_shift)(struct scst_cmd *cmd, int block_shift))
+				void (*set_block_shift)(struct scst_cmd *cmd, int block_shift))
 {
 	int opcode = cmd->cdb[0];
 	int res = SCST_CMD_STATE_DEFAULT;
@@ -12895,12 +13118,20 @@ int scst_block_generic_dev_done(struct scst_cmd *cmd,
 	if (unlikely(opcode == READ_CAPACITY ||
 		     (opcode == SERVICE_ACTION_IN_16 &&
 		      cmd->cdb[1] == SAI_READ_CAPACITY_16))) {
-		if (scst_cmd_completed_good(cmd)) {
+		/*
+		 * A command can fail with a host byte set, e.g. DID_NO_CONNECT
+		 * when the backend device has gone offline, while its status
+		 * byte is still GOOD. Such a command, or one that has been
+		 * aborted, carries no backend data, so don't parse its buffer.
+		 */
+		if (scst_cmd_completed_good(cmd) && !cmd->host_status &&
+		    !test_bit(SCST_CMD_ABORTED, &cmd->cmd_flags)) {
 			/* Always keep track of disk capacity */
 			int buffer_size, sector_size, sh;
-			uint8_t *buffer;
+			u8 *buffer;
 
-			buffer_size = scst_get_buf_full(cmd, &buffer, false);
+			/* Inspect the data returned by the backend, including split SGs. */
+			buffer_size = scst_get_buf_full(cmd, &buffer, true);
 			sect_sz_off = opcode == READ_CAPACITY ? 4 : 8;
 			if (buffer_size < sect_sz_off + 4) {
 				scst_put_buf_full(cmd, buffer);
@@ -12908,14 +13139,16 @@ int scst_block_generic_dev_done(struct scst_cmd *cmd,
 			}
 			sector_size = get_unaligned_be32(&buffer[sect_sz_off]);
 			scst_put_buf_full(cmd, buffer);
-			if (sector_size != 0) {
-				sh = scst_calc_block_shift(sector_size);
-				set_block_shift(cmd, sh);
-				TRACE_DBG("block_shift %d", sh);
-			} else {
-				PRINT_ERROR("Sector size in %s response is 0",
-					    cmd->op_name);
+			sh = sector_size ? scst_calc_block_shift(sector_size) : -1;
+			if (sh < 0) {
+				PRINT_ERROR("Invalid sector size %u in %s response",
+					    sector_size, cmd->op_name);
+				scst_set_cmd_error(cmd,
+						   SCST_LOAD_SENSE(scst_sense_internal_failure));
+				goto out;
 			}
+			set_block_shift(cmd, sh);
+			TRACE_DBG("block_shift %d", sh);
 		}
 	}
 
@@ -12931,12 +13164,12 @@ EXPORT_SYMBOL_GPL(scst_block_generic_dev_done);
  * Generic dev_done() for tape devices
  */
 int scst_tape_generic_dev_done(struct scst_cmd *cmd,
-	void (*set_block_size)(struct scst_cmd *cmd, int block_shift))
+			       void (*set_block_size)(struct scst_cmd *cmd, int block_shift))
 {
 	int opcode = cmd->cdb[0];
 	int res = SCST_CMD_STATE_DEFAULT;
 	int buffer_size, bs;
-	uint8_t *buffer = NULL;
+	u8 *buffer = NULL;
 
 	TRACE_ENTRY();
 
@@ -12950,7 +13183,7 @@ int scst_tape_generic_dev_done(struct scst_cmd *cmd,
 		if (unlikely(buffer_size <= 0)) {
 			if (buffer_size < 0) {
 				PRINT_ERROR("%s: Unable to get the buffer (%d)",
-					__func__, buffer_size);
+					    __func__, buffer_size);
 			}
 			goto out;
 		}
@@ -12992,56 +13225,51 @@ out:
 }
 EXPORT_SYMBOL_GPL(scst_tape_generic_dev_done);
 
-typedef void (*scst_set_cdb_lba_fn_t)(struct scst_cmd *cmd, int64_t lba);
+typedef void (*scst_set_cdb_lba_fn_t)(struct scst_cmd *cmd, s64 lba);
 
-static void scst_set_cdb_lba1(struct scst_cmd *cmd, int64_t lba)
+static void scst_set_cdb_lba1(struct scst_cmd *cmd, s64 lba)
 {
 	TRACE_ENTRY();
 
 	cmd->cdb[cmd->lba_off] = lba;
 
 	TRACE_EXIT();
-	return;
 }
 
-static void scst_set_cdb_lba2(struct scst_cmd *cmd, int64_t lba)
+static void scst_set_cdb_lba2(struct scst_cmd *cmd, s64 lba)
 {
 	TRACE_ENTRY();
 
 	put_unaligned_be16(lba, &cmd->cdb[cmd->lba_off]);
 
 	TRACE_EXIT();
-	return;
 }
 
-static void scst_set_cdb_lba3(struct scst_cmd *cmd, int64_t lba)
+static void scst_set_cdb_lba3(struct scst_cmd *cmd, s64 lba)
 {
 	TRACE_ENTRY();
 
 	put_unaligned_be24(lba, &cmd->cdb[cmd->lba_off]);
 
 	TRACE_EXIT();
-	return;
 }
 
-static void scst_set_cdb_lba4(struct scst_cmd *cmd, int64_t lba)
+static void scst_set_cdb_lba4(struct scst_cmd *cmd, s64 lba)
 {
 	TRACE_ENTRY();
 
 	put_unaligned_be32(lba, &cmd->cdb[cmd->lba_off]);
 
 	TRACE_EXIT();
-	return;
 }
 
-static void scst_set_cdb_lba8(struct scst_cmd *cmd, int64_t lba)
+static void scst_set_cdb_lba8(struct scst_cmd *cmd, s64 lba)
 {
 	TRACE_ENTRY();
 
 	put_unaligned_be64(lba, &cmd->cdb[cmd->lba_off]);
 
 	TRACE_EXIT();
-	return;
 }
 
 static const scst_set_cdb_lba_fn_t scst_set_cdb_lba_fns[9] = {
@@ -13052,7 +13280,7 @@ static const scst_set_cdb_lba_fn_t scst_set_cdb_lba_fns[9] = {
 	[8] = scst_set_cdb_lba8,
 };
 
-int scst_set_cdb_lba(struct scst_cmd *cmd, int64_t lba)
+int scst_set_cdb_lba(struct scst_cmd *cmd, s64 lba)
 {
 	int res;
 
@@ -13079,7 +13307,6 @@ static void scst_set_cdb_transf_len1(struct scst_cmd *cmd, int len)
 	cmd->cdb[cmd->len_off] = len;
 
 	TRACE_EXIT();
-	return;
 }
 
 static void scst_set_cdb_transf_len2(struct scst_cmd *cmd, int len)
@@ -13089,7 +13316,6 @@ static void scst_set_cdb_transf_len2(struct scst_cmd *cmd, int len)
 	put_unaligned_be16(len, &cmd->cdb[cmd->len_off]);
 
 	TRACE_EXIT();
-	return;
 }
 
 static void scst_set_cdb_transf_len3(struct scst_cmd *cmd, int len)
@@ -13099,7 +13325,6 @@ static void scst_set_cdb_transf_len3(struct scst_cmd *cmd, int len)
 	put_unaligned_be24(len, &cmd->cdb[cmd->len_off]);
 
 	TRACE_EXIT();
-	return;
 }
 
 static void scst_set_cdb_transf_len4(struct scst_cmd *cmd, int len)
@@ -13109,7 +13334,6 @@ static void scst_set_cdb_transf_len4(struct scst_cmd *cmd, int len)
 	put_unaligned_be32(len, &cmd->cdb[cmd->len_off]);
 
 	TRACE_EXIT();
-	return;
 }
 
 static void scst_set_cdb_transf_len8(struct scst_cmd *cmd, int len)
@@ -13119,7 +13343,6 @@ static void scst_set_cdb_transf_len8(struct scst_cmd *cmd, int len)
 	put_unaligned_be64(len, &cmd->cdb[cmd->len_off]);
 
 	TRACE_EXIT();
-	return;
 }
 
 static const scst_set_cdb_transf_len_fn_t scst_set_cdb_transf_len_fns[9] = {
@@ -13147,24 +13370,23 @@ int scst_set_cdb_transf_len(struct scst_cmd *cmd, int len)
 EXPORT_SYMBOL_GPL(scst_set_cdb_transf_len);
 
 static void scst_check_internal_sense(struct scst_device *dev, int result,
-	uint8_t *sense, int sense_len)
+				      u8 *sense, int sense_len)
 {
 	TRACE_ENTRY();
 
 	if (host_byte(result) == DID_RESET) {
 		int sl;
 
-		TRACE(TRACE_MGMT, "DID_RESET received for device %s, "
-			"triggering reset UA", dev->virt_name);
+		TRACE(TRACE_MGMT, "DID_RESET received for device %s, triggering reset UA",
+		      dev->virt_name);
 		sl = scst_set_sense(sense, sense_len, dev->d_sense,
-			SCST_LOAD_SENSE(scst_sense_reset_UA));
+				    SCST_LOAD_SENSE(scst_sense_reset_UA));
 		scst_dev_check_set_UA(dev, NULL, sense, sl);
 	} else if ((result & 0xff) == SAM_STAT_CHECK_CONDITION &&
 		   scst_is_ua_sense(sense, sense_len))
 		scst_dev_check_set_UA(dev, NULL, sense, sense_len);
 
 	TRACE_EXIT();
-	return;
 }
 
 /*
@@ -13203,8 +13425,8 @@ EXPORT_SYMBOL(scst_to_tgt_dma_dir);
  * !! scst_unblock_aborted_cmds() must be called after this function !!
  */
 void scst_process_reset(struct scst_device *dev,
-	struct scst_session *originator, struct scst_cmd *exclude_cmd,
-	struct scst_mgmt_cmd *mcmd, bool setUA)
+			const struct scst_session *originator, const struct scst_cmd *exclude_cmd,
+	struct scst_mgmt_cmd *mcmd, bool set_ua)
 {
 	struct scst_tgt_dev *tgt_dev;
 	struct scst_cmd *cmd;
@@ -13222,9 +13444,10 @@ void scst_process_reset(struct scst_device *dev,
 	dev->dev_double_ua_possible = 1;
 
 	list_for_each_entry(tgt_dev, &dev->dev_tgt_dev_list,
-			dev_tgt_dev_list_entry) {
+			    dev_tgt_dev_list_entry) {
 		struct scst_session *sess = tgt_dev->sess;
 
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0 /* Clearing UAs and last sense isn't required by SAM and it
        * looks to be better to not clear them to not loose important
        * events, so let's disable it.
@@ -13232,22 +13455,27 @@ void scst_process_reset(struct scst_device *dev,
 		spin_lock_bh(&tgt_dev->tgt_dev_lock);
 		scst_free_all_UA(tgt_dev);
 		memset(tgt_dev->tgt_dev_sense, 0,
-			sizeof(tgt_dev->tgt_dev_sense));
+		       sizeof(tgt_dev->tgt_dev_sense));
 		spin_unlock_bh(&tgt_dev->tgt_dev_lock);
 #endif
 
 		spin_lock_irq(&sess->sess_list_lock);
 
 		TRACE_DBG("Searching in sess cmd list (sess=%p)", sess);
+		/*
+		 * The list cursor visits linked commands under sess_list_lock. A NULL exclusion
+		 * cannot equal a linked command.
+		 * clang-suppress core.NullDereference: Dereference of null pointer
+		 */
 		list_for_each_entry(cmd, &sess->sess_cmd_list,
-					sess_cmd_list_entry) {
+				    sess_cmd_list_entry) {
 			if (cmd == exclude_cmd)
 				continue;
-			if ((cmd->tgt_dev == tgt_dev) ||
-			    ((cmd->tgt_dev == NULL) &&
-			     (cmd->lun == tgt_dev->lun))) {
+			if (cmd->tgt_dev == tgt_dev ||
+			    (!cmd->tgt_dev &&
+			     cmd->lun == tgt_dev->lun)) {
 				scst_abort_cmd(cmd, mcmd,
-					(tgt_dev->sess != originator), 0);
+					       (tgt_dev->sess != originator), 0);
 			}
 		}
 		spin_unlock_irq(&sess->sess_list_lock);
@@ -13258,12 +13486,12 @@ void scst_process_reset(struct scst_device *dev,
 	 * release them as part of clearing ACA
 	 */
 	list_for_each_entry(tgt_dev, &dev->dev_tgt_dev_list,
-			dev_tgt_dev_list_entry) {
+			    dev_tgt_dev_list_entry) {
 		scst_clear_aca(tgt_dev, (tgt_dev->sess != originator));
 	}
 
-	if (setUA) {
-		uint8_t sense_buffer[SCST_STANDARD_SENSE_LEN];
+	if (set_ua) {
+		u8 sense_buffer[SCST_STANDARD_SENSE_LEN];
 		int sl = scst_set_sense(sense_buffer, sizeof(sense_buffer),
 			dev->d_sense, SCST_LOAD_SENSE(scst_sense_reset_UA));
 		/*
@@ -13281,7 +13509,6 @@ void scst_process_reset(struct scst_device *dev,
 	}
 
 	TRACE_EXIT();
-	return;
 }
 
 /* Caller must hold tgt_dev->tgt_dev_lock. */
@@ -13295,7 +13522,7 @@ void scst_tgt_dev_del_free_UA(struct scst_tgt_dev *tgt_dev,
 }
 
 /* No locks, no IRQ or IRQ-disabled context allowed */
-int scst_set_pending_UA(struct scst_cmd *cmd, uint8_t *buf, int *size)
+int scst_set_pending_UA(struct scst_cmd *cmd, u8 *buf, int *size)
 {
 	int res = 0, i;
 	struct scst_tgt_dev_UA *UA_entry;
@@ -13325,13 +13552,14 @@ again:
 		TRACE_DBG("SCST_TGT_DEV_UA_PENDING set, but UA_list empty");
 		res = -1;
 		goto out_unlock;
-	} else
-		TRACE_MGMT_DBG("Setting pending UA cmd %p (tgt_dev %p, dev %s, "
-			"initiator %s)", cmd, cmd->tgt_dev, cmd->dev->virt_name,
+	} else {
+		TRACE_MGMT_DBG("Setting pending UA cmd %p (tgt_dev %p, dev %s, initiator %s)",
+			       cmd, cmd->tgt_dev, cmd->dev->virt_name,
 			cmd->sess->initiator_name);
+	}
 
 	UA_entry = list_first_entry(&cmd->tgt_dev->UA_list, typeof(*UA_entry),
-			      UA_list_entry);
+				    UA_list_entry);
 
 	TRACE_DBG("Setting pending UA %p to cmd %p", UA_entry, cmd);
 
@@ -13345,15 +13573,20 @@ again:
 
 		rcu_read_lock();
 		for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-			struct list_head *head = &sess->sess_tgt_dev_list[i];
+			const struct list_head *head = &sess->sess_tgt_dev_list[i];
 			struct scst_tgt_dev *tgt_dev;
 
 			list_for_each_entry_rcu(tgt_dev, head,
-					sess_tgt_dev_list_entry) {
+						sess_tgt_dev_list_entry) {
 				/*
 				 * Lockdep reports a false positive here before
 				 * kernel version v5.1.
 				 */
+				/*
+				 * The initial lock is dropped before locking the device set;
+				 * first prevents reentry.
+				 */
+				/* coccinelle-suppress double_lock ; See the contract above. */
 				spin_lock(&tgt_dev->tgt_dev_lock);
 			}
 		}
@@ -13364,15 +13597,15 @@ again:
 		goto again;
 	}
 
-	if (buf == NULL) {
+	if (!buf) {
 		if (scst_set_cmd_error_sense(cmd, UA_entry->UA_sense_buffer,
-				UA_entry->UA_valid_sense_len) != 0)
+					     UA_entry->UA_valid_sense_len) != 0)
 			goto out_unlock;
 	} else {
 		sBUG_ON(*size == 0);
 		if (UA_entry->UA_valid_sense_len > *size) {
-			TRACE(TRACE_MINOR, "%s: Being returned UA truncated "
-				"to size %d (needed %d)", cmd->op_name,
+			TRACE(TRACE_MINOR, "%s: Being returned UA truncated to size %d (needed %d)",
+			      cmd->op_name,
 				*size, UA_entry->UA_valid_sense_len);
 			*size = UA_entry->UA_valid_sense_len;
 		}
@@ -13387,22 +13620,21 @@ again:
 
 	if (UA_entry->global_UA) {
 		for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-			struct list_head *head = &sess->sess_tgt_dev_list[i];
+			const struct list_head *head = &sess->sess_tgt_dev_list[i];
 			struct scst_tgt_dev *tgt_dev;
 
 			list_for_each_entry_rcu(tgt_dev, head,
-					sess_tgt_dev_list_entry) {
+						sess_tgt_dev_list_entry) {
 				struct scst_tgt_dev_UA *ua;
 
 				list_for_each_entry(ua, &tgt_dev->UA_list,
-							UA_list_entry) {
+						    UA_list_entry) {
 					if (ua->global_UA &&
 					    memcmp(ua->UA_sense_buffer,
-					      UA_entry->UA_sense_buffer,
+						   UA_entry->UA_sense_buffer,
 					      sizeof(ua->UA_sense_buffer)) == 0) {
-						TRACE_MGMT_DBG("Freeing not "
-							"needed global UA %p",
-							ua);
+						TRACE_MGMT_DBG("Freeing not needed global UA %p",
+							       ua);
 						scst_tgt_dev_del_free_UA(tgt_dev,
 									 ua);
 						break;
@@ -13422,12 +13654,12 @@ again:
 out_unlock:
 	if (global_unlock) {
 #if !defined(__CHECKER__)
-		for (i = SESS_TGT_DEV_LIST_HASH_SIZE-1; i >= 0; i--) {
-			struct list_head *head = &sess->sess_tgt_dev_list[i];
+		for (i = SESS_TGT_DEV_LIST_HASH_SIZE - 1; i >= 0; i--) {
+			const struct list_head *head = &sess->sess_tgt_dev_list[i];
 			struct scst_tgt_dev *tgt_dev;
 
 			list_for_each_entry_rcu(tgt_dev, head,
-					sess_tgt_dev_list_entry) {
+						sess_tgt_dev_list_entry) {
 				spin_unlock(&tgt_dev->tgt_dev_lock);
 			}
 		}
@@ -13450,17 +13682,15 @@ out:
  * there's only one user of tgt_dev.
  */
 static void scst_alloc_set_UA(struct scst_tgt_dev *tgt_dev,
-	const uint8_t *sense, int sense_len, int flags)
+			      const u8 *sense, int sense_len, int flags)
 {
 	struct scst_tgt_dev_UA *UA_entry = NULL;
 
 	TRACE_ENTRY();
 
 	UA_entry = mempool_alloc(scst_ua_mempool, GFP_ATOMIC);
-	if (UA_entry == NULL) {
-		PRINT_CRIT_ERROR("%s", "UNIT ATTENTION memory "
-		     "allocation failed. The UNIT ATTENTION "
-		     "on some sessions will be missed");
+	if (!UA_entry) {
+		PRINT_CRIT_ERROR("UNIT ATTENTION memory allocation failed. The UNIT ATTENTION on some sessions will be missed");
 		PRINT_BUFFER("Lost UA", sense, sense_len);
 		goto out;
 	}
@@ -13468,16 +13698,16 @@ static void scst_alloc_set_UA(struct scst_tgt_dev *tgt_dev,
 
 	UA_entry->global_UA = (flags & SCST_SET_UA_FLAG_GLOBAL) != 0;
 
-	TRACE(TRACE_MGMT_DEBUG|TRACE_SCSI, "Queuing new %sUA %p (%x:%x:%x, "
-		"d_sense %d) to tgt_dev %p (dev %s, initiator %s)",
-		UA_entry->global_UA ? "global " : "", UA_entry, sense[2],
+	TRACE(TRACE_MGMT_DEBUG | TRACE_SCSI,
+	      "Queuing new %sUA %p (%x:%x:%x, d_sense %d) to tgt_dev %p (dev %s, initiator %s)",
+	      UA_entry->global_UA ? "global " : "", UA_entry, sense[2],
 		sense[12], sense[13], tgt_dev->dev->d_sense, tgt_dev,
 		tgt_dev->dev->virt_name, tgt_dev->sess->initiator_name);
 	TRACE_BUFF_FLAG(TRACE_DEBUG, "UA sense", sense, sense_len);
 
 	if (sense_len > (int)sizeof(UA_entry->UA_sense_buffer)) {
-		PRINT_WARNING("Sense truncated (needed %d), shall you increase "
-			"SCST_SENSE_BUFFERSIZE?", sense_len);
+		PRINT_WARNING("Sense truncated (needed %d), shall you increase SCST_SENSE_BUFFERSIZE?",
+			      sense_len);
 		sense_len = sizeof(UA_entry->UA_sense_buffer);
 	}
 	memcpy(UA_entry->UA_sense_buffer, sense, sense_len);
@@ -13492,12 +13722,11 @@ static void scst_alloc_set_UA(struct scst_tgt_dev *tgt_dev,
 
 out:
 	TRACE_EXIT();
-	return;
 }
 
 /* tgt_dev_lock supposed to be held and BH off */
 static void __scst_check_set_UA(struct scst_tgt_dev *tgt_dev,
-	const uint8_t *sense, int sense_len, int flags)
+				const u8 *sense, int sense_len, int flags)
 {
 	int skip_UA = 0;
 	struct scst_tgt_dev_UA *UA_entry_tmp;
@@ -13510,8 +13739,8 @@ static void __scst_check_set_UA(struct scst_tgt_dev *tgt_dev,
 	list_for_each_entry(UA_entry_tmp, &tgt_dev->UA_list,
 			    UA_list_entry) {
 		if (memcmp(sense, UA_entry_tmp->UA_sense_buffer, len) == 0) {
-			TRACE_DBG("UA already exists (dev %s, "
-				"initiator %s)", tgt_dev->dev->virt_name,
+			TRACE_DBG("UA already exists (dev %s, initiator %s)",
+				  tgt_dev->dev->virt_name,
 				tgt_dev->sess->initiator_name);
 			skip_UA = 1;
 			break;
@@ -13522,11 +13751,10 @@ static void __scst_check_set_UA(struct scst_tgt_dev *tgt_dev,
 		scst_alloc_set_UA(tgt_dev, sense, len, flags);
 
 	TRACE_EXIT();
-	return;
 }
 
 void scst_check_set_UA(struct scst_tgt_dev *tgt_dev,
-	const uint8_t *sense, int sense_len, int flags)
+		       const u8 *sense, int sense_len, int flags)
 {
 	TRACE_ENTRY();
 
@@ -13535,28 +13763,32 @@ void scst_check_set_UA(struct scst_tgt_dev *tgt_dev,
 	spin_unlock_bh(&tgt_dev->tgt_dev_lock);
 
 	TRACE_EXIT();
-	return;
 }
 
 /* Called under dev_lock and BH off */
 void scst_dev_check_set_local_UA(struct scst_device *dev,
-	struct scst_cmd *exclude, const uint8_t *sense, int sense_len)
+				 const struct scst_cmd *exclude, const u8 *sense, int sense_len)
 {
-	struct scst_tgt_dev *tgt_dev, *exclude_tgt_dev = NULL;
+	struct scst_tgt_dev *tgt_dev;
+	const struct scst_tgt_dev *exclude_tgt_dev = NULL;
 
 	TRACE_ENTRY();
 
-	if (exclude != NULL)
+	if (exclude)
 		exclude_tgt_dev = exclude->tgt_dev;
 
+	/*
+	 * A linked target device cannot equal a NULL exclusion. The list iterator advances
+	 * through the device list under dev_lock.
+	 * clang-suppress core.NullDereference: Dereference of null pointer
+	 */
 	list_for_each_entry(tgt_dev, &dev->dev_tgt_dev_list,
-			dev_tgt_dev_list_entry) {
+			    dev_tgt_dev_list_entry) {
 		if (tgt_dev != exclude_tgt_dev)
 			scst_check_set_UA(tgt_dev, sense, sense_len, 0);
 	}
 
 	TRACE_EXIT();
-	return;
 }
 
 /*
@@ -13564,7 +13796,7 @@ void scst_dev_check_set_local_UA(struct scst_device *dev,
  * should be called outside of the dev_lock.
  */
 static bool __scst_dev_check_set_UA(struct scst_device *dev,
-	struct scst_cmd *exclude, const uint8_t *sense, int sense_len)
+				    const struct scst_cmd *exclude, const u8 *sense, int sense_len)
 {
 	bool res = false;
 
@@ -13574,9 +13806,9 @@ static bool __scst_dev_check_set_UA(struct scst_device *dev,
 
 	/* Check for reset UA */
 	if (scst_analyze_sense(sense, sense_len, SCST_SENSE_ASC_VALID,
-				0, SCST_SENSE_ASC_UA_RESET, 0)) {
+			       0, SCST_SENSE_ASC_UA_RESET, 0)) {
 		scst_process_reset(dev,
-				   (exclude != NULL) ? exclude->sess : NULL,
+				   (exclude) ? exclude->sess : NULL,
 				   exclude, NULL, false);
 		res = true;
 	}
@@ -13588,7 +13820,7 @@ static bool __scst_dev_check_set_UA(struct scst_device *dev,
 }
 
 void scst_dev_check_set_UA(struct scst_device *dev,
-	struct scst_cmd *exclude, const uint8_t *sense, int sense_len)
+			   const struct scst_cmd *exclude, const u8 *sense, int sense_len)
 {
 	struct scst_lksb lksb;
 	bool rc;
@@ -13599,24 +13831,21 @@ void scst_dev_check_set_UA(struct scst_device *dev,
 
 	if (rc)
 		scst_unblock_aborted_cmds(NULL, NULL, dev);
-
-	return;
 }
 
 void scst_set_tp_soft_threshold_reached_UA(struct scst_tgt_dev *tgt_dev)
 {
-	uint8_t sense[SCST_STANDARD_SENSE_LEN];
+	u8 sense[SCST_STANDARD_SENSE_LEN];
 	int len;
 
 	TRACE_ENTRY();
 
 	len = scst_set_sense(sense, sizeof(sense), tgt_dev->dev->d_sense,
-			SCST_LOAD_SENSE(scst_sense_tp_soft_threshold_reached));
+			     SCST_LOAD_SENSE(scst_sense_tp_soft_threshold_reached));
 
 	scst_check_set_UA(tgt_dev, sense, len, 0);
 
 	TRACE_EXIT();
-	return;
 }
 EXPORT_SYMBOL_GPL(scst_set_tp_soft_threshold_reached_UA);
 
@@ -13638,15 +13867,15 @@ static void scst_free_all_UA(struct scst_tgt_dev *tgt_dev)
 	clear_bit(SCST_TGT_DEV_UA_PENDING, &tgt_dev->tgt_dev_flags);
 
 	TRACE_EXIT();
-	return;
 }
 
 /*
  * sn_lock supposed to be locked and IRQs off. Might drop then reacquire
  * it inside.
  */
-struct scst_cmd *__scst_check_deferred_commands_locked(
-	struct scst_order_data *order_data, bool return_first)
+struct scst_cmd *__scst_check_deferred_commands_locked(struct scst_order_data *order_data,
+						       bool return_first)
+
 	__releases(&order_data->sn_lock)
 	__acquires(&order_data->sn_lock)
 {
@@ -13661,7 +13890,7 @@ struct scst_cmd *__scst_check_deferred_commands_locked(
 
 restart:
 	list_for_each_entry_safe(cmd, t, &order_data->deferred_cmd_list,
-				deferred_cmd_list_entry) {
+				 deferred_cmd_list_entry) {
 		EXTRACHECKS_BUG_ON(cmd->queue_type == SCST_CMD_QUEUE_ACA);
 
 		if (unlikely(order_data->aca_tgt_dev != 0)) {
@@ -13679,14 +13908,14 @@ restart:
 			spin_lock(&cmd->cmd_threads->cmd_list_lock);
 			TRACE_DBG("Adding cmd %p to active cmd list", cmd);
 			list_add_tail(&cmd->cmd_list_entry,
-				&cmd->cmd_threads->active_cmd_list);
+				      &cmd->cmd_threads->active_cmd_list);
 			wake_up(&cmd->cmd_threads->cmd_list_waitQ);
 			spin_unlock(&cmd->cmd_threads->cmd_list_lock);
 		} else if ((cmd->sn == expected_sn) || !cmd->sn_set) {
-			bool stop = (cmd->sn_slot == NULL);
+			bool stop = (!cmd->sn_slot);
 
 			TRACE_SN("Deferred command %p (sn %d, set %d) found",
-				cmd, cmd->sn, cmd->sn_set);
+				 cmd, cmd->sn, cmd->sn_set);
 
 			order_data->def_cmd_count--;
 			list_del(&cmd->deferred_cmd_list_entry);
@@ -13695,7 +13924,7 @@ restart:
 				spin_lock(&cmd->cmd_threads->cmd_list_lock);
 				TRACE_SN("Adding cmd %p to active cmd list", cmd);
 				list_add_tail(&cmd->cmd_list_entry,
-					&cmd->cmd_threads->active_cmd_list);
+					      &cmd->cmd_threads->active_cmd_list);
 				wake_up(&cmd->cmd_threads->cmd_list_waitQ);
 				spin_unlock(&cmd->cmd_threads->cmd_list_lock);
 				/* !! At this point cmd can be already dead !! */
@@ -13721,7 +13950,7 @@ restart:
 		goto out;
 
 	list_for_each_entry(cmd, &order_data->skipped_sn_list,
-				deferred_cmd_list_entry) {
+			    deferred_cmd_list_entry) {
 		EXTRACHECKS_BUG_ON(cmd->queue_type == SCST_CMD_QUEUE_HEAD_OF_QUEUE);
 		if (cmd->sn == expected_sn) {
 			/*
@@ -13747,12 +13976,16 @@ restart:
 
 out:
 	TRACE_EXIT_HRES(res);
+	/*
+	 * The annotated helper returns the caller-owned sn_lock held.
+	 */
+	/* coccinelle-suppress mini_lock ; See the contract above. */
 	return res;
 }
 
 /* No locks */
-struct scst_cmd *__scst_check_deferred_commands(
-	struct scst_order_data *order_data, bool return_first)
+struct scst_cmd *__scst_check_deferred_commands(struct scst_order_data *order_data,
+						bool return_first)
 {
 	struct scst_cmd *res;
 
@@ -13767,7 +14000,7 @@ struct scst_cmd *__scst_check_deferred_commands(
 }
 
 void scst_unblock_deferred(struct scst_order_data *order_data,
-	struct scst_cmd *out_of_sn_cmd)
+			   struct scst_cmd *out_of_sn_cmd)
 {
 	TRACE_ENTRY();
 
@@ -13778,7 +14011,7 @@ void scst_unblock_deferred(struct scst_order_data *order_data,
 
 	if (out_of_sn_cmd->sn == order_data->expected_sn) {
 		TRACE_SN("out of sn cmd %p (expected sn %d)",
-			out_of_sn_cmd, order_data->expected_sn);
+			 out_of_sn_cmd, order_data->expected_sn);
 		scst_inc_expected_sn(out_of_sn_cmd);
 	} else {
 		out_of_sn_cmd->out_of_sn = 1;
@@ -13786,8 +14019,8 @@ void scst_unblock_deferred(struct scst_order_data *order_data,
 		order_data->def_cmd_count++;
 		list_add_tail(&out_of_sn_cmd->deferred_cmd_list_entry,
 			      &order_data->skipped_sn_list);
-		TRACE_SN("out_of_sn_cmd %p with sn %d added to skipped_sn_list"
-			" (expected_sn %d)", out_of_sn_cmd, out_of_sn_cmd->sn,
+		TRACE_SN("out_of_sn_cmd %p with sn %d added to skipped_sn_list (expected_sn %d)",
+			 out_of_sn_cmd, out_of_sn_cmd->sn,
 			order_data->expected_sn);
 		spin_unlock_irq(&order_data->sn_lock);
 		/*
@@ -13800,7 +14033,6 @@ void scst_unblock_deferred(struct scst_order_data *order_data,
 
 out:
 	TRACE_EXIT();
-	return;
 }
 
 /* dev_lock supposed to be held and BH disabled */
@@ -13808,7 +14040,7 @@ void scst_block_dev(struct scst_device *dev)
 {
 	dev->block_count++;
 	TRACE_BLOCK("Device BLOCK (new count %d), dev %s", dev->block_count,
-		dev->virt_name);
+		    dev->virt_name);
 }
 
 /*
@@ -13829,17 +14061,17 @@ bool __scst_check_blocked_dev(struct scst_cmd *cmd)
 		goto out;
 
 	if (dev->block_count > 0) {
-		TRACE_BLOCK("Delaying cmd %p due to blocking "
-			"(tag %llu, op %s, dev %s)", cmd,
+		TRACE_BLOCK("Delaying cmd %p due to blocking (tag %llu, op %s, dev %s)",
+			    cmd,
 			(unsigned long long)cmd->tag,
 			scst_get_opcode_name(cmd), dev->virt_name);
 		goto out_block;
 	} else if ((cmd->op_flags & SCST_STRICTLY_SERIALIZED) == SCST_STRICTLY_SERIALIZED) {
 		TRACE_BLOCK("Strictly serialized cmd %p (tag %llu, op %s, dev %s)",
-			cmd, (unsigned long long)cmd->tag,
+			    cmd, (unsigned long long)cmd->tag,
 			scst_get_opcode_name(cmd), dev->virt_name);
 
-		if ((cmd->cdb[0] == MAINTENANCE_OUT) &&
+		if (cmd->cdb[0] == MAINTENANCE_OUT &&
 		    ((cmd->cdb[1] & 0x1f) == MO_SET_TARGET_PGS)) {
 			const struct scst_cmd *c;
 			/*
@@ -13847,10 +14079,10 @@ bool __scst_check_blocked_dev(struct scst_cmd *cmd)
 			 * are interested only in comparison
 			 */
 			c = list_first_entry(&scst_global_stpg_list, typeof(*c),
-				global_stpg_list_entry);
+					     global_stpg_list_entry);
 			if (cmd != c) {
-				TRACE_BLOCK("Blocking serialized STPG cmd %p "
-					"(head %p)", cmd, c);
+				TRACE_BLOCK("Blocking serialized STPG cmd %p (head %p)",
+					    cmd, c);
 				cmd->cmd_global_stpg_blocked = 1;
 				goto out_block;
 			}
@@ -13858,25 +14090,27 @@ bool __scst_check_blocked_dev(struct scst_cmd *cmd)
 
 		scst_block_dev(dev);
 		if (dev->on_dev_cmd_count > 1) {
-			TRACE_BLOCK("Delaying strictly serialized cmd %p "
-				"(dev %s, on_dev_cmds to wait %d)", cmd,
-				dev->virt_name, dev->on_dev_cmd_count-1);
+			TRACE_BLOCK("Delaying strictly serialized cmd %p (dev %s, on_dev_cmds to wait %d)",
+				    cmd,
+				dev->virt_name, dev->on_dev_cmd_count - 1);
 			EXTRACHECKS_BUG_ON(dev->strictly_serialized_cmd_waiting);
 			dev->strictly_serialized_cmd_waiting = 1;
 			goto out_block;
-		} else
+		} else {
 			cmd->unblock_dev = 1;
+		}
 	} else if ((dev->dev_double_ua_possible) ||
 		   ((cmd->op_flags & SCST_SERIALIZED) != 0)) {
-		TRACE_BLOCK("cmd %p (tag %llu, op %s): blocking further cmds "
-			"on dev %s due to %s", cmd, (unsigned long long)cmd->tag,
+		TRACE_BLOCK("cmd %p (tag %llu, op %s): blocking further cmds on dev %s due to %s",
+			    cmd, (unsigned long long)cmd->tag,
 			scst_get_opcode_name(cmd), dev->virt_name,
 			dev->dev_double_ua_possible ? "possible double reset UA" :
 						      "serialized cmd");
 		scst_block_dev(dev);
 		cmd->unblock_dev = 1;
-	} else
+	} else {
 		TRACE_BLOCK("No blocks for device %s", dev->virt_name);
+	}
 
 out:
 	TRACE_EXIT_RES(res);
@@ -13885,7 +14119,7 @@ out:
 out_block:
 	if (cmd->queue_type == SCST_CMD_QUEUE_HEAD_OF_QUEUE)
 		list_add(&cmd->blocked_cmd_list_entry,
-			      &dev->blocked_cmd_list);
+			 &dev->blocked_cmd_list);
 	else
 		list_add_tail(&cmd->blocked_cmd_list_entry,
 			      &dev->blocked_cmd_list);
@@ -13899,7 +14133,7 @@ void scst_unblock_dev(struct scst_device *dev)
 	TRACE_ENTRY();
 
 	TRACE_BLOCK("Device UNBLOCK (new %d), dev %s",
-		dev->block_count-1, dev->virt_name);
+		    dev->block_count - 1, dev->virt_name);
 
 	if (--dev->block_count == 0) {
 		struct scst_cmd *cmd, *tcmd;
@@ -13909,7 +14143,8 @@ void scst_unblock_dev(struct scst_device *dev)
 		list_for_each_entry_safe(cmd, tcmd, &dev->blocked_cmd_list,
 					 blocked_cmd_list_entry) {
 			bool strictly_serialized =
-				((cmd->op_flags & SCST_STRICTLY_SERIALIZED) == SCST_STRICTLY_SERIALIZED);
+				((cmd->op_flags & SCST_STRICTLY_SERIALIZED) ==
+				 SCST_STRICTLY_SERIALIZED);
 
 			if (dev->strictly_serialized_cmd_waiting &&
 			    !strictly_serialized)
@@ -13922,10 +14157,10 @@ void scst_unblock_dev(struct scst_device *dev)
 			spin_lock(&cmd->cmd_threads->cmd_list_lock);
 			if (cmd->queue_type == SCST_CMD_QUEUE_HEAD_OF_QUEUE)
 				list_add(&cmd->cmd_list_entry,
-					&cmd->cmd_threads->active_cmd_list);
+					 &cmd->cmd_threads->active_cmd_list);
 			else
 				list_add_tail(&cmd->cmd_list_entry,
-					&cmd->cmd_threads->active_cmd_list);
+					      &cmd->cmd_threads->active_cmd_list);
 			wake_up(&cmd->cmd_threads->cmd_list_waitQ);
 			spin_unlock(&cmd->cmd_threads->cmd_list_lock);
 
@@ -13938,7 +14173,6 @@ void scst_unblock_dev(struct scst_device *dev)
 	sBUG_ON(dev->block_count < 0);
 
 	TRACE_EXIT();
-	return;
 }
 
 /**
@@ -13954,21 +14188,21 @@ void scst_unblock_dev(struct scst_device *dev)
  * Returns 0 on success and not 0 otherwise.
  */
 int scst_obtain_device_parameters(struct scst_device *dev,
-	const uint8_t *mode_select_cdb)
+				  const u8 *mode_select_cdb)
 {
 	int rc, i;
-	uint8_t cmd[16];
-	uint8_t buffer[4+0x0A];
-	uint8_t sense_buffer[SCSI_SENSE_BUFFERSIZE];
+	u8 cmd[16];
+	u8 buffer[4 + 0x0A];
+	u8 sense_buffer[SCSI_SENSE_BUFFERSIZE];
 
 	TRACE_ENTRY();
 
-	EXTRACHECKS_BUG_ON(dev->scsi_dev == NULL);
+	EXTRACHECKS_BUG_ON(!dev->scsi_dev);
 
-	if (mode_select_cdb != NULL) {
+	if (mode_select_cdb) {
 		if ((mode_select_cdb[2] & 0x3F) != 0x0A) {
-			TRACE_DBG("Not control mode page (%x) change requested, "
-				"skipping", mode_select_cdb[2] & 0x3F);
+			TRACE_DBG("Not control mode page (%x) change requested, skipping",
+				  mode_select_cdb[2] & 0x3F);
 			goto out;
 		}
 	}
@@ -13976,6 +14210,7 @@ int scst_obtain_device_parameters(struct scst_device *dev,
 	for (i = 0; i < 5; i++) {
 		/* Get control mode page */
 		memset(cmd, 0, sizeof(cmd));
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 		cmd[0] = MODE_SENSE_10;
 		cmd[1] = 0;
@@ -14001,24 +14236,23 @@ int scst_obtain_device_parameters(struct scst_device *dev,
 		if (scsi_status_is_good(rc)) {
 			int q;
 
-			PRINT_BUFF_FLAG(TRACE_SCSI, "Returned control mode "
-				"page data", buffer, sizeof(buffer));
+			PRINT_BUFF_FLAG(TRACE_SCSI, "Returned control mode page data",
+					buffer, sizeof(buffer));
 
-			dev->tst = buffer[4+2] >> 5;
-			dev->tmf_only = (buffer[4+2] & 0x10) >> 4;
-			dev->dpicz = (buffer[4+2] & 0x8) >> 3;
-			q = buffer[4+3] >> 4;
+			dev->tst = buffer[4 + 2] >> 5;
+			dev->tmf_only = (buffer[4 + 2] & 0x10) >> 4;
+			dev->dpicz = (buffer[4 + 2] & 0x8) >> 3;
+			q = buffer[4 + 3] >> 4;
 			if (q > SCST_QUEUE_ALG_1_UNRESTRICTED_REORDER) {
-				PRINT_ERROR("Too big QUEUE ALG %x, dev %s, "
-					"using default: unrestricted reorder",
-					dev->queue_alg, dev->virt_name);
+				PRINT_ERROR("Too big QUEUE ALG %x, dev %s, using default: unrestricted reorder",
+					    dev->queue_alg, dev->virt_name);
 				q = SCST_QUEUE_ALG_1_UNRESTRICTED_REORDER;
 			}
 			dev->queue_alg = q;
-			dev->qerr = (buffer[4+3] & 0x6) >> 1;
-			dev->swp = (buffer[4+4] & 0x8) >> 3;
-			dev->tas = (buffer[4+5] & 0x40) >> 6;
-			dev->d_sense = (buffer[4+2] & 0x4) >> 2;
+			dev->qerr = (buffer[4 + 3] & 0x6) >> 1;
+			dev->swp = (buffer[4 + 4] & 0x8) >> 3;
+			dev->tas = (buffer[4 + 5] & 0x40) >> 6;
+			dev->d_sense = (buffer[4 + 2] & 0x4) >> 2;
 
 			/*
 			 * Unfortunately, SCSI ML doesn't provide a way to
@@ -14028,9 +14262,8 @@ int scst_obtain_device_parameters(struct scst_device *dev,
 			 */
 			dev->has_own_order_mgmt = !dev->queue_alg;
 
-			PRINT_INFO("Device %s: TST %x, TMF_ONLY %x, QUEUE ALG %x, "
-				"QErr %x, SWP %x, TAS %x, D_SENSE %d, DPICZ %d, "
-				"has_own_order_mgmt %d", dev->virt_name,
+			PRINT_INFO("Device %s: TST %x, TMF_ONLY %x, QUEUE ALG %x, QErr %x, SWP %x, TAS %x, D_SENSE %d, DPICZ %d, has_own_order_mgmt %d",
+				   dev->virt_name,
 				dev->tst, dev->tmf_only, dev->queue_alg,
 				dev->qerr, dev->swp, dev->tas, dev->d_sense,
 				dev->dpicz, dev->has_own_order_mgmt);
@@ -14038,7 +14271,8 @@ int scst_obtain_device_parameters(struct scst_device *dev,
 			goto out;
 		} else {
 			scst_check_internal_sense(dev, rc, sense_buffer,
-				sizeof(sense_buffer));
+						  sizeof(sense_buffer));
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 			if ((rc & 0xff) == SAM_STAT_CHECK_CONDITION &&
 			    scst_sense_valid(sense_buffer)) {
@@ -14049,28 +14283,26 @@ int scst_obtain_device_parameters(struct scst_device *dev,
 			 */
 			if (scst_sense_valid(sense_buffer)) {
 #endif
-				PRINT_BUFF_FLAG(TRACE_SCSI, "MODE SENSE returned "
-					"sense", sense_buffer, sizeof(sense_buffer));
+				PRINT_BUFF_FLAG(TRACE_SCSI, "MODE SENSE returned sense",
+						sense_buffer, sizeof(sense_buffer));
 				if (scst_analyze_sense(sense_buffer,
-						sizeof(sense_buffer),
+						       sizeof(sense_buffer),
 						SCST_SENSE_KEY_VALID,
 						ILLEGAL_REQUEST, 0, 0)) {
-					PRINT_INFO("Device %s doesn't support "
-						"MODE SENSE or control mode page",
-						dev->virt_name);
+					PRINT_INFO("Device %s doesn't support MODE SENSE or control mode page",
+						   dev->virt_name);
 					break;
 				} else if (scst_analyze_sense(sense_buffer,
 						sizeof(sense_buffer),
 						SCST_SENSE_KEY_VALID,
 						NOT_READY, 0, 0)) {
 					PRINT_ERROR("Device %s not ready",
-						dev->virt_name);
+						    dev->virt_name);
 					break;
 				}
 			} else {
-				PRINT_INFO("Internal MODE SENSE to "
-					"device %s failed: %x",
-					dev->virt_name, rc);
+				PRINT_INFO("Internal MODE SENSE to device %s failed: %x",
+					   dev->virt_name, rc);
 				switch (host_byte(rc)) {
 				case DID_RESET:
 				case DID_ABORT:
@@ -14092,10 +14324,8 @@ int scst_obtain_device_parameters(struct scst_device *dev,
 		}
 	}
 brk:
-	PRINT_WARNING("Unable to get device's %s control mode page, using "
-		"existing values/defaults: TST %x, TMF_ONLY %x, QUEUE ALG %x, "
-		"QErr %x, SWP %x, TAS %x, D_SENSE %d, DPICZ %d, "
-		"has_own_order_mgmt %d", dev->virt_name, dev->tst,
+	PRINT_WARNING("Unable to get device's %s control mode page, using existing values/defaults: TST %x, TMF_ONLY %x, QUEUE ALG %x, QErr %x, SWP %x, TAS %x, D_SENSE %d, DPICZ %d, has_own_order_mgmt %d",
+		      dev->virt_name, dev->tst,
 		dev->tmf_only, dev->queue_alg, dev->qerr, dev->swp, dev->tas,
 		dev->d_sense, dev->dpicz, dev->has_own_order_mgmt);
 
@@ -14130,86 +14360,53 @@ void scst_on_hq_cmd_response(struct scst_cmd *cmd)
 
 out:
 	TRACE_EXIT();
-	return;
-}
-
-void scst_store_sense(struct scst_cmd *cmd)
-{
-	TRACE_ENTRY();
-
-	if (scst_sense_valid(cmd->sense) &&
-	    !test_bit(SCST_CMD_NO_RESP, &cmd->cmd_flags) &&
-	    (cmd->tgt_dev != NULL)) {
-		struct scst_tgt_dev *tgt_dev = cmd->tgt_dev;
-
-		TRACE_DBG("Storing sense (cmd %p)", cmd);
-
-		spin_lock_bh(&tgt_dev->tgt_dev_lock);
-
-		if (cmd->sense_valid_len <= sizeof(tgt_dev->tgt_dev_sense))
-			tgt_dev->tgt_dev_valid_sense_len = cmd->sense_valid_len;
-		else {
-			tgt_dev->tgt_dev_valid_sense_len = sizeof(tgt_dev->tgt_dev_sense);
-			PRINT_ERROR("Stored sense truncated to size %d "
-				"(needed %d)", tgt_dev->tgt_dev_valid_sense_len,
-				cmd->sense_valid_len);
-		}
-		memcpy(tgt_dev->tgt_dev_sense, cmd->sense,
-			tgt_dev->tgt_dev_valid_sense_len);
-
-		spin_unlock_bh(&tgt_dev->tgt_dev_lock);
-	}
-
-	TRACE_EXIT();
-	return;
 }
 
 /* dev_lock supposed to be locked and BHs off */
 static void scst_abort_cmds_tgt_dev(struct scst_tgt_dev *tgt_dev,
-	struct scst_cmd *exclude_cmd)
+				    struct scst_cmd *exclude_cmd)
 {
 	struct scst_session *sess = tgt_dev->sess;
 	struct scst_cmd *cmd;
 
 	TRACE_ENTRY();
 
-	TRACE_MGMT_DBG("QErr: aborting commands for tgt_dev %p "
-		"(exclude_cmd %p), if there are any", tgt_dev, exclude_cmd);
+	TRACE_MGMT_DBG("QErr: aborting commands for tgt_dev %p (exclude_cmd %p), if there are any",
+		       tgt_dev, exclude_cmd);
 
 	spin_lock_irq(&sess->sess_list_lock);
 
 	list_for_each_entry(cmd, &sess->sess_cmd_list, sess_cmd_list_entry) {
 		if (cmd == exclude_cmd)
 			continue;
-		if ((cmd->tgt_dev == tgt_dev) ||
-		    ((cmd->tgt_dev == NULL) &&
-		     (cmd->lun == tgt_dev->lun))) {
+		if (cmd->tgt_dev == tgt_dev ||
+		    (!cmd->tgt_dev &&
+		     cmd->lun == tgt_dev->lun)) {
 			scst_abort_cmd(cmd, NULL, (tgt_dev != exclude_cmd->tgt_dev), 0);
 		}
 	}
 	spin_unlock_irq(&sess->sess_list_lock);
 
 	TRACE_EXIT();
-	return;
 }
 
 /* dev_lock supposed to be locked and BHs off */
 static void scst_abort_cmds_dev(struct scst_device *dev,
-	struct scst_cmd *exclude_cmd)
+				struct scst_cmd *exclude_cmd)
 {
 	struct scst_tgt_dev *tgt_dev;
-	uint8_t sense_buffer[SCST_STANDARD_SENSE_LEN];
+	u8 sense_buffer[SCST_STANDARD_SENSE_LEN];
 	int sl = 0;
 	bool set_ua = (dev->tas == 0);
 
 	TRACE_ENTRY();
 
-	TRACE_MGMT_DBG("QErr: Aborting commands for dev %p (exclude_cmd %p, "
-		"set_ua %d), if there are any", dev, exclude_cmd, set_ua);
+	TRACE_MGMT_DBG("QErr: Aborting commands for dev %p (exclude_cmd %p, set_ua %d), if there are any",
+		       dev, exclude_cmd, set_ua);
 
 	if (set_ua)
 		sl = scst_set_sense(sense_buffer, sizeof(sense_buffer), dev->d_sense,
-			SCST_LOAD_SENSE(scst_sense_cleared_by_another_ini_UA));
+				    SCST_LOAD_SENSE(scst_sense_cleared_by_another_ini_UA));
 
 	list_for_each_entry(tgt_dev, &dev->dev_tgt_dev_list, dev_tgt_dev_list_entry) {
 		scst_abort_cmds_tgt_dev(tgt_dev, exclude_cmd);
@@ -14224,12 +14421,11 @@ static void scst_abort_cmds_dev(struct scst_device *dev,
 		 * executed in parallel, you can't control exact order of UA
 		 * delivery anyway.
 		 */
-		if (set_ua && (tgt_dev != exclude_cmd->tgt_dev))
+		if (set_ua && tgt_dev != exclude_cmd->tgt_dev)
 			scst_check_set_UA(tgt_dev, sense_buffer, sl, 0);
 	}
 
 	TRACE_EXIT();
-	return;
 }
 
 /* No locks */
@@ -14252,8 +14448,8 @@ static void scst_process_qerr(struct scst_cmd *cmd)
 	switch (qerr) {
 	case SCST_QERR_2_RESERVED:
 	default:
-		PRINT_WARNING("Invalid QErr value %x for device %s, process as "
-			"0", qerr, dev->virt_name);
+		PRINT_WARNING("Invalid QErr value %x for device %s, process as 0",
+			      qerr, dev->virt_name);
 		fallthrough;
 	case SCST_QERR_0_ALL_RESUME:
 		/* Nothing to do */
@@ -14277,7 +14473,6 @@ static void scst_process_qerr(struct scst_cmd *cmd)
 		scst_unblock_aborted_cmds(cmd->tgt, cmd->sess, dev);
 
 	TRACE_EXIT();
-	return;
 }
 
 /*
@@ -14298,8 +14493,7 @@ int scst_process_check_condition(struct scst_cmd *cmd)
 	dev = cmd->dev;
 
 	TRACE((order_data->aca_tgt_dev != 0) ? TRACE_MGMT_DEBUG : TRACE_DEBUG,
-		"CHECK CONDITION for cmd %p (naca %d, cmd_aca_allowed %d, "
-		"ACA allowed cmd %d, tgt_dev %p, aca_tgt_dev %lu, aca_cmd %p)",
+	      "CHECK CONDITION for cmd %p (naca %d, cmd_aca_allowed %d, ACA allowed cmd %d, tgt_dev %p, aca_tgt_dev %lu, aca_cmd %p)",
 		cmd, cmd->cmd_naca, cmd->cmd_aca_allowed,
 		cmd->queue_type == SCST_CMD_QUEUE_ACA, cmd->tgt_dev,
 		order_data->aca_tgt_dev, order_data->aca_cmd);
@@ -14307,9 +14501,9 @@ int scst_process_check_condition(struct scst_cmd *cmd)
 	spin_lock_irq(&order_data->sn_lock);
 
 	if (order_data->aca_tgt_dev != 0) {
-		if (((cmd->queue_type == SCST_CMD_QUEUE_ACA) &&
-		    (order_data->aca_tgt_dev == (unsigned long)cmd->tgt_dev)) ||
-		    ((cmd->cdb[0] == PERSISTENT_RESERVE_OUT) &&
+		if ((cmd->queue_type == SCST_CMD_QUEUE_ACA &&
+		     order_data->aca_tgt_dev == (unsigned long)cmd->tgt_dev) ||
+		    (cmd->cdb[0] == PERSISTENT_RESERVE_OUT &&
 		     ((cmd->cdb[1] & 0x1f) == PR_PREEMPT_AND_ABORT))) {
 			if (!cmd->cmd_naca) {
 				if (order_data->aca_cmd == cmd) {
@@ -14317,13 +14511,14 @@ int scst_process_check_condition(struct scst_cmd *cmd)
 					 * Clear it to prevent from be
 					 * aborted during ACA clearing
 					 */
-					TRACE_MGMT_DBG("Check condition of ACA "
-						"cmd %p", cmd);
+					TRACE_MGMT_DBG("Check condition of ACA cmd %p",
+						       cmd);
 					order_data->aca_cmd = NULL;
 				}
 				spin_unlock_irq(&order_data->sn_lock);
 				scst_clear_aca(cmd->tgt_dev,
-					(order_data->aca_tgt_dev != (unsigned long)cmd->tgt_dev));
+					       (order_data->aca_tgt_dev !=
+						(unsigned long)cmd->tgt_dev));
 				/*
 				 * Goto directly to avoid race when ACA
 				 * reestablished during retaking sn_lock
@@ -14342,9 +14537,8 @@ int scst_process_check_condition(struct scst_cmd *cmd)
 			res = 1;
 			goto out_unlock;
 		} else if (!cmd->cmd_aca_allowed) {
-			TRACE_MGMT_DBG("Deferring CHECK CONDITION "
-				"cmd %p due to ACA active (tgt_dev %p)",
-				cmd, cmd->tgt_dev);
+			TRACE_MGMT_DBG("Deferring CHECK CONDITION cmd %p due to ACA active (tgt_dev %p)",
+				       cmd, cmd->tgt_dev);
 			order_data->def_cmd_count++;
 			/*
 			 * Put cmd in the head to let restart earlier:
@@ -14352,15 +14546,15 @@ int scst_process_check_condition(struct scst_cmd *cmd)
 			 * CHECK CONDITION
 			 */
 			list_add(&cmd->deferred_cmd_list_entry,
-				&order_data->deferred_cmd_list);
+				 &order_data->deferred_cmd_list);
 			res = -1;
 			goto out_unlock;
 		}
 	}
 
 	if (cmd->cmd_naca) {
-		TRACE_MGMT_DBG("Establishing ACA for dev %s (lun %lld, cmd %p, "
-			"tgt_dev %p)", dev->virt_name, (unsigned long long)cmd->lun,
+		TRACE_MGMT_DBG("Establishing ACA for dev %s (lun %lld, cmd %p, tgt_dev %p)",
+			       dev->virt_name, (unsigned long long)cmd->lun,
 			cmd, cmd->tgt_dev);
 		order_data->aca_tgt_dev = (unsigned long)cmd->tgt_dev;
 	}
@@ -14385,8 +14579,8 @@ void scst_xmit_process_aborted_cmd(struct scst_cmd *cmd)
 {
 	TRACE_ENTRY();
 
-	TRACE_MGMT_DBG("Aborted cmd %p done (cmd_ref %d)", cmd,
-		atomic_read(&cmd->cmd_ref));
+	TRACE_MGMT_DBG("Aborted cmd %p done (cmd_ref %u)", cmd,
+		       kref_read(&cmd->cmd_ref));
 
 	scst_done_cmd_mgmt(cmd);
 
@@ -14398,15 +14592,13 @@ void scst_xmit_process_aborted_cmd(struct scst_cmd *cmd)
 
 		/* For not yet inited commands cmd->dev can be NULL here */
 		if (test_bit(SCST_CMD_DEVICE_TAS, &cmd->cmd_flags)) {
-			TRACE_MGMT_DBG("Flag ABORTED OTHER set for cmd %p "
-				"(tag %llu), returning TASK ABORTED ", cmd,
+			TRACE_MGMT_DBG("Flag ABORTED OTHER set for cmd %p (tag %llu), returning TASK ABORTED ",
+				       cmd,
 				(unsigned long long)cmd->tag);
 			scst_set_cmd_error_status(cmd, SAM_STAT_TASK_ABORTED);
 		} else {
-			TRACE_MGMT_DBG("Flag ABORTED OTHER set for cmd %p "
-				"(tag %llu), aborting without delivery or "
-				"notification",
-				cmd, (unsigned long long)cmd->tag);
+			TRACE_MGMT_DBG("Flag ABORTED OTHER set for cmd %p (tag %llu), aborting without delivery or notification",
+				       cmd, (unsigned long long)cmd->tag);
 			/*
 			 * There is no need to check/requeue possible UA,
 			 * because, if it exists, it will be delivered
@@ -14418,7 +14610,6 @@ void scst_xmit_process_aborted_cmd(struct scst_cmd *cmd)
 
 out:
 	TRACE_EXIT();
-	return;
 }
 
 /*
@@ -14433,14 +14624,14 @@ out:
  * If sess is NULL, returns minimum of maximum commands count which can be
  * queued to any SCST device.
  */
-int scst_get_max_lun_commands(struct scst_session *sess, uint64_t lun)
+int scst_get_max_lun_commands(struct scst_session *sess, u64 lun)
 {
 	const int init_res = 0xFFFFFF;
 	int res = init_res, i;
 
 	TRACE_ENTRY();
 
-	if (sess == NULL) {
+	if (!sess) {
 		struct scst_device *dev;
 
 		mutex_lock(&scst_mutex);
@@ -14449,7 +14640,7 @@ int scst_get_max_lun_commands(struct scst_session *sess, uint64_t lun)
 			if (dev->handler == &scst_null_devtype)
 				continue;
 			TRACE_DBG("dev %s, max_tgt_dev_commands %d (res %d)",
-				dev->virt_name, dev->max_tgt_dev_commands, res);
+				  dev->virt_name, dev->max_tgt_dev_commands, res);
 			if (res > dev->max_tgt_dev_commands)
 				res = dev->max_tgt_dev_commands;
 		}
@@ -14460,7 +14651,7 @@ int scst_get_max_lun_commands(struct scst_session *sess, uint64_t lun)
 	}
 
 	if (lun != NO_SUCH_LUN) {
-		struct list_head *head;
+		const struct list_head *head;
 		struct scst_tgt_dev *tgt_dev;
 
 		rcu_read_lock();
@@ -14482,7 +14673,7 @@ int scst_get_max_lun_commands(struct scst_session *sess, uint64_t lun)
 
 	rcu_read_lock();
 	for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-		struct list_head *head = &sess->sess_tgt_dev_list[i];
+		const struct list_head *head = &sess->sess_tgt_dev_list[i];
 		struct scst_tgt_dev *tgt_dev;
 
 		list_for_each_entry_rcu(tgt_dev, head, sess_tgt_dev_list_entry) {
@@ -14505,16 +14696,16 @@ EXPORT_SYMBOL(scst_get_max_lun_commands);
  * Reassigns retained during nexus loss states from old_sess to new_sess.
  */
 void scst_reassign_retained_sess_states(struct scst_session *new_sess,
-	struct scst_session *old_sess)
+					struct scst_session *old_sess)
 {
 	struct scst_device *dev;
 
 	TRACE_ENTRY();
 
-	TRACE_MGMT_DBG("Reassigning retained states from old_sess %p to "
-		"new_sess %p", old_sess, new_sess);
+	TRACE_MGMT_DBG("Reassigning retained states from old_sess %p to new_sess %p",
+		       old_sess, new_sess);
 
-	if ((new_sess == NULL) || (old_sess == NULL)) {
+	if (!new_sess || !old_sess) {
 		TRACE_DBG("%s", "new_sess or old_sess is NULL");
 		goto out;
 	}
@@ -14524,8 +14715,8 @@ void scst_reassign_retained_sess_states(struct scst_session *new_sess,
 		goto out;
 	}
 
-	if ((new_sess->transport_id == NULL) ||
-	    (old_sess->transport_id == NULL)) {
+	if (!new_sess->transport_id ||
+	    !old_sess->transport_id) {
 		TRACE_DBG("%s", "new_sess or old_sess doesn't support PRs");
 		goto out;
 	}
@@ -14540,22 +14731,22 @@ void scst_reassign_retained_sess_states(struct scst_session *new_sess,
 		TRACE_DBG("Processing dev %s", dev->virt_name);
 
 		list_for_each_entry(tgt_dev, &dev->dev_tgt_dev_list,
-					dev_tgt_dev_list_entry) {
+				    dev_tgt_dev_list_entry) {
 			if (tgt_dev->sess == new_sess) {
 				new_tgt_dev = tgt_dev;
-				if (old_tgt_dev != NULL)
+				if (old_tgt_dev)
 					break;
 			}
 			if (tgt_dev->sess == old_sess) {
 				old_tgt_dev = tgt_dev;
-				if (new_tgt_dev != NULL)
+				if (new_tgt_dev)
 					break;
 			}
 		}
 
-		if ((new_tgt_dev == NULL) || (old_tgt_dev == NULL)) {
-			TRACE_DBG("new_tgt_dev %p or old_sess %p is NULL, "
-				"skipping (dev %s)", new_tgt_dev, old_tgt_dev,
+		if (!new_tgt_dev || !old_tgt_dev) {
+			TRACE_DBG("new_tgt_dev %p or old_sess %p is NULL, skipping (dev %s)",
+				  new_tgt_dev, old_tgt_dev,
 				dev->virt_name);
 			continue;
 		}
@@ -14565,27 +14756,27 @@ void scst_reassign_retained_sess_states(struct scst_session *new_sess,
 		scst_res_lock(dev, &pr_lksb);
 		if (scst_is_reservation_holder(dev, old_sess)) {
 			scst_reserve_dev(dev, new_sess);
-			TRACE_DBG("Reservation reassigned from old_tgt_dev %p "
-				"to new_tgt_dev %p", old_tgt_dev, new_tgt_dev);
+			TRACE_DBG("Reservation reassigned from old_tgt_dev %p to new_tgt_dev %p",
+				  old_tgt_dev, new_tgt_dev);
 		}
 		scst_res_unlock(dev, &pr_lksb);
 
 		/** Reassign PRs **/
 
-		if ((new_sess->transport_id == NULL) ||
-		    (old_sess->transport_id == NULL)) {
+		if (!new_sess->transport_id ||
+		    !old_sess->transport_id) {
 			TRACE_DBG("%s", "new_sess or old_sess doesn't support PRs");
 			goto next;
 		}
 
 		scst_pr_write_lock(dev);
 
-		if (old_tgt_dev->registrant != NULL) {
+		if (old_tgt_dev->registrant) {
 			TRACE_PR("Reassigning reg %p from tgt_dev %p to %p",
-				old_tgt_dev->registrant, old_tgt_dev,
+				 old_tgt_dev->registrant, old_tgt_dev,
 				new_tgt_dev);
 
-			if (new_tgt_dev->registrant != NULL)
+			if (new_tgt_dev->registrant)
 				new_tgt_dev->registrant->tgt_dev = NULL;
 
 			new_tgt_dev->registrant = old_tgt_dev->registrant;
@@ -14598,12 +14789,12 @@ void scst_reassign_retained_sess_states(struct scst_session *new_sess,
 next:
 		/** Reassign other DH specific states **/
 
-		if (dev->handler->reassign_retained_states != NULL) {
+		if (dev->handler->reassign_retained_states) {
 			TRACE_DBG("Calling dev's %s reassign_retained_states(%p, %p)",
-				dev->virt_name, new_tgt_dev, old_tgt_dev);
+				  dev->virt_name, new_tgt_dev, old_tgt_dev);
 			dev->handler->reassign_retained_states(new_tgt_dev, old_tgt_dev);
 			TRACE_DBG("Dev's %s reassign_retained_states() returned",
-				dev->virt_name);
+				  dev->virt_name);
 		}
 	}
 
@@ -14611,7 +14802,6 @@ next:
 
 out:
 	TRACE_EXIT();
-	return;
 }
 EXPORT_SYMBOL(scst_reassign_retained_sess_states);
 
@@ -14627,7 +14817,7 @@ char *scst_get_next_lexem(char **token_str)
 	char *p, *q;
 	static char blank = '\0';
 
-	if ((token_str == NULL) || (*token_str == NULL))
+	if (!token_str || (!*token_str))
 		return &blank;
 
 	for (p = *token_str; (*p != '\0') && (isspace(*p) || (*p == '=')); p++)
@@ -14651,11 +14841,10 @@ EXPORT_SYMBOL_GPL(scst_get_next_lexem);
  * previous value before scst_get_next_lexem() was called. Prev_lexem is
  * a pointer to lexem returned by scst_get_next_lexem().
  */
-void scst_restore_token_str(char *prev_lexem, char *token_str)
+void scst_restore_token_str(char *prev_lexem, const char *token_str)
 {
 	if (&prev_lexem[strlen(prev_lexem)] != token_str)
 		prev_lexem[strlen(prev_lexem)] = ' ';
-	return;
 }
 EXPORT_SYMBOL_GPL(scst_restore_token_str);
 
@@ -14680,7 +14869,7 @@ char *scst_get_next_token_str(char **input_str)
 	if (p[i] == '\0')
 		*input_str = &p[i];
 	else
-		*input_str = &p[i+1];
+		*input_str = &p[i + 1];
 
 	p[i] = '\0';
 
@@ -14692,56 +14881,49 @@ static int scst_parse_unmap_descriptors(struct scst_cmd *cmd)
 {
 	int res = 0;
 	ssize_t length = 0;
-	uint8_t *address;
+	u8 *address;
 	int i, cnt, offset, descriptor_len, total_len;
 	struct scst_data_descriptor *pd;
 
 	TRACE_ENTRY();
 
-	EXTRACHECKS_BUG_ON(cmd->cmd_data_descriptors != NULL);
+	EXTRACHECKS_BUG_ON(cmd->cmd_data_descriptors);
 	EXTRACHECKS_BUG_ON(cmd->cmd_data_descriptors_cnt != 0);
 
-	length = scst_get_buf_full_sense(cmd, &address);
-	if (unlikely(length <= 0)) {
-		if (length == 0)
-			goto out;
-		else
-			goto out_abn;
-	}
-
 	total_len = get_unaligned_be16(&cmd->cdb[7]);
-	offset = 8;
+	if (total_len == 0)
+		goto out;
 
-	descriptor_len = get_unaligned_be16(&address[2]);
+	length = scst_get_buf_full_sense(cmd, &address);
+	if (unlikely(length < 0))
+		goto out_abn;
 
-	TRACE_DBG("total_len %d, descriptor_len %d", total_len, descriptor_len);
-
-	if (descriptor_len == 0)
-		goto out_put;
-
-	if (unlikely((descriptor_len > (total_len - 8)) ||
-		     ((descriptor_len % 16) != 0))) {
-		PRINT_ERROR("Bad descriptor length: %d < %d - 8",
-			descriptor_len, total_len);
-		scst_set_invalid_field_in_parm_list(cmd, 2, 0);
+	/* Validate the header and transfer before reading parameter data. */
+	if (unlikely(total_len < 8 || length < total_len)) {
+		scst_set_cmd_error(cmd,
+				   SCST_LOAD_SENSE(scst_sense_parameter_list_length_invalid));
 		goto out_abn_put;
 	}
 
-	cnt = descriptor_len/16;
+	descriptor_len = get_unaligned_be16(&address[2]);
+	TRACE_DBG("total_len %d, descriptor_len %d", total_len, descriptor_len);
+
+	/* Ignore an incomplete last descriptor and data beyond the CDB length. */
+	cnt = min(descriptor_len, total_len - 8) / 16;
 	if (cnt == 0)
 		goto out_put;
 
 	pd = kzalloc_objs(*pd, cnt);
-	if (pd == NULL) {
-		PRINT_ERROR("Unable to kmalloc UNMAP %d descriptors", cnt+1);
+	if (!pd) {
+		PRINT_ERROR("Unable to kmalloc UNMAP %d descriptors", cnt + 1);
 		scst_set_busy(cmd);
 		goto out_abn_put;
 	}
 
 	TRACE_DBG("cnt %d, pd %p", cnt, pd);
 
-	i = 0;
-	while ((offset - 8) < descriptor_len) {
+	offset = 8;
+	for (i = 0; i < cnt; i++) {
 		struct scst_data_descriptor *d = &pd[i];
 
 		d->sdd_lba = get_unaligned_be64(&address[offset]);
@@ -14749,8 +14931,7 @@ static int scst_parse_unmap_descriptors(struct scst_cmd *cmd)
 		d->sdd_blocks = get_unaligned_be32(&address[offset]);
 		offset += 8;
 		TRACE_DBG("i %d, lba %lld, blocks %lld", i,
-			(long long)d->sdd_lba, (long long)d->sdd_blocks);
-		i++;
+			  (long long)d->sdd_lba, (long long)d->sdd_blocks);
 	}
 
 	cmd->cmd_data_descriptors = pd;
@@ -14780,7 +14961,6 @@ static void scst_free_unmap_descriptors(struct scst_cmd *cmd)
 	cmd->cmd_data_descriptors = NULL;
 
 	TRACE_EXIT();
-	return;
 }
 
 int scst_parse_descriptors(struct scst_cmd *cmd)
@@ -14821,7 +15001,6 @@ static void scst_free_descriptors(struct scst_cmd *cmd)
 	}
 
 	TRACE_EXIT();
-	return;
 }
 
 /*
@@ -14839,7 +15018,7 @@ static void scst_free_descriptors(struct scst_cmd *cmd)
 #define SCST_DPICZ_LABEL	"DPICZ"
 
 int scst_save_global_mode_pages(const struct scst_device *dev,
-	uint8_t *buf, int size)
+				u8 *buf, int size)
 {
 	int res = 0;
 
@@ -14848,49 +15027,49 @@ int scst_save_global_mode_pages(const struct scst_device *dev,
 	if (dev->tas != dev->tas_default) {
 		res += scnprintf(&buf[res], size - res, "%s=%d\n",
 			SCST_TAS_LABEL, dev->tas);
-		if (res >= size-1)
+		if (res >= size - 1)
 			goto out_overflow;
 	}
 
 	if (dev->qerr != dev->qerr_default) {
 		res += scnprintf(&buf[res], size - res, "%s=%d\n",
 			SCST_QERR_LABEL, dev->qerr);
-		if (res >= size-1)
+		if (res >= size - 1)
 			goto out_overflow;
 	}
 
 	if (dev->tmf_only != dev->tmf_only_default) {
 		res += scnprintf(&buf[res], size - res, "%s=%d\n",
 			SCST_TMF_ONLY_LABEL, dev->tmf_only);
-		if (res >= size-1)
+		if (res >= size - 1)
 			goto out_overflow;
 	}
 
 	if (dev->swp != dev->swp_default) {
 		res += scnprintf(&buf[res], size - res, "%s=%d\n",
 			SCST_SWP_LABEL, dev->swp);
-		if (res >= size-1)
+		if (res >= size - 1)
 			goto out_overflow;
 	}
 
 	if (dev->d_sense != dev->d_sense_default) {
 		res += scnprintf(&buf[res], size - res, "%s=%d\n",
 			SCST_DSENSE_LABEL, dev->d_sense);
-		if (res >= size-1)
+		if (res >= size - 1)
 			goto out_overflow;
 	}
 
 	if (dev->dpicz != dev->dpicz_default) {
 		res += scnprintf(&buf[res], size - res, "%s=%d\n",
 			SCST_DPICZ_LABEL, dev->dpicz);
-		if (res >= size-1)
+		if (res >= size - 1)
 			goto out_overflow;
 	}
 
 	if (dev->queue_alg != dev->queue_alg_default) {
 		res += scnprintf(&buf[res], size - res, "%s=%d\n",
 			SCST_QUEUE_ALG_LABEL, dev->queue_alg);
-		if (res >= size-1)
+		if (res >= size - 1)
 			goto out_overflow;
 	}
 
@@ -14913,7 +15092,7 @@ static int scst_restore_tas(struct scst_device *dev, unsigned int val)
 
 	if (val > 1) {
 		PRINT_ERROR("Invalid value %d for parameter %s (device %s)",
-			val, SCST_TAS_LABEL, dev->virt_name);
+			    val, SCST_TAS_LABEL, dev->virt_name);
 		res = -EINVAL;
 		goto out;
 	}
@@ -14922,7 +15101,7 @@ static int scst_restore_tas(struct scst_device *dev, unsigned int val)
 	dev->tas_saved = val;
 
 	PRINT_INFO("%s restored to %d for device %s", SCST_TAS_LABEL,
-		dev->tas, dev->virt_name);
+		   dev->tas, dev->virt_name);
 
 	res = 0;
 
@@ -14937,10 +15116,10 @@ static int scst_restore_qerr(struct scst_device *dev, unsigned int val)
 
 	TRACE_ENTRY();
 
-	if ((val == SCST_QERR_2_RESERVED) ||
-	    (val > SCST_QERR_3_ABORT_THIS_NEXUS_ONLY)) {
+	if (val == SCST_QERR_2_RESERVED ||
+	    val > SCST_QERR_3_ABORT_THIS_NEXUS_ONLY) {
 		PRINT_ERROR("Invalid value %d for parameter %s (device %s)",
-			val, SCST_QERR_LABEL, dev->virt_name);
+			    val, SCST_QERR_LABEL, dev->virt_name);
 		res = -EINVAL;
 		goto out;
 	}
@@ -14949,7 +15128,7 @@ static int scst_restore_qerr(struct scst_device *dev, unsigned int val)
 	dev->qerr_saved = val;
 
 	PRINT_INFO("%s restored to %d for device %s", SCST_QERR_LABEL,
-		dev->qerr, dev->virt_name);
+		   dev->qerr, dev->virt_name);
 
 	res = 0;
 
@@ -14966,7 +15145,7 @@ static int scst_restore_tmf_only(struct scst_device *dev, unsigned int val)
 
 	if (val > 1) {
 		PRINT_ERROR("Invalid value %d for parameter %s (device %s)",
-			val, SCST_TMF_ONLY_LABEL, dev->virt_name);
+			    val, SCST_TMF_ONLY_LABEL, dev->virt_name);
 		res = -EINVAL;
 		goto out;
 	}
@@ -14975,7 +15154,7 @@ static int scst_restore_tmf_only(struct scst_device *dev, unsigned int val)
 	dev->tmf_only_saved = val;
 
 	PRINT_INFO("%s restored to %d for device %s", SCST_TMF_ONLY_LABEL,
-		dev->tmf_only, dev->virt_name);
+		   dev->tmf_only, dev->virt_name);
 
 	res = 0;
 
@@ -14992,7 +15171,7 @@ static int scst_restore_swp(struct scst_device *dev, unsigned int val)
 
 	if (val > 1) {
 		PRINT_ERROR("Invalid value %d for parameter %s (device %s)",
-			val, SCST_SWP_LABEL, dev->virt_name);
+			    val, SCST_SWP_LABEL, dev->virt_name);
 		res = -EINVAL;
 		goto out;
 	}
@@ -15001,7 +15180,7 @@ static int scst_restore_swp(struct scst_device *dev, unsigned int val)
 	dev->swp_saved = val;
 
 	PRINT_INFO("%s restored to %d for device %s", SCST_SWP_LABEL,
-		dev->swp, dev->virt_name);
+		   dev->swp, dev->virt_name);
 
 	res = 0;
 
@@ -15018,7 +15197,7 @@ static int scst_restore_dsense(struct scst_device *dev, unsigned int val)
 
 	if (val > 1) {
 		PRINT_ERROR("Invalid value %d for parameter %s (device %s)",
-			val, SCST_DSENSE_LABEL, dev->virt_name);
+			    val, SCST_DSENSE_LABEL, dev->virt_name);
 		res = -EINVAL;
 		goto out;
 	}
@@ -15027,7 +15206,7 @@ static int scst_restore_dsense(struct scst_device *dev, unsigned int val)
 	dev->d_sense_saved = val;
 
 	PRINT_INFO("%s restored to %d for device %s", SCST_DSENSE_LABEL,
-		dev->d_sense, dev->virt_name);
+		   dev->d_sense, dev->virt_name);
 
 	res = 0;
 
@@ -15044,7 +15223,7 @@ static int scst_restore_dpicz(struct scst_device *dev, unsigned int val)
 
 	if (val > 1) {
 		PRINT_ERROR("Invalid value %d for parameter %s (device %s)",
-			val, SCST_DPICZ_LABEL, dev->virt_name);
+			    val, SCST_DPICZ_LABEL, dev->virt_name);
 		res = -EINVAL;
 		goto out;
 	}
@@ -15053,7 +15232,7 @@ static int scst_restore_dpicz(struct scst_device *dev, unsigned int val)
 	dev->dpicz_saved = val;
 
 	PRINT_INFO("%s restored to %d for device %s", SCST_DPICZ_LABEL,
-		dev->dpicz, dev->virt_name);
+		   dev->dpicz, dev->virt_name);
 
 	res = 0;
 
@@ -15068,10 +15247,10 @@ static int scst_restore_queue_alg(struct scst_device *dev, unsigned int val)
 
 	TRACE_ENTRY();
 
-	if ((val != SCST_QUEUE_ALG_0_RESTRICTED_REORDER) &&
-	    (val != SCST_QUEUE_ALG_1_UNRESTRICTED_REORDER)) {
+	if (val != SCST_QUEUE_ALG_0_RESTRICTED_REORDER &&
+	    val != SCST_QUEUE_ALG_1_UNRESTRICTED_REORDER) {
 		PRINT_ERROR("Invalid value %d for parameter %s (device %s)",
-			val, SCST_QUEUE_ALG_LABEL, dev->virt_name);
+			    val, SCST_QUEUE_ALG_LABEL, dev->virt_name);
 		res = -EINVAL;
 		goto out;
 	}
@@ -15080,7 +15259,7 @@ static int scst_restore_queue_alg(struct scst_device *dev, unsigned int val)
 	dev->queue_alg_saved = val;
 
 	PRINT_INFO("%s restored to %d for device %s", SCST_QUEUE_ALG_LABEL,
-		dev->queue_alg, dev->virt_name);
+		   dev->queue_alg, dev->virt_name);
 
 	res = 0;
 
@@ -15091,7 +15270,7 @@ out:
 
 /* Params are NULL-terminated */
 int scst_restore_global_mode_pages(struct scst_device *dev, char *params,
-	char **last_param)
+				   char **last_param)
 {
 	int res;
 	char *param, *p, *pp;
@@ -15101,7 +15280,7 @@ int scst_restore_global_mode_pages(struct scst_device *dev, char *params,
 
 	while (1) {
 		param = scst_get_next_token_str(&params);
-		if (param == NULL)
+		if (!param)
 			break;
 
 		p = scst_get_next_lexem(&param);
@@ -15119,21 +15298,21 @@ int scst_restore_global_mode_pages(struct scst_device *dev, char *params,
 		if (res != 0)
 			goto out_strtoul_failed;
 
-		if (strcasecmp(SCST_TAS_LABEL, p) == 0)
+		if (strcasecmp(SCST_TAS_LABEL, p) == 0) {
 			res = scst_restore_tas(dev, val);
-		else if (strcasecmp(SCST_QERR_LABEL, p) == 0)
+		} else if (strcasecmp(SCST_QERR_LABEL, p) == 0) {
 			res = scst_restore_qerr(dev, val);
-		else if (strcasecmp(SCST_TMF_ONLY_LABEL, p) == 0)
+		} else if (strcasecmp(SCST_TMF_ONLY_LABEL, p) == 0) {
 			res = scst_restore_tmf_only(dev, val);
-		else if (strcasecmp(SCST_SWP_LABEL, p) == 0)
+		} else if (strcasecmp(SCST_SWP_LABEL, p) == 0) {
 			res = scst_restore_swp(dev, val);
-		else if (strcasecmp(SCST_DSENSE_LABEL, p) == 0)
+		} else if (strcasecmp(SCST_DSENSE_LABEL, p) == 0) {
 			res = scst_restore_dsense(dev, val);
-		else if (strcasecmp(SCST_DPICZ_LABEL, p) == 0)
+		} else if (strcasecmp(SCST_DPICZ_LABEL, p) == 0) {
 			res = scst_restore_dpicz(dev, val);
-		else if (strcasecmp(SCST_QUEUE_ALG_LABEL, p) == 0)
+		} else if (strcasecmp(SCST_QUEUE_ALG_LABEL, p) == 0) {
 			res = scst_restore_queue_alg(dev, val);
-		else {
+		} else {
 			TRACE_DBG("Unknown parameter %s", p);
 			scst_restore_token_str(p, param);
 			*last_param = p;
@@ -15152,7 +15331,7 @@ out:
 
 out_strtoul_failed:
 	PRINT_ERROR("strtoul() for %s failed: %d (device %s)", pp, res,
-		dev->virt_name);
+		    dev->virt_name);
 	goto out;
 
 out_need_param:
@@ -15190,12 +15369,13 @@ static inline void scst_ext_blocker_get(struct scst_ext_blocker *b)
 
 static inline void scst_ext_blocker_release(struct kref *kref)
 {
-	struct scst_ext_blocker *b = container_of(kref, struct scst_ext_blocker, refcount);
+	const struct scst_ext_blocker *b = container_of(kref, struct scst_ext_blocker, refcount);
 
 	kfree(b);
 }
 
-static inline void scst_ext_blocker_put(struct scst_ext_blocker *b)
+SCST_KUNIT_VISIBLE_INLINE
+void scst_ext_blocker_put(struct scst_ext_blocker *b)
 {
 	kref_put(&b->refcount, scst_ext_blocker_release);
 }
@@ -15219,7 +15399,7 @@ static void __scst_ext_blocking_done(struct scst_device *dev)
 		struct scst_ext_blocker *b;
 
 		b = list_first_entry(&dev->ext_blockers_list, typeof(*b),
-			ext_blockers_list_entry);
+				     ext_blockers_list_entry);
 
 		TRACE_DBG("Notifying async ext blocker %p (cnt %d)",
 			  b, dev->ext_blocks_cnt);
@@ -15243,7 +15423,8 @@ static void __scst_ext_blocking_done(struct scst_device *dev)
 	TRACE_EXIT();
 }
 
-static void scst_ext_blocking_done_fn(struct work_struct *work)
+SCST_KUNIT_VISIBLE
+void scst_ext_blocking_done_fn(struct work_struct *work)
 {
 	struct scst_device *dev = container_of(work, struct scst_device,
 					ext_blockers_work);
@@ -15264,7 +15445,6 @@ static void scst_ext_blocking_done_fn(struct work_struct *work)
 	spin_unlock_bh(&dev->dev_lock);
 
 	TRACE_EXIT();
-	return;
 }
 
 /* Must be called under dev_lock and BHs off */
@@ -15284,21 +15464,19 @@ void scst_ext_blocking_done(struct scst_device *dev)
 
 out:
 	TRACE_EXIT();
-	return;
 }
 
 static void scst_sync_ext_blocking_done(struct scst_device *dev,
-	uint8_t *data, int len)
+					u8 *data, int len)
 {
 	wait_queue_head_t *w;
 
 	TRACE_ENTRY();
 
-	w = (void *) data;
+	w = (void *)data;
 	wake_up_all(w);
 
 	TRACE_EXIT();
-	return;
 }
 
 static void scst_dev_ext_block(struct scst_device *dev, bool block_stpg)
@@ -15329,6 +15507,15 @@ static void scst_dev_ext_block(struct scst_device *dev, bool block_stpg)
 	TRACE_DBG("ext_blocks_cnt %d", dev->ext_blocks_cnt);
 
 	TRACE_EXIT();
+}
+
+/* The caller holds dev_lock with BH disabled; the wait may drop the lock. */
+SCST_KUNIT_VISIBLE
+int scst_wait_ext_block_dev(struct scst_device *dev, wait_queue_head_t *w)
+{
+	SCST_KUNIT_REDIRECT(scst_wait_ext_block_dev, dev, w);
+	return scst_wait_event_interruptible_lock_bh(*w, dev->on_dev_cmd_count == 0,
+						    dev->dev_lock);
 }
 
 int scst_sync_ext_block_dev(struct scst_device *dev)
@@ -15368,7 +15555,7 @@ int scst_sync_ext_block_dev(struct scst_device *dev)
 	b->ext_blocker_done_fn = scst_sync_ext_blocking_done;
 	scst_ext_blocker_get(b);
 
-	res = scst_wait_event_interruptible_lock_bh(*w, dev->on_dev_cmd_count == 0, dev->dev_lock);
+	res = scst_wait_ext_block_dev(dev, w);
 
 	spin_unlock_bh(&dev->dev_lock);
 
@@ -15436,37 +15623,45 @@ void scst_ext_unblock_dev(struct scst_device *dev, bool stpg)
 		goto out_unlock;
 	}
 
-	if ((dev->ext_blocks_cnt == 1) && dev->stpg_ext_blocked && !stpg) {
+	if (dev->ext_blocks_cnt == 1 && dev->stpg_ext_blocked && !stpg) {
 		/*
 		 * User space is sending too many unblock calls during
 		 * STPG processing
 		 */
-		TRACE_MGMT_DBG("Can not unblock internal STPG ext block "
-			"(dev %s, ext_blocks_cnt %d, stpg_ext_blocked %d, stpg %d)",
-			dev->virt_name, dev->ext_blocks_cnt,
+		TRACE_MGMT_DBG("Can not unblock internal STPG ext block (dev %s, ext_blocks_cnt %d, stpg_ext_blocked %d, stpg %d)",
+			       dev->virt_name, dev->ext_blocks_cnt,
 			dev->stpg_ext_blocked, stpg);
 		goto out_unlock;
 	}
 
 	dev->ext_blocks_cnt--;
 	TRACE_MGMT_DBG("Ext unblocking for dev %s (left: %d, pending %d)",
-		dev->virt_name, dev->ext_blocks_cnt,
+		       dev->virt_name, dev->ext_blocks_cnt,
 		dev->ext_blocking_pending);
 
-	if ((dev->ext_blocks_cnt == 0) && dev->ext_blocking_pending) {
+	if (dev->ext_blocks_cnt == 0 && dev->ext_blocking_pending) {
 		int rc;
 		/* Wait pending ext blocking to finish */
 		spin_unlock_bh(&dev->dev_lock);
 		TRACE_DBG("Ext unblock (dev %s): still pending...",
-			dev->virt_name);
+			  dev->virt_name);
 		rc = scst_sync_ext_block_dev(dev);
 		if (rc != 0) {
 			/* Oops, have to poll */
-			PRINT_WARNING("scst_ext_block_dev(dev %s) failed, "
-				"switch to polling", dev->virt_name);
+			PRINT_WARNING("scst_ext_block_dev(dev %s) failed, switch to polling",
+				      dev->virt_name);
 			spin_lock_bh(&dev->dev_lock);
 			while (dev->ext_blocking_pending) {
 				spin_unlock_bh(&dev->dev_lock);
+				/*
+				 * This management error-recovery loop waits for
+				 * ext_blocking_pending to clear and has no 10 ms
+				 * completion deadline. The sleep may round up to
+				 * a timer tick; dev_lock is dropped before
+				 * sleeping and reacquired before reading the
+				 * condition.
+				 */
+				/* checkpatch-suppress MSLEEP ; See the contract above. */
 				msleep(10);
 				spin_lock_bh(&dev->dev_lock);
 			}
@@ -15484,7 +15679,6 @@ out_unlock:
 	spin_unlock_bh(&dev->dev_lock);
 
 	TRACE_EXIT();
-	return;
 }
 
 /* Abstract vfs_unlink() for different kernel versions (as possible) */
@@ -15492,7 +15686,7 @@ out_unlock:
 void scst_vfs_unlink_and_put(struct path *path)
 {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(3, 13, 0) &&	\
-	(!defined(RHEL_MAJOR) || RHEL_MAJOR -0 < 7) &&	\
+	!defined(RHEL_MAJOR) &&				\
 	(!defined(CONFIG_SUSE_KERNEL) ||		\
 	 LINUX_VERSION_CODE < KERNEL_VERSION(3, 12, 0))
 	vfs_unlink(path->dentry->d_parent->d_inode, path->dentry);
@@ -15500,7 +15694,7 @@ void scst_vfs_unlink_and_put(struct path *path)
 	vfs_unlink(path->dentry->d_parent->d_inode, path->dentry, NULL);
 #elif LINUX_VERSION_CODE < KERNEL_VERSION(6, 3, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 6))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 6))
 	vfs_unlink(&init_user_ns, path->dentry->d_parent->d_inode, path->dentry,
 		   NULL);
 #else
@@ -15515,15 +15709,14 @@ int scst_copy_file(const char *src, const char *dest)
 {
 	int res = 0;
 	loff_t file_size, pos;
-	uint8_t *buf = NULL;
+	u8 *buf = NULL;
 	struct file *file_src = NULL, *file_dest = NULL;
 
 	TRACE_ENTRY();
 
-	if (src == NULL || dest == NULL) {
+	if (!src || !dest) {
 		res = -EINVAL;
-		PRINT_ERROR("%s", "Invalid persistent files path - backup "
-			"skipped");
+		PRINT_ERROR("%s", "Invalid persistent files path - backup skipped");
 		goto out;
 	}
 
@@ -15535,23 +15728,23 @@ int scst_copy_file(const char *src, const char *dest)
 		goto out;
 	}
 
-	file_src = filp_open(src, O_RDONLY, 0);
+	file_src = scst_filp_open(src, O_RDONLY, 0);
 	if (IS_ERR(file_src)) {
 		res = PTR_ERR(file_src);
 		TRACE_DBG("Unable to open file '%s' - error %d", src, res);
 		goto out_free;
 	}
 
-	file_dest = filp_open(dest, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	file_dest = scst_filp_open(dest, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (IS_ERR(file_dest)) {
 		res = PTR_ERR(file_dest);
 		TRACE_DBG("Unable to open backup file '%s' - error %d", dest,
-			res);
+			  res);
 		goto out_close;
 	}
 
 	buf = vmalloc(file_size);
-	if (buf == NULL) {
+	if (!buf) {
 		res = -ENOMEM;
 		PRINT_ERROR("%s", "Unable to allocate temporary buffer");
 		goto out_skip;
@@ -15584,8 +15777,7 @@ out_close:
 	filp_close(file_src, NULL);
 
 out_free:
-	if (buf != NULL)
-		vfree(buf);
+	vfree(buf);
 
 out:
 	TRACE_EXIT_RES(res);
@@ -15599,7 +15791,7 @@ int scst_remove_file(const char *name)
 
 	TRACE_ENTRY();
 
-	res = kern_path(name, 0, &path);
+	res = scst_kern_path(name, 0, &path);
 	if (!res)
 		scst_vfs_unlink_and_put(&path);
 	else
@@ -15612,7 +15804,7 @@ EXPORT_SYMBOL_GPL(scst_remove_file);
 
 /* Returns 0 on success, error code otherwise */
 int scst_write_file_transactional(const char *name, const char *name1,
-	const char *signature, int signature_len, const uint8_t *buf, int size)
+				  const char *signature, int signature_len, const u8 *buf, int size)
 {
 	int res;
 	struct file *file;
@@ -15622,20 +15814,20 @@ int scst_write_file_transactional(const char *name, const char *name1,
 	TRACE_ENTRY();
 
 	res = scst_copy_file(name, name1);
-	if ((res != 0) && (res != -ENOENT))
+	if (res != 0 && (res != -ENOENT))
 		goto out;
 
-	file = filp_open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	file = scst_filp_open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (IS_ERR(file)) {
 		res = PTR_ERR(file);
 		PRINT_ERROR("Unable to (re)create file '%s' - error %d",
-			name, res);
+			    name, res);
 		goto out_remove_file;
 	}
 
 	TRACE_DBG("Writing file '%s'", name);
 
-	pos = signature_len+1;
+	pos = signature_len + 1;
 
 	res = kernel_write(file, buf, size, &pos);
 	if (res != size)
@@ -15687,8 +15879,8 @@ write_error_close:
 }
 EXPORT_SYMBOL_GPL(scst_write_file_transactional);
 
-static int __scst_read_file_transactional(const char *file_name,
-	const char *signature, int signature_len, uint8_t *buf, int size)
+static int __scst_read_file_transactional(const char *file_name, const char *signature,
+					  int signature_len, u8 *buf, int size)
 {
 	int res;
 	struct file *file = NULL;
@@ -15704,7 +15896,7 @@ static int __scst_read_file_transactional(const char *file_name,
 		goto out;
 	}
 
-	file = filp_open(file_name, O_RDONLY, 0);
+	file = scst_filp_open(file_name, O_RDONLY, 0);
 	if (IS_ERR(file)) {
 		res = PTR_ERR(file);
 		TRACE_DBG("Unable to open file '%s' - error %d", file_name, res);
@@ -15713,7 +15905,7 @@ static int __scst_read_file_transactional(const char *file_name,
 
 	if (file_size > size) {
 		PRINT_ERROR("Supplied buffer (%d) too small (need %d)", size,
-			(int)file_size);
+			    (int)file_size);
 		res = -EOVERFLOW;
 		goto out_close;
 	}
@@ -15747,7 +15939,7 @@ out:
  * skipped.
  */
 int scst_read_file_transactional(const char *name, const char *name1,
-	const char *signature, int signature_len, uint8_t *buf, int size)
+				 const char *signature, int signature_len, u8 *buf, int size)
 {
 	int res;
 
@@ -15756,7 +15948,7 @@ int scst_read_file_transactional(const char *name, const char *name1,
 	res = __scst_read_file_transactional(name, signature, signature_len, buf, size);
 	if (res <= 0)
 		res = __scst_read_file_transactional(name1, signature,
-			signature_len, buf, size);
+						     signature_len, buf, size);
 
 	if (res > 0)
 		TRACE_BUFFER("Read data", buf, res);
@@ -15775,7 +15967,7 @@ int scst_get_file_mode(const char *path)
 	struct file *file;
 	int res;
 
-	file = filp_open(path, O_RDONLY, 0400);
+	file = scst_filp_open(path, O_RDONLY, 0400);
 	if (IS_ERR(file)) {
 		res = PTR_ERR(file);
 		goto out;
@@ -15795,15 +15987,16 @@ EXPORT_SYMBOL(scst_get_file_mode);
 bool scst_parent_dir_exists(const char *path)
 {
 	const char *last_slash = strrchr(path, '/');
-	const char *dir;
-	int dir_mode;
 	bool res = true;
 
 	if (last_slash && last_slash > path) {
+		const char *dir;
+
 		dir = kasprintf(GFP_KERNEL, "%.*s", (int)(last_slash - path),
 				path);
 		if (dir) {
-			dir_mode = scst_get_file_mode(dir);
+			int dir_mode = scst_get_file_mode(dir);
+
 			kfree(dir);
 			res = dir_mode >= 0 && S_ISDIR(dir_mode);
 		} else {
@@ -15818,7 +16011,7 @@ EXPORT_SYMBOL(scst_parent_dir_exists);
 static void __init scst_scsi_op_list_init(void)
 {
 	int i;
-	uint8_t op = 0xff;
+	u8 op = 0xff;
 
 	TRACE_ENTRY();
 
@@ -15835,10 +16028,9 @@ static void __init scst_scsi_op_list_init(void)
 	}
 
 	TRACE_BUFFER("scst_scsi_op_list", scst_scsi_op_list,
-		sizeof(scst_scsi_op_list));
+		     sizeof(scst_scsi_op_list));
 
 	TRACE_EXIT();
-	return;
 }
 
 int __init scst_lib_init(void)
@@ -15849,8 +16041,7 @@ int __init scst_lib_init(void)
 
 	scst_scsi_op_list_init();
 
-	scst_release_acg_wq = alloc_workqueue("scst_release_acg", 0
-					      | WQ_UNBOUND,
+	scst_release_acg_wq = alloc_workqueue("scst_release_acg", WQ_UNBOUND,
 					      0);
 	if (unlikely(!scst_release_acg_wq)) {
 		PRINT_ERROR("Failed to allocate scst_release_acg_wq");
@@ -15859,9 +16050,9 @@ int __init scst_lib_init(void)
 	}
 
 	scsi_io_context_cache = kmem_cache_create("scst_scsi_io_context",
-					sizeof(struct scsi_io_context),
+						  sizeof(struct scsi_io_context),
 					__alignof__(struct scsi_io_context),
-					SCST_SLAB_FLAGS|SLAB_HWCACHE_ALIGN, NULL);
+					SCST_SLAB_FLAGS | SLAB_HWCACHE_ALIGN, NULL);
 	if (!scsi_io_context_cache) {
 		PRINT_ERROR("Can't init scsi io context cache");
 		res = -ENOMEM;
@@ -15908,8 +16099,8 @@ void scst_lib_exit(void)
  */
 unsigned long scst_random(void)
 {
-	static int Inited;
-	static unsigned long RandomValue;
+	static int initialized;
+	static unsigned long random_value;
 	static DEFINE_SPINLOCK(lock);
 	/* cycles pseudo-randomly through all values between 1 and 2^31 - 2 */
 	register long rv;
@@ -15918,17 +16109,17 @@ unsigned long scst_random(void)
 	unsigned long flags;
 
 	spin_lock_irqsave(&lock, flags);
-	if (!Inited) {
-		RandomValue = jiffies;
-		Inited = 1;
+	if (!initialized) {
+		random_value = jiffies;
+		initialized = 1;
 	}
-	rv = RandomValue;
+	rv = random_value;
 	hi = rv / 127773;
 	lo = rv % 127773;
 	rv = 16807 * lo - 2836 * hi;
 	if (rv <= 0)
 		rv += 2147483647;
-	RandomValue = rv;
+	random_value = rv;
 	spin_unlock_irqrestore(&lock, flags);
 	return rv;
 }
@@ -15966,7 +16157,7 @@ static void tm_dbg_init_tgt_dev(struct scst_tgt_dev *tgt_dev)
 	if (tgt_dev->lun == 15) {
 		unsigned long flags;
 
-		if (tm_dbg_tgt_dev != NULL)
+		if (tm_dbg_tgt_dev)
 			tm_dbg_deinit_tgt_dev(tm_dbg_tgt_dev);
 
 		spin_lock_irqsave(&scst_tm_dbg_lock, flags);
@@ -15974,16 +16165,14 @@ static void tm_dbg_init_tgt_dev(struct scst_tgt_dev *tgt_dev)
 		tm_dbg_on_state_passes =
 			tm_dbg_on_state_num_passes[tm_dbg_state];
 		tm_dbg_tgt_dev = tgt_dev;
-		PRINT_INFO("LUN %lld connected from initiator %s is under "
-			"TM debugging (tgt_dev %p)",
-			(unsigned long long)tgt_dev->lun,
+		PRINT_INFO("LUN %lld connected from initiator %s is under TM debugging (tgt_dev %p)",
+			   (unsigned long long)tgt_dev->lun,
 			tgt_dev->sess->initiator_name, tgt_dev);
 		spin_unlock_irqrestore(&scst_tm_dbg_lock, flags);
 	}
-	return;
 }
 
-static void tm_dbg_deinit_tgt_dev(struct scst_tgt_dev *tgt_dev)
+static void tm_dbg_deinit_tgt_dev(const struct scst_tgt_dev *tgt_dev)
 {
 	if (tm_dbg_tgt_dev == tgt_dev) {
 		unsigned long flags;
@@ -15994,7 +16183,6 @@ static void tm_dbg_deinit_tgt_dev(struct scst_tgt_dev *tgt_dev)
 		tm_dbg_tgt_dev = NULL;
 		spin_unlock_irqrestore(&scst_tm_dbg_lock, flags);
 	}
-	return;
 }
 
 static void tm_dbg_timer_fn(struct timer_list *timer)
@@ -16002,7 +16190,6 @@ static void tm_dbg_timer_fn(struct timer_list *timer)
 	TRACE_MGMT_DBG("%s", "delayed cmd timer expired");
 	tm_dbg_flags.tm_dbg_release = 1;
 	wake_up_all(&tm_dbg_tgt_dev->active_cmd_threads->cmd_list_waitQ);
-	return;
 }
 
 /* Called under scst_tm_dbg_lock and IRQs off */
@@ -16011,20 +16198,19 @@ static void tm_dbg_delay_cmd(struct scst_cmd *cmd)
 	switch (tm_dbg_state) {
 	case TM_DBG_STATE_ABORT:
 		if (tm_dbg_delayed_cmds_count == 0) {
-			unsigned long d = 58*HZ + (scst_random() % (4*HZ));
+			unsigned long d = 58 * HZ + (scst_random() % (4 * HZ));
 
-			TRACE_MGMT_DBG("STATE ABORT: delaying cmd %p (tag %llu)"
-				" for %ld.%ld seconds (%ld HZ), "
-				"tm_dbg_on_state_passes=%d", cmd, cmd->tag,
-				d/HZ, (d%HZ)*100/HZ, d,	tm_dbg_on_state_passes);
+			TRACE_MGMT_DBG("STATE ABORT: delaying cmd %p (tag %llu) for %ld.%ld seconds (%ld HZ), tm_dbg_on_state_passes=%d",
+				       cmd, cmd->tag,
+				d / HZ, (d % HZ) * 100 / HZ, d,	tm_dbg_on_state_passes);
 			mod_timer(&tm_dbg_timer, jiffies + d);
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 			tm_dbg_flags.tm_dbg_blocked = 1;
 #endif
 		} else {
-			TRACE_MGMT_DBG("Delaying another timed cmd %p "
-				"(tag %llu), delayed_cmds_count=%d, "
-				"tm_dbg_on_state_passes=%d", cmd, cmd->tag,
+			TRACE_MGMT_DBG("Delaying another timed cmd %p (tag %llu), delayed_cmds_count=%d, tm_dbg_on_state_passes=%d",
+				       cmd, cmd->tag,
 				tm_dbg_delayed_cmds_count,
 				tm_dbg_on_state_passes);
 			if (tm_dbg_delayed_cmds_count == 2)
@@ -16034,9 +16220,8 @@ static void tm_dbg_delay_cmd(struct scst_cmd *cmd)
 
 	case TM_DBG_STATE_RESET:
 	case TM_DBG_STATE_OFFLINE:
-		TRACE_MGMT_DBG("STATE RESET/OFFLINE: delaying cmd %p "
-			"(tag %llu), delayed_cmds_count=%d, "
-			"tm_dbg_on_state_passes=%d", cmd, cmd->tag,
+		TRACE_MGMT_DBG("STATE RESET/OFFLINE: delaying cmd %p (tag %llu), delayed_cmds_count=%d, tm_dbg_on_state_passes=%d",
+			       cmd, cmd->tag,
 			tm_dbg_delayed_cmds_count, tm_dbg_on_state_passes);
 		tm_dbg_flags.tm_dbg_blocked = 1;
 		break;
@@ -16050,7 +16235,6 @@ static void tm_dbg_delay_cmd(struct scst_cmd *cmd)
 	spin_unlock(&cmd->cmd_threads->cmd_list_lock);
 	cmd->tm_dbg_delayed = 1;
 	tm_dbg_delayed_cmds_count++;
-	return;
 }
 
 /* No locks */
@@ -16061,13 +16245,13 @@ void tm_dbg_check_released_cmds(void)
 
 		spin_lock_irq(&scst_tm_dbg_lock);
 		list_for_each_entry_safe_reverse(cmd, tc,
-				&tm_dbg_delayed_cmd_list, cmd_list_entry) {
-			TRACE_MGMT_DBG("Releasing timed cmd %p (tag %llu), "
-				"delayed_cmds_count=%d", cmd, cmd->tag,
+						 &tm_dbg_delayed_cmd_list, cmd_list_entry) {
+			TRACE_MGMT_DBG("Releasing timed cmd %p (tag %llu), delayed_cmds_count=%d",
+				       cmd, cmd->tag,
 				tm_dbg_delayed_cmds_count);
 			spin_lock(&cmd->cmd_threads->cmd_list_lock);
 			list_move(&cmd->cmd_list_entry,
-				&cmd->cmd_threads->active_cmd_list);
+				  &cmd->cmd_threads->active_cmd_list);
 			spin_unlock(&cmd->cmd_threads->cmd_list_lock);
 		}
 		tm_dbg_flags.tm_dbg_release = 0;
@@ -16082,20 +16266,17 @@ static void tm_dbg_change_state(unsigned long *flags)
 	if (--tm_dbg_on_state_passes == 0) {
 		switch (tm_dbg_state) {
 		case TM_DBG_STATE_ABORT:
-			TRACE_MGMT_DBG("%s", "Changing "
-			    "tm_dbg_state to RESET");
+			TRACE_MGMT_DBG("%s", "Changing tm_dbg_state to RESET");
 			tm_dbg_state = TM_DBG_STATE_RESET;
 			tm_dbg_flags.tm_dbg_blocked = 0;
 			break;
 		case TM_DBG_STATE_RESET:
 		case TM_DBG_STATE_OFFLINE:
 #ifdef CONFIG_SCST_TM_DBG_GO_OFFLINE
-			    TRACE_MGMT_DBG("%s", "Changing "
-				    "tm_dbg_state to OFFLINE");
+			    TRACE_MGMT_DBG("%s", "Changing tm_dbg_state to OFFLINE");
 			    tm_dbg_state = TM_DBG_STATE_OFFLINE;
 #else
-			    TRACE_MGMT_DBG("%s", "Changing "
-				    "tm_dbg_state to ABORT");
+			    TRACE_MGMT_DBG("%s", "Changing tm_dbg_state to ABORT");
 			    tm_dbg_state = TM_DBG_STATE_ABORT;
 #endif
 			break;
@@ -16110,7 +16291,6 @@ static void tm_dbg_change_state(unsigned long *flags)
 	spin_unlock_irqrestore(&scst_tm_dbg_lock, *flags);
 	timer_delete_sync(&tm_dbg_timer);
 	spin_lock_irqsave(&scst_tm_dbg_lock, *flags);
-	return;
 }
 
 /* No locks */
@@ -16124,14 +16304,14 @@ int tm_dbg_check_cmd(struct scst_cmd *cmd)
 
 	if (cmd->tm_dbg_delayed) {
 		spin_lock_irqsave(&scst_tm_dbg_lock, flags);
-		TRACE_MGMT_DBG("Processing delayed cmd %p (tag %llu), "
-			"delayed_cmds_count=%d", cmd, cmd->tag,
+		TRACE_MGMT_DBG("Processing delayed cmd %p (tag %llu), delayed_cmds_count=%d",
+			       cmd, cmd->tag,
 			tm_dbg_delayed_cmds_count);
 
 		cmd->tm_dbg_immut = 1;
 		tm_dbg_delayed_cmds_count--;
-		if ((tm_dbg_delayed_cmds_count == 0) &&
-		    (tm_dbg_state == TM_DBG_STATE_ABORT))
+		if (tm_dbg_delayed_cmds_count == 0 &&
+		    tm_dbg_state == TM_DBG_STATE_ABORT)
 			tm_dbg_change_state(&flags);
 		spin_unlock_irqrestore(&scst_tm_dbg_lock, flags);
 	} else if (cmd->tgt_dev && (tm_dbg_tgt_dev == cmd->tgt_dev)) {
@@ -16141,8 +16321,9 @@ int tm_dbg_check_cmd(struct scst_cmd *cmd)
 		    (++tm_dbg_passed_cmds_count % 5000) == 0) {
 			tm_dbg_delay_cmd(cmd);
 			res = 1;
-		} else
+		} else {
 			cmd->tm_dbg_immut = 1;
+		}
 		spin_unlock_irqrestore(&scst_tm_dbg_lock, flags);
 	}
 
@@ -16158,46 +16339,51 @@ void tm_dbg_release_cmd(struct scst_cmd *cmd)
 
 	spin_lock_irqsave(&scst_tm_dbg_lock, flags);
 	list_for_each_entry(c, &tm_dbg_delayed_cmd_list,
-				cmd_list_entry) {
+			    cmd_list_entry) {
 		if (c == cmd) {
-			TRACE_MGMT_DBG("Abort request for "
-				"delayed cmd %p (tag=%llu), moving it to "
-				"active cmd list (delayed_cmds_count=%d)",
-				c, c->tag, tm_dbg_delayed_cmds_count);
+			TRACE_MGMT_DBG("Abort request for delayed cmd %p (tag=%llu), moving it to active cmd list (delayed_cmds_count=%d)",
+				       c, c->tag, tm_dbg_delayed_cmds_count);
 
+			/*
+			 * This retained debug path holds scst_tm_dbg_lock with IRQs disabled, so
+			 * it cannot take the sleeping branch.
+			 */
+			/* checkpatch-suppress IN_ATOMIC ; See the contract above. */
 			if (!(in_atomic() || in_interrupt() || irqs_disabled()))
 				msleep(2000);
 
 			if (!test_bit(SCST_CMD_ABORTED_OTHER,
-					    &cmd->cmd_flags)) {
+				      &cmd->cmd_flags)) {
 				/* Test how completed commands handled */
 				if (((scst_random() % 10) == 5)) {
 					scst_set_cmd_error(cmd,
-						SCST_LOAD_SENSE(
-							scst_sense_internal_failure));
+							   /*
+							    * checkpatch-suppress LONG_LINE ; Keep
+							    * the complete sense or DIF action name.
+							    */
+							   SCST_LOAD_SENSE(scst_sense_internal_failure));
 					/* It's completed now */
 				}
 			}
 
 			spin_lock(&cmd->cmd_threads->cmd_list_lock);
 			list_move(&c->cmd_list_entry,
-				&c->cmd_threads->active_cmd_list);
+				  &c->cmd_threads->active_cmd_list);
 			wake_up(&c->cmd_threads->cmd_list_waitQ);
 			spin_unlock(&cmd->cmd_threads->cmd_list_lock);
 			break;
 		}
 	}
 	spin_unlock_irqrestore(&scst_tm_dbg_lock, flags);
-	return;
 }
 
 /* Might be called under scst_mutex */
-void tm_dbg_task_mgmt(struct scst_device *dev, const char *fn, int force)
+void tm_dbg_task_mgmt(const struct scst_device *dev, const char *fn, int force)
 {
 	unsigned long flags;
 
-	if (dev != NULL) {
-		if (tm_dbg_tgt_dev == NULL)
+	if (dev) {
+		if (!tm_dbg_tgt_dev)
 			goto out;
 
 		if (tm_dbg_tgt_dev->dev != dev)
@@ -16205,9 +16391,9 @@ void tm_dbg_task_mgmt(struct scst_device *dev, const char *fn, int force)
 	}
 
 	spin_lock_irqsave(&scst_tm_dbg_lock, flags);
-	if ((tm_dbg_state != TM_DBG_STATE_OFFLINE) || force) {
+	if (tm_dbg_state != TM_DBG_STATE_OFFLINE || force) {
 		TRACE_MGMT_DBG("%s: freeing %d delayed cmds", fn,
-			tm_dbg_delayed_cmds_count);
+			       tm_dbg_delayed_cmds_count);
 		tm_dbg_change_state(&flags);
 		tm_dbg_flags.tm_dbg_release = 1;
 		/*
@@ -16215,7 +16401,7 @@ void tm_dbg_task_mgmt(struct scst_device *dev, const char *fn, int force)
 		 * value.
 		 */
 		smp_wmb();
-		if (tm_dbg_tgt_dev != NULL)
+		if (tm_dbg_tgt_dev)
 			wake_up_all(&tm_dbg_tgt_dev->active_cmd_threads->cmd_list_waitQ);
 	} else {
 		TRACE_MGMT_DBG("%s: while OFFLINE state, doing nothing", fn);
@@ -16254,33 +16440,32 @@ void scst_check_debug_sn(struct scst_cmd *cmd)
 
 	if (old != cmd->queue_type)
 		TRACE_SN("DbgSN queue type changed for cmd %p from %d to %d",
-			cmd, old, cmd->queue_type);
-	return;
+			 cmd, old, cmd->queue_type);
 }
 #endif /* CONFIG_SCST_DEBUG_SN */
 
 static void __scst_update_latency_stats(struct scst_cmd *cmd,
 					struct scst_lat_stat_entry *stat,
-					const ktime_t now, uint64_t nowc)
+					const ktime_t now, u64 nowc)
 {
-	uint64_t delta;
+	u64 delta;
 #ifdef SCST_MEASURE_CLOCK_CYCLES
-	int64_t deltac;
+	s64 deltac;
 #endif
 
 	if (stat && ktime_to_ns(cmd->last_state_update) != 0) {
 		delta = ktime_to_ns(ktime_sub(now, cmd->last_state_update));
 		if (delta > NSEC_PER_SEC) {
-			printk_once(KERN_INFO "%d: ignoring large time delta %lld\n",
-				    cmd->state, delta);
+			pr_info_once("%d: ignoring large time delta %lld\n",
+				     cmd->state, delta);
 			delta = 0;
 		}
 		do_div(delta, 100);
 #ifdef SCST_MEASURE_CLOCK_CYCLES
 		deltac = nowc - cmd->last_state_update_tsc;
 		if (deltac < 0 || deltac > tsc_khz * 1000) {
-			printk_once(KERN_INFO "%d: ignoring large cc delta %lld\n",
-				    cmd->state, deltac);
+			pr_info_once("%d: ignoring large cc delta %lld\n",
+				     cmd->state, deltac);
 			deltac = 0;
 		}
 		do_div(deltac, 100);
@@ -16297,9 +16482,11 @@ static void __scst_update_latency_stats(struct scst_cmd *cmd,
 				stat->maxc = deltac;
 #endif
 		} else {
-			stat->min = stat->max = delta;
+			stat->max = delta;
+			stat->min = delta;
 #ifdef SCST_MEASURE_CLOCK_CYCLES
-			stat->minc = stat->maxc = deltac;
+			stat->maxc = deltac;
+			stat->minc = deltac;
 #endif
 		}
 		stat->sum += delta;
@@ -16323,7 +16510,7 @@ static void __scst_update_latency_stats(struct scst_cmd *cmd,
 void scst_update_latency_stats(struct scst_cmd *cmd, int new_state)
 {
 	ktime_t now;
-	uint64_t nowc;
+	u64 nowc;
 	int sz, dir;
 	struct scst_lat_stat_entry *stat;
 	unsigned long flags;

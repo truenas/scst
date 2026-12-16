@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  scst_qla2xxx.c
  *
@@ -39,7 +40,9 @@
 
 #define EXCLUDED 0
 
+#include <linux/bitmap.h>
 #include <linux/module.h>
+#include <linux/slab.h>
 #include <linux/types.h>
 #include <linux/delay.h>
 #include <linux/list.h>
@@ -55,11 +58,11 @@
 #include "qla_def.h"
 #include "qla_target.h"
 #include "scst_qla2xxx.h"
+#include "scst_qla2xxx_test.h"
 
 #define SQA_VERSION	QLA2XXX_VERSION
 
 #define SQA_MAX_HW_PENDING_TIME	    60 /* in seconds */
-
 
 #ifdef CONFIG_SCST_DEBUG
 #define SQA_DEFAULT_LOG_FLAGS (TRACE_FUNCTION | TRACE_LINE | TRACE_PID | \
@@ -72,6 +75,10 @@
 #endif
 #endif
 
+/*
+ * A sense tuple supplies separate key, ASC and ASCQ arguments.
+ */
+/* checkpatch-suppress-macro COMPLEX_MACRO ; See the contract above. */
 #define sense_initiator_detected_error HARDWARE_ERROR, 0x48, 0x00
 
 static LIST_HEAD(sqa_tgt_glist);
@@ -82,21 +89,21 @@ static int sqa_target_release(struct scst_tgt *scst_tgt);
 static int sqa_xmit_response(struct scst_cmd *scst_cmd);
 static int sqa_rdy_to_xfer(struct scst_cmd *scst_cmd);
 static void sqa_on_free_cmd(struct scst_cmd *scst_cmd);
-static void sqa_task_mgmt_fn_done(struct scst_mgmt_cmd *mcmd);
+static void sqa_task_mgmt_fn_done(struct scst_mgmt_cmd *scst_mcmd);
 static void sqa_on_abort_cmd(struct scst_cmd *scst_cmd);
 static int sqa_get_initiator_port_transport_id(struct scst_tgt *tgt,
 					       struct scst_session *scst_sess,
-					       uint8_t **transport_id);
+					       u8 **transport_id);
 static void sqa_on_hw_pending_cmd_timeout(struct scst_cmd *scst_cmd);
-static uint16_t sqa_get_scsi_transport_version(struct scst_tgt *scst_tgt);
-static uint16_t sqa_get_phys_transport_version(struct scst_tgt *scst_tgt);
-static int sqa_enable_tgt(struct scst_tgt *tgt, bool enable);
-static bool sqa_is_tgt_enabled(struct scst_tgt *tgt);
+static u16 sqa_get_scsi_transport_version(struct scst_tgt *scst_tgt);
+static u16 sqa_get_phys_transport_version(struct scst_tgt *scst_tgt);
+static int sqa_enable_tgt(struct scst_tgt *scst_tgt, bool enable);
+static bool sqa_is_tgt_enabled(struct scst_tgt *scst_tgt);
 static ssize_t sqa_add_vtarget(const char *target_name, char *params);
 static ssize_t sqa_del_vtarget(const char *target_name);
 
 /* Definitions for helper functions. */
-static int sqa_get_target_name(uint8_t *wwn, char **ppwwn_name);
+static int sqa_get_target_name(u8 *wwn, char **ppwwn_name);
 static int sqa_parse_wwn(const char *ns, u64 *nm);
 
 /* Variables and function definitions for sysfs control plane. */
@@ -104,7 +111,7 @@ static ssize_t sqa_version_show(struct kobject *kobj,
 				struct kobj_attribute *attr, char *buf);
 
 static struct kobj_attribute sqa_version_attr =
-	__ATTR(version, S_IRUGO, sqa_version_show, NULL);
+	__ATTR(version, 0444, sqa_version_show, NULL);
 
 static const struct attribute *sqa_attrs[] = {
 	&sqa_version_attr.attr,
@@ -119,7 +126,7 @@ static ssize_t sqa_store_expl_conf_enabled(struct kobject *kobj,
 					   const char *buffer, size_t size);
 
 static struct kobj_attribute sqa_expl_conf_attr =
-	__ATTR(explicit_confirmation, S_IRUGO|S_IWUSR,
+	__ATTR(explicit_confirmation, 0644,
 	       sqa_show_expl_conf_enabled, sqa_store_expl_conf_enabled);
 
 static ssize_t sqa_abort_isp_store(struct kobject *kobj,
@@ -127,20 +134,20 @@ static ssize_t sqa_abort_isp_store(struct kobject *kobj,
 				   const char *buffer, size_t size);
 
 static struct kobj_attribute sqa_abort_isp_attr =
-	__ATTR(abort_isp, S_IWUSR, NULL, sqa_abort_isp_store);
+	__ATTR(abort_isp, 0200, NULL, sqa_abort_isp_store);
 
 static ssize_t sqa_hw_target_show(struct kobject *kobj,
 				  struct kobj_attribute *attr, char *buf);
 
 static struct kobj_attribute sqa_hw_target_attr =
-	__ATTR(hw_target, S_IRUGO, sqa_hw_target_show, NULL);
+	__ATTR(hw_target, 0444, sqa_hw_target_show, NULL);
 
 static ssize_t sqa_node_name_show(struct kobject *kobj,
 				  struct kobj_attribute *attr, char *buf);
 
 #if EXCLUDED
 static struct kobj_attribute sqa_vp_node_name_attr =
-	__ATTR(node_name, S_IRUGO, sqa_node_name_show, NULL);
+	__ATTR(node_name, 0444, sqa_node_name_show, NULL);
 #endif
 
 static ssize_t sqa_node_name_store(struct kobject *kobj,
@@ -148,7 +155,7 @@ static ssize_t sqa_node_name_store(struct kobject *kobj,
 				   const char *buffer, size_t size);
 
 static struct kobj_attribute sqa_hw_node_name_attr =
-	__ATTR(node_name, S_IRUGO|S_IWUSR, sqa_node_name_show,
+	__ATTR(node_name, 0644, sqa_node_name_show,
 	       sqa_node_name_store);
 
 #if EXCLUDED
@@ -156,7 +163,7 @@ static ssize_t sqa_vp_parent_host_show(struct kobject *kobj,
 				       struct kobj_attribute *attr, char *buf);
 
 static struct kobj_attribute sqa_vp_parent_host_attr =
-	__ATTR(parent_host, S_IRUGO, sqa_vp_parent_host_show, NULL);
+	__ATTR(parent_host, 0444, sqa_vp_parent_host_show, NULL);
 #endif
 
 static const struct attribute *sqa_tgt_attrs[] = {
@@ -180,9 +187,8 @@ static enum scst_exec_context scst_work_context = SCST_CONTEXT_THREAD;
 static enum scst_exec_context scst_work_context = SCST_CONTEXT_TASKLET;
 #endif
 
-
 static struct cmd_state_name {
-	uint8_t state;
+	u8 state;
 	char *str;
 } cmd_str[] = {
 	{0xff, "unknown"},
@@ -193,17 +199,145 @@ static struct cmd_state_name {
 	{QLA_TGT_STATE_DONE, "Done"},
 };
 
-static char *cmdstate_to_str(uint8_t state)
+static char *cmdstate_to_str(u8 state)
 {
 	int i;
-	struct cmd_state_name *e;
 
 	for (i = 1; i < ARRAY_SIZE(cmd_str); i++) {
-		e = cmd_str + i;
+		const struct cmd_state_name *e = cmd_str + i;
+
 		if (state == e->state)
 			return e->str;
 	}
 	return cmd_str[0].str; /* unknown */
+}
+
+SCST_KUNIT_VISIBLE
+void *sqa_alloc_cmd_map(unsigned int tag_num, size_t tag_size)
+{
+	SCST_KUNIT_REDIRECT(sqa_alloc_cmd_map, tag_num, tag_size);
+	return kvcalloc(tag_num, tag_size, GFP_KERNEL);
+}
+
+SCST_KUNIT_VISIBLE
+void sqa_free_cmd_map(const void *map)
+{
+	SCST_KUNIT_REDIRECT(sqa_free_cmd_map, map);
+	kvfree(map);
+}
+
+#if (!QLT_USE_PERCPU_IDA && !QLT_USE_SBITMAP) || defined(SCST_KUNIT_ENABLED)
+SCST_KUNIT_VISIBLE
+unsigned long *sqa_alloc_tag_bitmap(unsigned int tag_num)
+{
+	SCST_KUNIT_REDIRECT(sqa_alloc_tag_bitmap, tag_num);
+	return kcalloc(BITS_TO_LONGS(tag_num), sizeof(unsigned long), GFP_KERNEL);
+}
+
+SCST_KUNIT_VISIBLE
+int sqa_init_tag_bitmap(unsigned long **bitmap, unsigned int tag_num)
+{
+	*bitmap = sqa_alloc_tag_bitmap(tag_num);
+	if (!*bitmap)
+		return -ENOMEM;
+	return 0;
+}
+
+SCST_KUNIT_VISIBLE
+int sqa_get_tag_bitmap(unsigned long *bitmap, unsigned int tag_num)
+{
+	for (;;) {
+		unsigned int tag = find_first_zero_bit(bitmap, tag_num);
+
+		if (tag >= tag_num)
+			return -ENOENT;
+		if (!test_and_set_bit(tag, bitmap))
+			return tag;
+	}
+}
+#endif
+
+SCST_KUNIT_VISIBLE
+int sqa_init_tag_pool(struct sqa_scst_tgt *sqa_tgt, unsigned int tag_num)
+{
+	SCST_KUNIT_REDIRECT(sqa_init_tag_pool, sqa_tgt, tag_num);
+#if QLT_USE_PERCPU_IDA
+	return percpu_ida_init(&sqa_tgt->tgt_tag_pool, tag_num);
+#elif QLT_USE_SBITMAP
+	return sbitmap_queue_init_node(&sqa_tgt->tgt_tag_pool, tag_num, -1,
+				       false, GFP_KERNEL, NUMA_NO_NODE);
+#else
+	sqa_tgt->tag_num = tag_num;
+	return sqa_init_tag_bitmap(&sqa_tgt->tgt_tag_pool, tag_num);
+#endif
+}
+
+SCST_KUNIT_VISIBLE
+void sqa_destroy_tag_pool(struct sqa_scst_tgt *sqa_tgt)
+{
+	SCST_KUNIT_REDIRECT(sqa_destroy_tag_pool, sqa_tgt);
+#if QLT_USE_PERCPU_IDA
+	percpu_ida_destroy(&sqa_tgt->tgt_tag_pool);
+#elif QLT_USE_SBITMAP
+	sbitmap_queue_free(&sqa_tgt->tgt_tag_pool);
+#else
+	kfree(sqa_tgt->tgt_tag_pool);
+#endif
+}
+
+SCST_KUNIT_VISIBLE
+struct scst_tgt *sqa_register_target(struct scst_tgt_template *tmplate,
+				     const char *name)
+{
+	SCST_KUNIT_REDIRECT(sqa_register_target, tmplate, name);
+	return scst_register_target(tmplate, name);
+}
+
+/* Only call after session/command draining, or before publishing the target. */
+SCST_KUNIT_VISIBLE
+void sqa_free_tgt(struct sqa_scst_tgt *sqa_tgt)
+{
+	sqa_destroy_tag_pool(sqa_tgt);
+	sqa_free_cmd_map(sqa_tgt->tgt_cmd_map);
+	mutex_destroy(&sqa_tgt->enable_mutex);
+	kfree(sqa_tgt);
+}
+
+SCST_KUNIT_VISIBLE
+struct sqa_scst_tgt *sqa_alloc_tgt(struct scst_tgt_template *tmplate,
+				   const char *name, unsigned int tag_num,
+				   size_t tag_size)
+{
+	struct sqa_scst_tgt *sqa_tgt;
+	int res = -ENOMEM;
+
+	sqa_tgt = kzalloc_obj(*sqa_tgt);
+	if (!sqa_tgt)
+		return ERR_PTR(res);
+
+	mutex_init(&sqa_tgt->enable_mutex);
+
+	sqa_tgt->tgt_cmd_map = sqa_alloc_cmd_map(tag_num, tag_size);
+	if (!sqa_tgt->tgt_cmd_map)
+		goto free_tgt;
+
+	res = sqa_init_tag_pool(sqa_tgt, tag_num);
+	if (res < 0)
+		goto free_map;
+
+	sqa_tgt->scst_tgt = sqa_register_target(tmplate, name);
+	if (!sqa_tgt->scst_tgt) {
+		sqa_free_tgt(sqa_tgt);
+		return ERR_PTR(-ENOMEM);
+	}
+	return sqa_tgt;
+
+free_map:
+	sqa_free_cmd_map(sqa_tgt->tgt_cmd_map);
+free_tgt:
+	mutex_destroy(&sqa_tgt->enable_mutex);
+	kfree(sqa_tgt);
+	return ERR_PTR(res);
 }
 
 #if QLA_ENABLE_PI
@@ -214,19 +348,18 @@ static const int qla_tgt_supported_dif_block_size[] = {
 };
 
 static inline void qla_tgt_set_cmd_prot_op(struct qla_tgt_cmd *cmd,
-					   uint8_t xmit_rsp)
+					   u8 xmit_rsp)
 {
-	struct scst_cmd *scst_cmd = cmd->scst_cmd;
+	const struct scst_cmd *scst_cmd = cmd->scst_cmd;
 	int dir = scst_cmd_get_data_direction(scst_cmd);
-	int action = scst_get_dif_action(
-		scst_get_tgt_dif_actions(scst_cmd->cmd_dif_actions));
+	int action = scst_get_dif_action(scst_get_tgt_dif_actions(scst_cmd->cmd_dif_actions));
 
 	if (action == SCST_DIF_ACTION_NONE) {
 		cmd->se_cmd.prot_op = TARGET_PROT_NORMAL;
 		return;
 	}
 
-	if (scst_cmd->status && (dir == SCST_DATA_NONE)) {
+	if (scst_cmd->status && dir == SCST_DATA_NONE) {
 		/* scst_set_cmd_error() will over ride the data direction
 		 * in the error case at the back end.  Need to figure out
 		 * the
@@ -259,7 +392,6 @@ static inline void qla_tgt_set_cmd_prot_op(struct qla_tgt_cmd *cmd,
 		}
 		break;
 
-
 	case SCST_DIF_ACTION_INSERT:
 		switch (dir) {
 		case SCST_DATA_READ:
@@ -284,7 +416,6 @@ static inline void qla_tgt_set_cmd_prot_op(struct qla_tgt_cmd *cmd,
 		}
 		break;
 
-
 	case SCST_DIF_ACTION_PASS_CHECK:
 		switch (dir) {
 		case SCST_DATA_READ:
@@ -294,11 +425,10 @@ static inline void qla_tgt_set_cmd_prot_op(struct qla_tgt_cmd *cmd,
 			cmd->se_cmd.prot_op = TARGET_PROT_DIN_PASS;
 			break;
 		case SCST_DATA_BIDI:
-			if (xmit_rsp) {
+			if (xmit_rsp)
 				cmd->se_cmd.prot_op = TARGET_PROT_DOUT_PASS;
-			} else {
+			else
 				cmd->se_cmd.prot_op = TARGET_PROT_DIN_PASS;
-			}
 			break;
 		case SCST_DATA_NONE:
 			cmd->se_cmd.prot_op = TARGET_PROT_NORMAL;
@@ -309,7 +439,6 @@ static inline void qla_tgt_set_cmd_prot_op(struct qla_tgt_cmd *cmd,
 			break;
 		}
 		break;
-
 
 	case SCST_DIF_ACTION_PASS: // nocheck
 		switch (dir) {
@@ -328,7 +457,6 @@ static inline void qla_tgt_set_cmd_prot_op(struct qla_tgt_cmd *cmd,
 			break;
 		}
 		break;
-
 
 	default:
 		cmd->se_cmd.prot_op = TARGET_PROT_NORMAL;
@@ -359,7 +487,7 @@ static struct qla_tgt_cmd *sqa_qla2xxx_get_cmd(struct fc_port *sess)
 	struct sqa_scst_tgt *sqa_tgt =
 		(struct sqa_scst_tgt *)sess->vha->vha_tgt.target_lport_ptr;
 	struct qla_tgt_cmd *cmd;
-	int tag = -ENOENT;
+	int tag;
 
 #if QLT_USE_PERCPU_IDA
 	tag = percpu_ida_alloc(&sqa_tgt->tgt_tag_pool, TASK_RUNNING);
@@ -368,16 +496,7 @@ static struct qla_tgt_cmd *sqa_qla2xxx_get_cmd(struct fc_port *sess)
 
 	tag = sbitmap_queue_get(&sqa_tgt->tgt_tag_pool, &cpu);
 #else
-	for (;;) {
-		tag = find_first_zero_bit(sqa_tgt->tgt_tag_pool,
-					  sqa_tgt->tag_num);
-		if (test_and_set_bit(tag, sqa_tgt->tgt_tag_pool) == 0)
-			break;
-		if (tag >= sqa_tgt->tag_num) {
-			tag = -ENOENT;
-			break;
-		}
-	}
+	tag = sqa_get_tag_bitmap(sqa_tgt->tgt_tag_pool, sqa_tgt->tag_num);
 #endif
 	if (tag < 0)
 		return NULL;
@@ -409,17 +528,18 @@ static void sqa_qla2xxx_put_cmd_ref(struct qla_tgt_cmd *cmd)
 }
 
 static DEFINE_MUTEX(sqa_mutex);
-
+/* Protected by sqa_mutex. */
+static u64 sqa_tgt_last_id;
 
 /* Stub function for unimplemented functionality. */
-static inline int scst_cmd_get_ppl_offset(struct scst_cmd *scst_cmd)
+static inline int scst_cmd_get_ppl_offset(const struct scst_cmd *scst_cmd)
 {
 	return 0;
 }
 
 static int sqa_qla2xxx_handle_cmd(scsi_qla_host_t *vha,
-	struct qla_tgt_cmd *cmd, unsigned char *cdb,
-	uint32_t data_length, int task_codes,
+				  struct qla_tgt_cmd *cmd, unsigned char *cdb,
+	u32 data_length, int task_codes,
 	int data_dir, int bidi)
 {
 	int res = 0;
@@ -431,22 +551,21 @@ static int sqa_qla2xxx_handle_cmd(scsi_qla_host_t *vha,
 
 	TRACE_ENTRY();
 	TRACE_DBG("sqatgt(%ld/%d): Handling command: length=%d, fcp_task_attr=%d, direction=%d, bidirectional=%d lun=%llx cdb=%x tag=%d cmd %p ulpcmd %p\n",
-		vha->host_no, vha->vp_idx, data_length, task_codes,
+		  vha->host_no, vha->vp_idx, data_length, task_codes,
 		data_dir, bidi, cmd->unpacked_lun,
 		cdb[0],
 		atio->u.isp24.exchange_addr, cmd, cmd->scst_cmd);
 
-
 	cmd->scst_cmd = scst_rx_cmd(scst_sess,
-		(uint8_t *)&atio->u.isp24.fcp_cmnd.lun,
+				    (u8 *)&atio->u.isp24.fcp_cmnd.lun,
 		sizeof(atio->u.isp24.fcp_cmnd.lun),
 		cdb,
 		cmd->cdb_len,
 		SCST_ATOMIC);
 
-	if (cmd->scst_cmd == NULL) {
+	if (!cmd->scst_cmd) {
 		PRINT_ERROR("sqatgt(%ld/%d): scst_rx_cmd function failed.",
-			vha->host_no, vha->vp_idx);
+			    vha->host_no, vha->vp_idx);
 		res = -EFAULT;
 		goto out;
 	}
@@ -472,26 +591,26 @@ static int sqa_qla2xxx_handle_cmd(scsi_qla_host_t *vha,
 		break;
 	case ATIO_HEAD_OF_QUEUE:
 		scst_cmd_set_queue_type(cmd->scst_cmd,
-			SCST_CMD_QUEUE_HEAD_OF_QUEUE);
+					SCST_CMD_QUEUE_HEAD_OF_QUEUE);
 		break;
 	case ATIO_ORDERED_QUEUE:
 		scst_cmd_set_queue_type(cmd->scst_cmd,
-			SCST_CMD_QUEUE_ORDERED);
+					SCST_CMD_QUEUE_ORDERED);
 		break;
 	case ATIO_ACA_QUEUE:
 		scst_cmd_set_queue_type(cmd->scst_cmd,
-			SCST_CMD_QUEUE_ACA);
+					SCST_CMD_QUEUE_ACA);
 		break;
 	case ATIO_UNTAGGED:
 		scst_cmd_set_queue_type(cmd->scst_cmd,
-			SCST_CMD_QUEUE_UNTAGGED);
+					SCST_CMD_QUEUE_UNTAGGED);
 		break;
 	default:
 		PRINT_ERROR("sqatgt(%ld/%d): unknown task code %x, use ORDERED instead.",
 			    vha->host_no, vha->vp_idx,
 			    atio->u.isp24.fcp_cmnd.task_attr);
 		scst_cmd_set_queue_type(cmd->scst_cmd,
-			SCST_CMD_QUEUE_ORDERED);
+					SCST_CMD_QUEUE_ORDERED);
 		break;
 	}
 
@@ -516,7 +635,7 @@ static void sqa_qla2xxx_handle_data(struct qla_tgt_cmd *cmd)
 
 	if (unlikely(cmd->aborted)) {
 		scst_set_cmd_error(scst_cmd,
-			SCST_LOAD_SENSE(scst_sense_internal_failure));
+				   SCST_LOAD_SENSE(scst_sense_internal_failure));
 		rx_status = SCST_RX_STATUS_ERROR_SENSE_SET;
 	} else if (likely(cmd->write_data_transferred)) {
 		rx_status = SCST_RX_STATUS_SUCCESS;
@@ -526,26 +645,34 @@ static void sqa_qla2xxx_handle_data(struct qla_tgt_cmd *cmd)
 		case DIF_ERR_GRD:
 			scst_dif_acc_guard_check_failed_tgt(scst_cmd);
 			scst_set_cmd_error(scst_cmd,
-				SCST_LOAD_SENSE(scst_logical_block_guard_check_failed));
+					   SCST_LOAD_SENSE(scst_logical_block_guard_check_failed));
 			break;
 		case DIF_ERR_REF:
 			scst_dif_acc_ref_check_failed_tgt(scst_cmd);
 			scst_set_cmd_error(scst_cmd,
-				SCST_LOAD_SENSE(scst_logical_block_ref_tag_check_failed));
+					   /*
+					    * checkpatch-suppress LONG_LINE ; Keep the complete
+					    * symbolic sense name.
+					    */
+					   SCST_LOAD_SENSE(scst_logical_block_ref_tag_check_failed));
 			break;
 		case DIF_ERR_APP:
 			scst_dif_acc_app_check_failed_tgt(scst_cmd);
 			scst_set_cmd_error(scst_cmd,
-				SCST_LOAD_SENSE(scst_logical_block_app_tag_check_failed));
+					   /*
+					    * checkpatch-suppress LONG_LINE ; Keep the complete
+					    * symbolic sense name.
+					    */
+					   SCST_LOAD_SENSE(scst_logical_block_app_tag_check_failed));
 			break;
 		case DIF_ERR_NONE:
 		default:
 			if (cmd->srr_failed)
 				scst_set_cmd_error(scst_cmd,
-					SCST_LOAD_SENSE(sense_initiator_detected_error));
+						   SCST_LOAD_SENSE(sense_initiator_detected_error));
 			else
 				scst_set_cmd_error(scst_cmd,
-					SCST_LOAD_SENSE(scst_sense_aborted_command));
+						   SCST_LOAD_SENSE(scst_sense_aborted_command));
 			break;
 		}
 	}
@@ -560,7 +687,7 @@ static void sqa_qla2xxx_handle_data(struct qla_tgt_cmd *cmd)
 }
 
 static int sqa_qla2xxx_handle_tmr(struct qla_tgt_mgmt_cmd *mcmd, u64 lun,
-				  uint16_t tmr_func, uint32_t tag)
+				  u16 tmr_func, u32 tag)
 {
 	int res = 0, rc = -1, lun_size = sizeof(lun);
 	struct fc_port *sess = mcmd->sess;
@@ -598,14 +725,14 @@ static int sqa_qla2xxx_handle_tmr(struct qla_tgt_mgmt_cmd *mcmd, u64 lun,
 
 	case QLA_TGT_LUN_RESET: //TMR_LUN_RESET:
 		TRACE(TRACE_MGMT, "sqatgt(%ld/%d) LUN_RESET received.",
-			sess->tgt->vha->host_no, sess->tgt->vha->vp_idx);
+		      sess->tgt->vha->host_no, sess->tgt->vha->vp_idx);
 		rc = scst_rx_mgmt_fn_lun(scst_sess, SCST_LUN_RESET,
 					 &sl, lun_size, SCST_ATOMIC, mcmd);
 		break;
 
 	case QLA_TGT_CLEAR_TS: //TMR_CLEAR_TASK_SET:
 		TRACE(TRACE_MGMT, "sqatgt(%ld/%d) CLEAR_TS received.",
-			sess->tgt->vha->host_no, sess->tgt->vha->vp_idx);
+		      sess->tgt->vha->host_no, sess->tgt->vha->vp_idx);
 		rc = scst_rx_mgmt_fn_lun(scst_sess, SCST_CLEAR_TASK_SET,
 					 &sl, lun_size, SCST_ATOMIC, mcmd);
 		break;
@@ -613,23 +740,23 @@ static int sqa_qla2xxx_handle_tmr(struct qla_tgt_mgmt_cmd *mcmd, u64 lun,
 	case QLA_TGT_2G_ABORT_TASK:// TMR_ABORT_TASK:
 	case QLA_TGT_ABTS:
 		TRACE(TRACE_MGMT, "sqatgt(%ld/%d): TMR_ABORT_TASK received.",
-			sess->tgt->vha->host_no, sess->tgt->vha->vp_idx);
+		      sess->tgt->vha->host_no, sess->tgt->vha->vp_idx);
 		rc = scst_rx_mgmt_fn_tag(scst_sess, SCST_ABORT_TASK, tag,
 					 SCST_ATOMIC, mcmd);
 		break;
 
 	case QLA_TGT_ABORT_TS:// TMR_ABORT_TASK_SET:
 		TRACE(TRACE_MGMT, "sqatgt(%ld/%d) ABORT_TS received.",
-			sess->tgt->vha->host_no, sess->tgt->vha->vp_idx);
+		      sess->tgt->vha->host_no, sess->tgt->vha->vp_idx);
 		rc = scst_rx_mgmt_fn_lun(scst_sess, SCST_ABORT_TASK_SET,
 					 &sl, lun_size, SCST_ATOMIC, mcmd);
 		break;
 
 	case QLA_TGT_ABORT_ALL: // TMR_TARGET_COLD_RESET:
 		TRACE(TRACE_MGMT, "sqatgt(%ld/%d): ABORT_ALL_TASKS received.",
-			  sess->tgt->vha->host_no, sess->tgt->vha->vp_idx);
+		      sess->tgt->vha->host_no, sess->tgt->vha->vp_idx);
 		rc = scst_rx_mgmt_fn_lun(scst_sess, SCST_ABORT_ALL_TASKS,
-			&sl, lun_size, SCST_ATOMIC, mcmd);
+					 &sl, lun_size, SCST_ATOMIC, mcmd);
 		break;
 
 	case QLA_TGT_ABORT_ALL_SESS: //TMR_TARGET_ABORT_ALL:
@@ -637,21 +764,21 @@ static int sqa_qla2xxx_handle_tmr(struct qla_tgt_mgmt_cmd *mcmd, u64 lun,
 		      "sqatgt(%ld/%d): ABORT_ALL_TASKS_SESS received.",
 		      sess->tgt->vha->host_no, sess->tgt->vha->vp_idx);
 		rc = scst_rx_mgmt_fn_lun(scst_sess, SCST_ABORT_ALL_TASKS_SESS,
-			&sl, lun_size, SCST_ATOMIC, mcmd);
+					 &sl, lun_size, SCST_ATOMIC, mcmd);
 		break;
 
 	case QLA_TGT_NEXUS_LOSS_SESS: //TMR_NEXUS_LOSS_SESSION:
 		TRACE(TRACE_MGMT, "sqatgt(%ld/%d): NEXUS_LOSS_SESS received.",
 		      sess->tgt->vha->host_no, sess->tgt->vha->vp_idx);
 		rc = scst_rx_mgmt_fn_lun(scst_sess, SCST_NEXUS_LOSS_SESS,
-			&sl, lun_size, SCST_ATOMIC, mcmd);
+					 &sl, lun_size, SCST_ATOMIC, mcmd);
 		break;
 
 	case QLA_TGT_NEXUS_LOSS: //TMR_NEXUS_LOSS:
 		TRACE(TRACE_MGMT, "sqatgt(%ld/%d): NEXUS_LOSS received.",
-			sess->tgt->vha->host_no, sess->tgt->vha->vp_idx);
+		      sess->tgt->vha->host_no, sess->tgt->vha->vp_idx);
 		rc = scst_rx_mgmt_fn_lun(scst_sess, SCST_NEXUS_LOSS,
-			&sl, lun_size, SCST_ATOMIC, mcmd);
+					 &sl, lun_size, SCST_ATOMIC, mcmd);
 		break;
 
 	default:
@@ -675,7 +802,7 @@ done:
 }
 
 static struct qla_tgt_cmd *
-sqa_qla2xxx_find_cmd_by_tag(struct fc_port *fcport, uint64_t tag)
+sqa_qla2xxx_find_cmd_by_tag(struct fc_port *fcport, u64 tag)
 {
 	struct scst_session *sess = fcport->se_sess->fabric_sess_ptr;
 	struct qla_tgt_cmd *qla_cmd = NULL;
@@ -709,7 +836,6 @@ static void sqa_qla2xxx_free_cmd(struct qla_tgt_cmd *cmd)
 	TRACE_EXIT();
 }
 
-
 static void sqa_qla2xxx_free_mcmd(struct qla_tgt_mgmt_cmd *mcmd)
 {
 	TRACE_ENTRY();
@@ -717,6 +843,11 @@ static void sqa_qla2xxx_free_mcmd(struct qla_tgt_mgmt_cmd *mcmd)
 	TRACE_EXIT();
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_sess */
 static void sqa_free_session_done(struct scst_session *scst_sess)
 {
 	struct fc_port *fcport = scst_sess_get_tgt_priv(scst_sess);
@@ -728,55 +859,54 @@ static void sqa_free_session_done(struct scst_session *scst_sess)
 static void sqa_qla2xxx_free_session(struct fc_port *fcport)
 {
 	struct scsi_qla_host *vha = fcport->vha;
-	struct se_session *se_sess = fcport->se_sess;
+	const struct se_session *se_sess = fcport->se_sess;
 	struct scst_session *scst_sess = se_sess->fabric_sess_ptr;
+	DECLARE_COMPLETION_ONSTACK(c);
 
 	TRACE_ENTRY();
 
 	TRACE_MGMT_DBG("sqatgt(%ld/%d):	Deleting session %8phC fcid=%3phC\n",
-		vha->host_no, vha->vp_idx, fcport->port_name, &fcport->d_id);
+		       vha->host_no, vha->vp_idx, fcport->port_name, &fcport->d_id);
 
-	{
-		DECLARE_COMPLETION_ONSTACK(c);
-
-		fcport->unreg_done = &c;
-		/*
-		 * Use wait=0 (async) to avoid a severe stall under concurrent
-		 * session teardown.  With wait=1 the workqueue thread blocks
-		 * inside scst_unregister_session() until
-		 * scst_free_session_callback() fires.  That callback cannot be
-		 * scheduled until the TM thread processes SCST_UNREG_SESS_TM,
-		 * but the TM thread is blocked on scst_mutex which the global
-		 * management thread holds during concurrent session teardown
-		 * (scst_sess_free_tgt_devs -> synchronize_rcu()).  Under load
-		 * this stall exceeds the hung-task timeout.  With wait=0 the
-		 * workqueue thread is released immediately; we wait only on
-		 * fcport->unreg_done, signalled by sqa_free_session_done() at
-		 * a point where scst_mutex is not held.
-		 * See also: iscsi-scst session_free() which carries a similar
-		 * warning.
-		 */
-		scst_unregister_session(scst_sess, 0, sqa_free_session_done);
-		wait_for_completion(&c);
-	}
+	fcport->unreg_done = &c;
+	/*
+	 * Use wait=0 (async) to avoid a severe stall under concurrent
+	 * session teardown.  With wait=1 the workqueue thread blocks
+	 * inside scst_unregister_session() until
+	 * scst_free_session_callback() fires.  That callback cannot be
+	 * scheduled until the TM thread processes SCST_UNREG_SESS_TM,
+	 * but the TM thread is blocked on scst_mutex which the global
+	 * management thread holds during concurrent session teardown
+	 * (scst_sess_free_tgt_devs -> synchronize_rcu()).  Under load
+	 * this stall exceeds the hung-task timeout.  With wait=0 the
+	 * workqueue thread is released immediately; we wait only on
+	 * fcport->unreg_done, signalled by sqa_free_session_done() at
+	 * a point where scst_mutex is not held.
+	 * See also: iscsi-scst session_free() which carries a similar
+	 * warning.
+	 */
+	scst_unregister_session(scst_sess, 0, sqa_free_session_done);
+	wait_for_completion(&c);
 
 	TRACE_MGMT_DBG("sqatgt(%ld/%d):	Unregister completed %8phC done\n",
-		vha->host_no, vha->vp_idx, fcport->port_name);
+		       vha->host_no, vha->vp_idx, fcport->port_name);
 
 	kfree(se_sess);
 
 	TRACE_EXIT();
 }
 
+/* Retain the mutable session signature required by the QLogic target interface. */
+/* cppcheck-suppress constParameterCallback symbolName=sess */
 static void sqa_qla2xxx_update_sess(struct fc_port *sess, port_id_t s_id,
-	uint16_t loop_id, bool conf_compl_supported)
+				    u16 loop_id, bool conf_compl_supported)
 {
 	TRACE_ENTRY();
 	TRACE_EXIT();
 }
 
 static int sqa_qla2xxx_check_initiator_node_acl(scsi_qla_host_t *vha,
-	unsigned char *fc_wwpn, struct fc_port *fcport)
+						unsigned char *fc_wwpn, struct fc_port *fcport)
 {
 	int res = -ENOMEM;
 	char *ini_name;
@@ -804,8 +934,8 @@ static int sqa_qla2xxx_check_initiator_node_acl(scsi_qla_host_t *vha,
 
 	res = -ESRCH;
 	scst_sess = scst_register_session(sqa_tgt->scst_tgt, 0,
-	    ini_name, fcport, NULL, NULL);
-	if (scst_sess == NULL) {
+					  ini_name, fcport, NULL, NULL);
+	if (!scst_sess) {
 		PRINT_ERROR("sqatgt(%ld/%d): SCST session registration failed, all commands will be refused: pwwn=%s",
 			    vha->host_no, vha->vp_idx, ini_name);
 		goto free_sess;
@@ -835,6 +965,7 @@ static struct fc_port *sqa_qla2xxx_find_sess_by_s_id(scsi_qla_host_t *vha,
 	struct fc_port *sess;
 
 	TRACE_ENTRY();
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 	TRACE_DBG("sqatgt(%ld/%d): Looking up session for fcid: 0x%02x%02x%02x\n",
 		  vha->host_no, vha->vp_idx, s_id[0], s_id[1], s_id[2]);
@@ -852,7 +983,7 @@ static struct fc_port *sqa_qla2xxx_find_sess_by_s_id(scsi_qla_host_t *vha,
 }
 
 static struct fc_port *sqa_qla2xxx_find_sess_by_loop_id(scsi_qla_host_t *vha,
-							const uint16_t loop_id)
+							const u16 loop_id)
 {
 	struct fc_port *sess;
 
@@ -869,6 +1000,8 @@ static struct fc_port *sqa_qla2xxx_find_sess_by_loop_id(scsi_qla_host_t *vha,
 	return NULL;
 }
 
+/* Retain the mutable session signature required by the QLogic target interface. */
+/* cppcheck-suppress constParameterCallback symbolName=sess */
 static void sqa_qla2xxx_clear_nacl_from_fcport_map(struct fc_port *sess)
 {
 	TRACE_ENTRY();
@@ -892,6 +1025,11 @@ static void sqa_qla2xxx_put_sess(struct fc_port *sess)
 	TRACE_EXIT();
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_sess */
 static int sqa_close_session(struct scst_session *scst_sess)
 {
 	struct fc_port *fcport = scst_sess_get_tgt_priv(scst_sess);
@@ -906,13 +1044,13 @@ static int sqa_close_session(struct scst_session *scst_sess)
 	return 0;
 }
 
-
+/* Retain the mutable session signature required by the QLogic target interface. */
+/* cppcheck-suppress constParameterCallback symbolName=sess */
 static void sqa_qla2xxx_shutdown_sess(struct fc_port *sess)
 {
 	TRACE_ENTRY();
 	TRACE_EXIT();
 }
-
 
 /*
  * sysfs functions from here forward.
@@ -953,7 +1091,7 @@ static ssize_t sqa_version_show(struct kobject *kobj,
 static ssize_t sqa_hw_target_show(struct kobject *kobj,
 				  struct kobj_attribute *attr, char *buf)
 {
-	struct scst_tgt *scst_tgt;
+	const struct scst_tgt *scst_tgt;
 	struct sqa_scst_tgt *sqa_tgt;
 	struct qla_tgt *tgt;
 
@@ -968,13 +1106,13 @@ static ssize_t sqa_hw_target_show(struct kobject *kobj,
 static ssize_t sqa_node_name_show(struct kobject *kobj,
 				  struct kobj_attribute *attr, char *buf)
 {
-	struct scst_tgt *scst_tgt;
+	const struct scst_tgt *scst_tgt;
 	struct sqa_scst_tgt *sqa_tgt;
 	struct qla_tgt *tgt;
 	struct qla_hw_data *ha;
 	ssize_t res = -ENOMEM;
 	char *wwn;
-	uint8_t *node_name;
+	u8 *node_name;
 
 	scst_tgt = container_of(kobj, struct scst_tgt, tgt_kobj);
 	sqa_tgt = scst_tgt_get_tgt_priv(scst_tgt);
@@ -990,7 +1128,7 @@ static ssize_t sqa_node_name_show(struct kobject *kobj,
 	ha = tgt->ha;
 
 	if (qla_tgt_mode_enabled(tgt->vha) || qla_dual_mode_enabled(tgt->vha) ||
-		!ha->tgt.node_name_set)
+	    !ha->tgt.node_name_set)
 		node_name = tgt->vha->node_name;
 	else
 		node_name = ha->tgt.tgt_node_name;
@@ -1014,7 +1152,7 @@ static ssize_t sqa_node_name_store(struct kobject *kobj,
 				   struct kobj_attribute *attr,
 				   const char *buffer, size_t size)
 {
-	struct scst_tgt *scst_tgt;
+	const struct scst_tgt *scst_tgt;
 	struct sqa_scst_tgt *sqa_tgt;
 	struct qla_tgt *tgt;
 	struct qla_hw_data *ha;
@@ -1057,13 +1195,19 @@ abort:
 	 *
 	 * The substitute used will be to gracefully shutdown the
 	 * target with subsequent restart.
+	 *
+	 * The restart calls qlt_enable_vha() directly, so serialize it
+	 * against sqa_enable_tgt() and the stop paths like an enable.
 	 */
-	if (qla_tgt_mode_enabled(tgt->vha) ||
-		qla_dual_mode_enabled(tgt->vha)) {
+	mutex_lock(&sqa_tgt->enable_mutex);
+	if (!sqa_tgt->stop_requests &&
+	    (qla_tgt_mode_enabled(tgt->vha) ||
+	     qla_dual_mode_enabled(tgt->vha))) {
 		qlt_stop_phase1(tgt);
 		qlt_stop_phase2(tgt);
 		qlt_enable_vha(tgt->vha);
 	}
+	mutex_unlock(&sqa_tgt->enable_mutex);
 
 out_success:
 	res = size;
@@ -1110,7 +1254,7 @@ static ssize_t sqa_show_expl_conf_enabled(struct kobject *kobj,
 					  struct kobj_attribute *attr,
 					  char *buffer)
 {
-	struct scst_tgt *scst_tgt;
+	const struct scst_tgt *scst_tgt;
 	struct sqa_scst_tgt *sqa_tgt;
 	struct qla_tgt *tgt;
 	struct qla_hw_data *ha;
@@ -1133,7 +1277,7 @@ static ssize_t sqa_store_expl_conf_enabled(struct kobject *kobj,
 					   struct kobj_attribute *attr,
 					   const char *buffer, size_t size)
 {
-	struct scst_tgt *scst_tgt;
+	const struct scst_tgt *scst_tgt;
 	struct sqa_scst_tgt *sqa_tgt;
 	struct qla_tgt *tgt;
 	struct qla_hw_data *ha;
@@ -1152,12 +1296,12 @@ static ssize_t sqa_store_expl_conf_enabled(struct kobject *kobj,
 	case '0':
 		QLA_DIS_CONF(ha);
 		PRINT_INFO("sqatgt(%ld/%d) explicit conformations disabled",
-			vha->host_no, vha->vp_idx);
+			   vha->host_no, vha->vp_idx);
 		break;
 	case '1':
 		QLA_ENA_CONF(ha)
 		PRINT_INFO("sqatgt(%ld/%d) explicit conformations enabled",
-			vha->host_no, vha->vp_idx);
+			   vha->host_no, vha->vp_idx);
 		break;
 	default:
 		PRINT_ERROR("sqatgt(%ld/%d): Requested action not understood: %s",
@@ -1174,7 +1318,7 @@ static ssize_t sqa_abort_isp_store(struct kobject *kobj,
 				   struct kobj_attribute *attr,
 				   const char *buffer, size_t size)
 {
-	struct scst_tgt *scst_tgt;
+	const struct scst_tgt *scst_tgt;
 	struct sqa_scst_tgt *sqa_tgt;
 	struct qla_tgt *tgt;
 
@@ -1188,10 +1332,15 @@ static ssize_t sqa_abort_isp_store(struct kobject *kobj,
 		   tgt->vha->host_no, tgt->vha->vp_idx);
 
 	TRACE_EXIT();
+	/*
+	 * Preserve the existing sysfs errno for an unimplemented ISP abort; changing this
+	 * interface needs a separate change.
+	 */
+	/* checkpatch-suppress ENOSYS ; See the contract above. */
 	return -ENOSYS;
 
 #if EXCLUDED
-	struct scst_tgt *scst_tgt;
+	const struct scst_tgt *scst_tgt;
 	struct sqa_scst_tgt *sqa_tgt;
 	struct qla_tgt *tgt;
 	struct qla_hw_data *ha;
@@ -1211,7 +1360,7 @@ static ssize_t sqa_abort_isp_store(struct kobject *kobj,
 #endif
 }
 
-static int sqa_get_target_name(uint8_t *wwn, char **ppwwn_name)
+static int sqa_get_target_name(u8 *wwn, char **ppwwn_name)
 {
 	*ppwwn_name = kasprintf(GFP_KERNEL,
 				"%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x",
@@ -1243,9 +1392,9 @@ static int sqa_parse_wwn(const char *ns, u64 *nm)
 		else
 			return -EINVAL;
 		if (i % 2) {
-			wwn[i/2] = j & 0xff;
+			wwn[i / 2] = j & 0xff;
 			j = 0;
-			if ((i < 15) && (':' != *ns++))
+			if (i < 15 && (':' != *ns++))
 				return -EINVAL;
 		}
 	}
@@ -1327,65 +1476,31 @@ static int sqa_init_scst_tgt(struct scsi_qla_host *vha)
 	if (res)
 		goto done;
 
-	sqa_tgt = kzalloc_obj(*sqa_tgt);
-	if (!sqa_tgt) {
-		PRINT_ERROR("sqatgt(%ld/%d): alloc sqa_tgt failed",
-		    vha->host_no, vha->vp_idx);
-		res = -ENOMEM;
-		goto done;
-	}
-
-	sqa_tgt->tgt_cmd_map = kvcalloc(tag_num, tag_size, GFP_KERNEL);
-	if (!sqa_tgt->tgt_cmd_map) {
-		PRINT_ERROR("sqatgt(%ld/%d): alloc tgt_cmd_map failed",
-			    vha->host_no, vha->vp_idx);
-		kfree(sqa_tgt);
-		res = -ENOMEM;
-		goto done;
-	}
-
-#if QLT_USE_PERCPU_IDA
-	res = percpu_ida_init(&sqa_tgt->tgt_tag_pool, tag_num);
-#elif QLT_USE_SBITMAP
-	res = sbitmap_queue_init_node(&sqa_tgt->tgt_tag_pool, tag_num, -1,
-				      false, GFP_KERNEL, NUMA_NO_NODE);
-#else
-	sqa_tgt->tag_num = tag_num;
-	sqa_tgt->tgt_tag_pool = kzalloc(BITS_TO_LONGS(tag_num), GFP_KERNEL);
-	res = PTR_ERR_OR_ZERO(sqa_tgt->tgt_tag_pool);
-#endif
-	if (res < 0) {
-		pr_err("Unable to init se_sess->tgt_tag_pool, tag_num: %u\n",
-		       tag_num);
-		kvfree(sqa_tgt->tgt_cmd_map);
-		kfree(sqa_tgt);
-		goto done;
-	}
-
 	PRINT_INFO("sqatgt(%ld/%d): Registering target pwwn=%s",
 		   vha->host_no, vha->vp_idx, pwwn);
-
-	scst_tgt = scst_register_target(&sqa_scst_template, pwwn);
-	if (!scst_tgt) {
-		PRINT_ERROR("sqatgt(%ld/%d): SCST target registration failed.",
-			    vha->host_no, vha->vp_idx);
-		res = -ENOMEM;
-		kfree(sqa_tgt);
+	sqa_tgt = sqa_alloc_tgt(&sqa_scst_template, pwwn, tag_num, tag_size);
+	if (IS_ERR(sqa_tgt)) {
+		res = PTR_ERR(sqa_tgt);
+		PRINT_ERROR("sqatgt(%ld/%d): Target allocation or registration failed: %d",
+			    vha->host_no, vha->vp_idx, res);
 		goto done;
 	}
+	scst_tgt = sqa_tgt->scst_tgt;
 
 #if QLA_ENABLE_PI
 	if (IS_T10_PI_CAPABLE(vha->hw)) {
 		scst_tgt_set_supported_dif_block_sizes(scst_tgt,
-					qla_tgt_supported_dif_block_size);
+						       qla_tgt_supported_dif_block_size);
 		scst_tgt_set_dif_supported(scst_tgt, true);
 		scst_tgt_set_hw_dif_type1_supported(scst_tgt, true);
 		scst_tgt_set_hw_dif_type3_supported(scst_tgt, true);
 	}
 #endif
 	INIT_LIST_HEAD(&sqa_tgt->list);
-	sqa_tgt->scst_tgt = scst_tgt;
 	sqa_tgt->qla_tgt = vha->vha_tgt.qla_tgt;
+	sqa_tgt->wwpn = wwn_to_u64(vha->port_name);
+	sqa_tgt->npiv = vha->vp_idx != 0;
+	sqa_tgt->id = ++sqa_tgt_last_id;
 
 	scst_tgt_set_tgt_priv(scst_tgt, sqa_tgt);
 	scst_tgt_set_sg_tablesize(scst_tgt,
@@ -1414,7 +1529,7 @@ static int sqa_init_scst_tgt(struct scsi_qla_host *vha)
 
 	list_add_tail(&sqa_tgt->list, &sqa_tgt_glist);
 	TRACE(TRACE_MGMT, "sqatgt(%ld/%d): Registering target pwwn=%s scst_tgt %p sqa_tgt %p",
-	    vha->host_no, vha->vp_idx, pwwn, scst_tgt, sqa_tgt);
+	      vha->host_no, vha->vp_idx, pwwn, scst_tgt, sqa_tgt);
 done:
 	kfree(pwwn);
 	return res;
@@ -1423,16 +1538,12 @@ done:
 static void sqa_get_target_list(void)
 {
 	struct qla_tgt *tgt;
-	struct scsi_qla_host *vha;
 
 	mutex_lock(&sqa_mutex);
-	list_for_each_entry(tgt, &qla_tgt_glist, tgt_list_entry) {
-		vha = tgt->vha;
-		sqa_init_scst_tgt(vha);
-	}
+	list_for_each_entry(tgt, &qla_tgt_glist, tgt_list_entry)
+		sqa_init_scst_tgt(tgt->vha);
 	mutex_unlock(&sqa_mutex);
 }
-
 
 static void sqa_qla2xxx_add_target(struct scsi_qla_host *vha)
 {
@@ -1461,7 +1572,7 @@ static void sqa_qla2xxx_remove_target(struct scsi_qla_host *vha)
 
 	TRACE_ENTRY();
 	TRACE(TRACE_MGMT, "Unregistering target for host %ld(%p)",
-	    vha->host_no, vha);
+	      vha->host_no, vha);
 	scst_unregister_target(sqa_tgt->scst_tgt);
 	TRACE_EXIT();
 }
@@ -1473,9 +1584,9 @@ static void sqa_qla2xxx_drop_lport(struct qla_tgt *tgt)
 	TRACE_ENTRY();
 
 	if (vha->vha_tgt.qla_tgt->tgt_stop &&
-			!vha->vha_tgt.qla_tgt->tgt_stopped) {
+	    !vha->vha_tgt.qla_tgt->tgt_stopped) {
 		PRINT_INFO("sqatgt(%ld/%d): calling qlt_stop_phase2.\n",
-				vha->host_no, vha->vp_idx);
+			   vha->host_no, vha->vp_idx);
 		qlt_stop_phase2(vha->vha_tgt.qla_tgt);
 	}
 
@@ -1511,13 +1622,26 @@ static int sqa_target_release(struct scst_tgt *scst_tgt)
 	TRACE_ENTRY();
 
 	if (vha->vha_tgt.target_lport_ptr) {
-
 		if (!vha->vha_tgt.qla_tgt->tgt_stop &&
-				!vha->vha_tgt.qla_tgt->tgt_stopped) {
+		    !vha->vha_tgt.qla_tgt->tgt_stopped) {
 			PRINT_INFO("sqatgt(%ld:%d: calling qlt_stop_phase1.\n",
-					vha->host_no, vha->vp_idx);
+				   vha->host_no, vha->vp_idx);
 			qlt_stop_phase1(vha->vha_tgt.qla_tgt);
 		}
+
+		/*
+		 * Phase 1 uses bounded waits. Keep the command map, tag pool and
+		 * lport callbacks alive until SCST has drained every session.
+		 * No new sessions can register after target stop.
+		 */
+		/*
+		 * This member belongs to the installed scst.h interface. Keep
+		 * its source-compatible spelling; only private wait queue fields
+		 * were renamed.
+		 */
+		/* checkpatch-suppress-symbol CAMELCASE symbolName=unreg_waitQ ; Public ABI. */
+		wait_event(scst_tgt->unreg_waitQ,
+			   list_empty(&scst_tgt->sysfs_sess_list));
 
 		if (vha->vp_idx)
 			sqa_qla2xxx_npiv_drop_lport(tgt);
@@ -1533,9 +1657,9 @@ static int sqa_target_release(struct scst_tgt *scst_tgt)
 	mutex_unlock(&sqa_mutex);
 
 	TRACE(TRACE_MGMT, "sqatgt(%ld/%d): Target release finished sqa_tgt %p",
-	    vha->host_no, vha->vp_idx, sqa_tgt);
+	      vha->host_no, vha->vp_idx, sqa_tgt);
 
-	kfree(sqa_tgt);
+	sqa_free_tgt(sqa_tgt);
 
 	TRACE_EXIT();
 	return 0;
@@ -1551,10 +1675,9 @@ static int sqa_xmit_response(struct scst_cmd *scst_cmd)
 	cmd = scst_cmd_get_tgt_priv(scst_cmd);
 
 	if (scst_cmd_aborted_on_xmit(scst_cmd)) {
-		TRACE_MGMT_DBG(
-		    "sqatgt(%ld/%d): tag %lld: skipping send response for aborted cmd",
-		    cmd->vha->host_no, cmd->vha->vp_idx,
-		    scst_cmd_get_tag(scst_cmd));
+		TRACE_MGMT_DBG("sqatgt(%ld/%d): tag %lld: skipping send response for aborted cmd",
+			       cmd->vha->host_no, cmd->vha->vp_idx,
+			       scst_cmd_get_tag(scst_cmd));
 		qlt_abort_cmd(cmd);
 		scst_set_delivery_status(scst_cmd, SCST_CMD_DELIVERY_ABORTED);
 		scst_tgt_cmd_done(scst_cmd, SCST_CONTEXT_DIRECT);
@@ -1617,8 +1740,8 @@ static int sqa_xmit_response(struct scst_cmd *scst_cmd)
 			  scst_cmd->cdb_buf[0], cmd->prot_sg, cmd->prot_sg_cnt,
 			  cmd->se_cmd.prot_type, cmd->se_cmd.prot_op);
 
-		if ((cmd->se_cmd.prot_op == TARGET_PROT_DIN_INSERT) &&
-			(!cmd->prot_sg_cnt || !cmd->prot_sg)) {
+		if (cmd->se_cmd.prot_op == TARGET_PROT_DIN_INSERT &&
+		    (!cmd->prot_sg_cnt || !cmd->prot_sg)) {
 			PRINT_ERROR("qla2x00t(%ld): %s: DIN Insert w/out DIF buf[%p:%d]",
 				    cmd->vha->host_no, __func__, cmd->prot_sg,
 				    cmd->prot_sg_cnt);
@@ -1631,7 +1754,7 @@ static int sqa_xmit_response(struct scst_cmd *scst_cmd)
 	 */
 	if (scst_get_resid(scst_cmd, &residual, NULL)) {
 		TRACE_DBG("sqatgt(%ld/%d): Have residual, count=%d",
-				  cmd->vha->host_no, cmd->vha->vp_idx, residual);
+			  cmd->vha->host_no, cmd->vha->vp_idx, residual);
 		if (residual > 0)
 			cmd->se_cmd.se_cmd_flags |= SCF_UNDERFLOW_BIT;
 		if (residual < 0) {
@@ -1640,7 +1763,6 @@ static int sqa_xmit_response(struct scst_cmd *scst_cmd)
 		}
 		cmd->se_cmd.residual_count = residual;
 	}
-
 
 	TRACE_DBG("sqatgt(%ld/%d): is_send_status=%x, bufflen=%d, sg_cnt=%d, flipped dma_direction=%d resid=%d",
 		  cmd->vha->host_no, cmd->vha->vp_idx, is_send_status,
@@ -1739,7 +1861,6 @@ static int sqa_rdy_to_xfer(struct scst_cmd *scst_cmd)
 	return res;
 }
 
-
 static void sqa_on_free_cmd(struct scst_cmd *scst_cmd)
 {
 	struct qla_tgt_cmd *cmd = scst_cmd_get_tgt_priv(scst_cmd);
@@ -1747,7 +1868,7 @@ static void sqa_on_free_cmd(struct scst_cmd *scst_cmd)
 	TRACE_ENTRY();
 
 	TRACE(TRACE_SCSI, "sqatgt(%ld/%d): Freeing command %p: tag=%lld",
-		cmd->vha->host_no, cmd->vha->vp_idx, scst_cmd,
+	      cmd->vha->host_no, cmd->vha->vp_idx, scst_cmd,
 		scst_cmd_get_tag(scst_cmd));
 	cmd->trc_flags |= TRC_CMD_FREE;
 
@@ -1757,9 +1878,9 @@ static void sqa_on_free_cmd(struct scst_cmd *scst_cmd)
 	TRACE_EXIT();
 }
 
-static uint32_t sqa_convert_to_fc_tm_status(int scst_mstatus)
+static u32 sqa_convert_to_fc_tm_status(int scst_mstatus)
 {
-	uint32_t res;
+	u32 res;
 
 	switch (scst_mstatus) {
 	case SCST_MGMT_STATUS_SUCCESS:
@@ -1792,7 +1913,7 @@ static void sqa_task_mgmt_fn_done(struct scst_mgmt_cmd *scst_mcmd)
 	TRACE_ENTRY();
 
 	mcmd = scst_mgmt_cmd_get_tgt_priv(scst_mcmd);
-	if (unlikely(mcmd == NULL)) {
+	if (unlikely(!mcmd)) {
 		PRINT_ERROR("sqatgt: Null target pointer for SCST task management, command=%p",
 			    scst_mcmd);
 		goto out;
@@ -1807,43 +1928,48 @@ static void sqa_task_mgmt_fn_done(struct scst_mgmt_cmd *scst_mcmd)
 		       vha->host_no, vha->vp_idx, scst_mcmd,
 		       scst_mcmd->status, scst_mcmd->state);
 
-	mcmd->fc_tm_rsp = sqa_convert_to_fc_tm_status(
-				scst_mgmt_cmd_get_status(scst_mcmd));
+	mcmd->fc_tm_rsp = sqa_convert_to_fc_tm_status(scst_mgmt_cmd_get_status(scst_mcmd));
 	qlt_xmit_tm_rsp(mcmd);
 
 out:
 	TRACE_EXIT();
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by
+ * its interface.
+ */
+/* cppcheck-suppress-begin constParameterCallback symbolName=scst_sess */
 static int sqa_get_initiator_port_transport_id(struct scst_tgt *tgt,
 					       struct scst_session *scst_sess,
-					       uint8_t **transport_id)
+					       u8 **transport_id)
 {
+	/* cppcheck-suppress-end constParameterCallback symbolName=scst_sess */
 	struct fc_port *sess;
 	int res = 0;
 	int tr_id_size;
-	uint8_t *tr_id;
+	u8 *tr_id;
 
 	TRACE_ENTRY();
 
-	if (scst_sess == NULL) {
+	if (!scst_sess) {
 		res = SCSI_TRANSPORTID_PROTOCOLID_FCP2;
 		goto out;
 	}
 
 	sess = scst_sess_get_tgt_priv(scst_sess);
-	if (sess == NULL) {
+	if (!sess) {
 		res = SCSI_TRANSPORTID_PROTOCOLID_FCP2;
 		goto out;
 	}
 
 	TRACE_DBG("sqatgt(%ld/%d): Creating transport id: target session=%p, initiator=%8phC, fcid=%3phC, loop=0x%04x",
-		sess->vha->host_no, sess->vha->vp_idx, sess,
+		  sess->vha->host_no, sess->vha->vp_idx, sess,
 		sess->port_name, &sess->d_id.b, sess->loop_id);
 
 	tr_id_size = 24;
 	tr_id = kzalloc(tr_id_size, GFP_KERNEL);
-	if (tr_id == NULL) {
+	if (!tr_id) {
 		PRINT_ERROR("sqatgt(%ld/%d): Allocation of TransportID size=%d failed.",
 			    sess->vha->host_no, sess->vha->vp_idx, tr_id_size);
 		res = -ENOMEM;
@@ -1864,28 +1990,43 @@ out:
 	return res;
 }
 
-static uint16_t sqa_get_scsi_transport_version(struct scst_tgt *scst_tgt)
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_tgt */
+static u16 sqa_get_scsi_transport_version(struct scst_tgt *scst_tgt)
 {
 	/* FCP-2 */
 	return 0x0900;
 }
 
-static uint16_t sqa_get_phys_transport_version(struct scst_tgt *scst_tgt)
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_tgt */
+static u16 sqa_get_phys_transport_version(struct scst_tgt *scst_tgt)
 {
 	/* FC-FS */
 	return 0x0DA0;
 }
 
-static int sqa_qla2xxx_chk_dif_tags(uint32_t tag)
+static int sqa_qla2xxx_chk_dif_tags(u32 tag)
 {
 	return tag & SCST_DIF_CHECK_REF_TAG;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=cmd */
 static int sqa_qla2xxx_dif_tags(struct qla_tgt_cmd *cmd,
-				uint16_t *pfw_prot_opts)
+				u16 *pfw_prot_opts)
 {
-	struct scst_cmd *scst_cmd = cmd->scst_cmd;
-	uint32_t t32 = 0;
+	const struct scst_cmd *scst_cmd = cmd->scst_cmd;
+	u32 t32 = 0;
 
 	t32 = scst_get_dif_checks(scst_cmd->cmd_dif_actions);
 	if (!(t32 & SCST_DIF_CHECK_GUARD_TAG))
@@ -1902,7 +2043,7 @@ static void sqa_on_hw_pending_cmd_timeout(struct scst_cmd *scst_cmd)
 	struct qla_tgt_cmd *cmd = scst_cmd_get_tgt_priv(scst_cmd);
 	struct scsi_qla_host *vha = cmd->vha;
 	struct qla_qpair *qpair = cmd->qpair;
-	struct qla_tgt_srr *srr;
+	const struct qla_tgt_srr *srr;
 	unsigned long flags;
 	bool advance_cmd = false;
 
@@ -1912,22 +2053,20 @@ static void sqa_on_hw_pending_cmd_timeout(struct scst_cmd *scst_cmd)
 
 	spin_lock_irqsave(qpair->qp_lock_ptr, flags);
 
-	TRACE_MGMT_DBG(
-	    "sqatgt(%ld/%d): tag %lld: HW pending for too long (state %s) %s; %s",
-	    vha->host_no, vha->vp_idx, scst_cmd_get_tag(scst_cmd),
-	    cmdstate_to_str((uint8_t)cmd->state),
-	    cmd->cmd_sent_to_fw ? "sent to fw" : "not sent to fw",
-	    cmd->aborted ? "aborted" : "not aborted");
+	TRACE_MGMT_DBG("sqatgt(%ld/%d): tag %lld: HW pending for too long (state %s) %s; %s",
+		       vha->host_no, vha->vp_idx, scst_cmd_get_tag(scst_cmd),
+		       cmdstate_to_str((u8)cmd->state),
+		       cmd->cmd_sent_to_fw ? "sent to fw" : "not sent to fw",
+		       cmd->aborted ? "aborted" : "not aborted");
 
 	switch (cmd->state) {
 	case QLA_TGT_STATE_NEW:
 	case QLA_TGT_STATE_DATA_IN:
 	case QLA_TGT_STATE_DONE:
-		PRINT_ERROR(
-		    "sqatgt(%ld/%d): tag %lld: A command in state (%s) should not be HW pending. %s",
-		    vha->host_no, vha->vp_idx, scst_cmd_get_tag(scst_cmd),
-		    cmdstate_to_str((uint8_t)cmd->state),
-		    cmd->aborted ? "aborted" : "not aborted");
+		PRINT_ERROR("sqatgt(%ld/%d): tag %lld: A command in state (%s) should not be HW pending. %s",
+			    vha->host_no, vha->vp_idx, scst_cmd_get_tag(scst_cmd),
+			    cmdstate_to_str((u8)cmd->state),
+			    cmd->aborted ? "aborted" : "not aborted");
 		goto out_unlock;
 
 	case QLA_TGT_STATE_NEED_DATA:
@@ -1939,18 +2078,16 @@ static void sqa_on_hw_pending_cmd_timeout(struct scst_cmd *scst_cmd)
 	if (srr) {
 		/* Handle race with SRR processing. */
 		if (srr->imm_ntfy_recvd && srr->ctio_recvd) {
-			TRACE_MGMT_DBG(
-			    "sqatgt(%ld/%d): tag %lld: cmd should be scheduled for SRR processing",
-			    vha->host_no, vha->vp_idx,
-			    scst_cmd_get_tag(scst_cmd));
+			TRACE_MGMT_DBG("sqatgt(%ld/%d): tag %lld: cmd should be scheduled for SRR processing",
+				       vha->host_no, vha->vp_idx,
+				       scst_cmd_get_tag(scst_cmd));
 			goto out_unlock;
 		}
 
-		TRACE_MGMT_DBG(
-		    "sqatgt(%ld/%d): tag %lld: timeout waiting for %s SRR",
-		    vha->host_no, vha->vp_idx,
-		    scst_cmd_get_tag(scst_cmd),
-		    (!srr->imm_ntfy_recvd) ? "IMM" : "CTIO");
+		TRACE_MGMT_DBG("sqatgt(%ld/%d): tag %lld: timeout waiting for %s SRR",
+			       vha->host_no, vha->vp_idx,
+			       scst_cmd_get_tag(scst_cmd),
+			       (!srr->imm_ntfy_recvd) ? "IMM" : "CTIO");
 
 		if (srr->ctio_recvd) {
 			/*
@@ -1969,10 +2106,9 @@ static void sqa_on_hw_pending_cmd_timeout(struct scst_cmd *scst_cmd)
 	} else {
 		/* Handle race with normal CTIO completion. */
 		if (!cmd->cmd_sent_to_fw) {
-			TRACE_MGMT_DBG(
-			    "sqatgt(%ld/%d): tag %lld: cmd not sent to fw; assuming just completed",
-			    vha->host_no, vha->vp_idx,
-			    scst_cmd_get_tag(scst_cmd));
+			TRACE_MGMT_DBG("sqatgt(%ld/%d): tag %lld: cmd not sent to fw; assuming just completed",
+				       vha->host_no, vha->vp_idx,
+				       scst_cmd_get_tag(scst_cmd));
 			goto out_unlock;
 		}
 	}
@@ -1983,7 +2119,7 @@ static void sqa_on_hw_pending_cmd_timeout(struct scst_cmd *scst_cmd)
 
 	/* Reset the ISP if there was a timeout after sending a term exchange. */
 	if (!advance_cmd &&
-	     cmd->sent_term_exchg &&
+	    cmd->sent_term_exchg &&
 	     time_is_before_jiffies(cmd->jiffies_at_term_exchg +
 				    SQA_MAX_HW_PENDING_TIME * HZ / 2)) {
 		if (!test_bit(ABORT_ISP_ACTIVE, &vha->dpc_flags)) {
@@ -2006,22 +2142,20 @@ static void sqa_on_hw_pending_cmd_timeout(struct scst_cmd *scst_cmd)
 	if (advance_cmd) {
 		switch (cmd->state) {
 		case QLA_TGT_STATE_NEED_DATA:
-			TRACE_MGMT_DBG(
-			    "sqatgt(%ld/%d): tag %lld: force rx_data",
-			    vha->host_no, vha->vp_idx,
-			    scst_cmd_get_tag(scst_cmd));
+			TRACE_MGMT_DBG("sqatgt(%ld/%d): tag %lld: force rx_data",
+				       vha->host_no, vha->vp_idx,
+				       scst_cmd_get_tag(scst_cmd));
 			cmd->state = QLA_TGT_STATE_DATA_IN;
 			scst_set_cmd_error(scst_cmd,
-			    SCST_LOAD_SENSE(scst_sense_internal_failure));
+					   SCST_LOAD_SENSE(scst_sense_internal_failure));
 			scst_rx_data(scst_cmd, SCST_RX_STATUS_ERROR_SENSE_SET,
-			    SCST_CONTEXT_THREAD);
+				     SCST_CONTEXT_THREAD);
 			break;
 
 		case QLA_TGT_STATE_PROCESSED:
-			TRACE_MGMT_DBG(
-			    "sqatgt(%ld/%d): tag %lld: force finishing cmd",
-			    vha->host_no, vha->vp_idx,
-			    scst_cmd_get_tag(scst_cmd));
+			TRACE_MGMT_DBG("sqatgt(%ld/%d): tag %lld: force finishing cmd",
+				       vha->host_no, vha->vp_idx,
+				       scst_cmd_get_tag(scst_cmd));
 			scst_set_delivery_status(scst_cmd, SCST_CMD_DELIVERY_FAILED);
 			scst_tgt_cmd_done(scst_cmd, SCST_CONTEXT_THREAD);
 			break;
@@ -2123,7 +2257,7 @@ static struct qla_tgt_func_tmpl sqa_qla2xxx_template = {
 };
 
 static int sqa_lport_callback(struct scsi_qla_host *vha,
-	void *target_lport_ptr, u64 npiv_wwpn, u64 npiv_wwnn)
+			      void *target_lport_ptr, u64 npiv_wwpn, u64 npiv_wwnn)
 
 {
 	struct qla_hw_data *ha = vha->hw;
@@ -2137,29 +2271,51 @@ static int sqa_lport_callback(struct scsi_qla_host *vha,
 	return 0;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_tgt */
 static int sqa_enable_tgt(struct scst_tgt *scst_tgt, bool enable)
 {
 	struct sqa_scst_tgt *sqa_tgt;
 	struct qla_tgt *tgt;
 	struct scsi_qla_host *vha;
-	int rc;
+
+	int res = 0;
 
 	TRACE_ENTRY();
 
 	sqa_tgt = scst_tgt_get_tgt_priv(scst_tgt);
 	tgt = sqa_tgt->qla_tgt;
 	vha = tgt->vha;
+
+	/*
+	 * qlt_lport_register() checks tgt_stop before qlt_enable_vha() turns
+	 * target mode on, and qlt_stop_phase1() only disables target mode if
+	 * it is already on. Without this mutex a stop can slip in between
+	 * and leave target mode on with the target stopped.
+	 */
+	mutex_lock(&sqa_tgt->enable_mutex);
+	if (enable && sqa_tgt->stop_requests) {
+		PRINT_INFO("sqatgt(%ld/%d): Target is being removed, not enabling.",
+			   vha->host_no, vha->vp_idx);
+		res = -ENODEV;
+		goto out_unlock;
+	}
 	if (enable && (qla_tgt_mode_enabled(tgt->vha) ||
-		qla_dual_mode_enabled(tgt->vha))) {
+		       qla_dual_mode_enabled(tgt->vha))) {
 		PRINT_INFO("sqatgt(%ld/%d): Target already enabled.",
 			   vha->host_no, vha->vp_idx);
-		return -EINVAL;
+		res = -EINVAL;
+		goto out_unlock;
 	}
 	if (!enable && (!qla_tgt_mode_enabled(vha) &&
-		!qla_dual_mode_enabled(vha))) {
+			!qla_dual_mode_enabled(vha))) {
 		PRINT_INFO("sqatgt(%ld/%d): Target already disabled.",
 			   vha->host_no, vha->vp_idx);
-		return -EINVAL;
+		res = -EINVAL;
+		goto out_unlock;
 	}
 
 	PRINT_INFO("sqatgt(%ld/%d): %s target pwwn=%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x",
@@ -2170,19 +2326,104 @@ static int sqa_enable_tgt(struct scst_tgt *scst_tgt, bool enable)
 		   vha->port_name[6], vha->port_name[7]);
 
 	if (enable) {
-		qlt_lport_register(sqa_tgt, wwn_to_u64(vha->port_name),
-		    0, 0, sqa_lport_callback);
+		int rc;
+
+		/*
+		 * qlt_lport_register() skips initiator-only ports and
+		 * qlt_enable_vha() does nothing for them, so report success
+		 * as before instead of a misleading registration error.
+		 */
+		if (vha->qlini_mode == QLA2XXX_INI_MODE_ENABLED) {
+			PRINT_INFO("sqatgt(%ld/%d): Initiator mode enabled (qlini_mode), not enabling target",
+				   vha->host_no, vha->vp_idx);
+			goto out_unlock;
+		}
+
+		rc = qlt_lport_register(sqa_tgt, wwn_to_u64(vha->port_name),
+					0, 0, sqa_lport_callback);
+		if (rc != 0) {
+			PRINT_ERROR("sqatgt(%ld/%d): Unable to register lport for target pwwn=%8phC rc=%d",
+				    vha->host_no, vha->vp_idx, vha->port_name, rc);
+			res = rc;
+			goto out_unlock;
+		}
 		qlt_enable_vha(vha);
 	} else {
-		rc = qlt_stop_phase1(tgt);
+		int rc = qlt_stop_phase1(tgt);
+
 		if (!rc)
 			qlt_stop_phase2(tgt);
 	}
 
-	TRACE_EXIT();
-	return 0;
+out_unlock:
+	mutex_unlock(&sqa_tgt->enable_mutex);
+	TRACE_EXIT_RES(res);
+	return res;
 }
 
+/*
+ * Refuse further enables and wait for a running one to finish, so that a
+ * subsequent qlt_stop_phase1() sees target mode on and disables it.
+ */
+static void sqa_tgt_request_stop(struct sqa_scst_tgt *sqa_tgt)
+{
+	mutex_lock(&sqa_tgt->enable_mutex);
+	sqa_tgt->stop_requests++;
+	mutex_unlock(&sqa_tgt->enable_mutex);
+}
+
+/*
+ * Add a stop request to the NPIV target with this WWPN. Only NPIV ports can be
+ * deleted through del_target, so a physical port's WWPN matches nothing.
+ * Returns the id of the target, for sqa_vtgt_cancel_stop(), or 0 if there was
+ * no match. The sqa_tgt can be released concurrently, so look it up and update
+ * it under sqa_mutex. Nothing done under enable_mutex takes sqa_mutex.
+ */
+static u64 sqa_vtgt_request_stop(u64 port_name)
+{
+	struct sqa_scst_tgt *sqa_tgt;
+	u64 id = 0;
+
+	mutex_lock(&sqa_mutex);
+	list_for_each_entry(sqa_tgt, &sqa_tgt_glist, list) {
+		if (sqa_tgt->npiv && sqa_tgt->wwpn == port_name) {
+			sqa_tgt_request_stop(sqa_tgt);
+			id = sqa_tgt->id;
+			break;
+		}
+	}
+	mutex_unlock(&sqa_mutex);
+
+	return id;
+}
+
+/*
+ * Remove a request added by sqa_vtgt_request_stop(). Matching by id rather
+ * than WWPN keeps it from touching a target recreated with the same WWPN.
+ */
+static void sqa_vtgt_cancel_stop(u64 id)
+{
+	struct sqa_scst_tgt *sqa_tgt;
+
+	mutex_lock(&sqa_mutex);
+	list_for_each_entry(sqa_tgt, &sqa_tgt_glist, list) {
+		if (sqa_tgt->id == id) {
+			mutex_lock(&sqa_tgt->enable_mutex);
+			WARN_ON_ONCE(sqa_tgt->stop_requests == 0);
+			if (sqa_tgt->stop_requests)
+				sqa_tgt->stop_requests--;
+			mutex_unlock(&sqa_tgt->enable_mutex);
+			break;
+		}
+	}
+	mutex_unlock(&sqa_mutex);
+}
+
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_tgt */
 static bool sqa_is_tgt_enabled(struct scst_tgt *scst_tgt)
 {
 	int res;
@@ -2211,19 +2452,19 @@ static ssize_t sqa_add_vtarget(const char *target_name, char *params)
 	res = sqa_parse_wwn(target_name, &port_name);
 	if (res) {
 		PRINT_ERROR("sqatgt: Syntax error at target name %s",
-			target_name);
+			    target_name);
 		goto out;
 	}
 
 	while (1) {
 		param = scst_get_next_token_str(&params);
-		if (param == NULL)
+		if (!param)
 			break;
 
 		p = scst_get_next_lexem(&param);
 		if (*p == '\0') {
 			PRINT_ERROR("sqatgt: Syntax error at %s (target %s)",
-				param, target_name);
+				    param, target_name);
 			res = -EINVAL;
 			goto out;
 		}
@@ -2267,14 +2508,14 @@ static ssize_t sqa_add_vtarget(const char *target_name, char *params)
 		}
 
 		PRINT_ERROR("sqatgt: Unknown parameter %s (target %s)", p,
-			target_name);
+			    target_name);
 		res = -EINVAL;
 		goto out;
 	}
 
 	if (!pnode_name) {
 		PRINT_ERROR("sqatgt: Missing parameter node_name (target %s)",
-			target_name);
+			    target_name);
 		res = -EINVAL;
 		goto out;
 	}
@@ -2297,17 +2538,21 @@ static ssize_t sqa_del_vtarget(const char *target_name)
 {
 	int res;
 	u64 port_name;
+	u64 stop_id;
 
 	TRACE_ENTRY();
 
 	res = sqa_parse_wwn(target_name, &port_name);
 	if (res) {
 		PRINT_ERROR("sqatgt: Syntax error at target name %s",
-			target_name);
+			    target_name);
 		goto out;
 	}
 
+	stop_id = sqa_vtgt_request_stop(port_name);
 	res = qlt_del_vtarget(port_name);
+	if (res && stop_id)
+		sqa_vtgt_cancel_stop(stop_id);
 out:
 	TRACE_EXIT_RES(res);
 	return res;
@@ -2355,8 +2600,9 @@ static void __exit sqa_exit(void)
 			 * taken place.
 			 */
 			PRINT_INFO("sqatgt: Stopping NPIV host%ld.\n",
-				vha->host_no);
+				   vha->host_no);
 
+			sqa_tgt_request_stop(sqa_tgt);
 			qlt_stop_phase1(sqa_tgt->qla_tgt);
 			qlt_del_vtarget(wwn_to_u64(vha->port_name));
 		}
@@ -2366,8 +2612,9 @@ static void __exit sqa_exit(void)
 		vha = sqa_tgt->qla_tgt->vha;
 		if (!vha->vp_idx) {
 			PRINT_INFO("sqatgt: Stopping host%ld.\n",
-				vha->host_no);
+				   vha->host_no);
 
+			sqa_tgt_request_stop(sqa_tgt);
 			qlt_stop_phase1(sqa_tgt->qla_tgt);
 			scst_unregister_target(sqa_tgt->scst_tgt);
 		}

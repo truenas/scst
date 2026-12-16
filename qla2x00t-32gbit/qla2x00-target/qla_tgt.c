@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  qla_target.c SCSI LLD infrastructure for Cavium 22xx/23xx/24xx/25xx
  *
@@ -50,11 +51,16 @@
 size_t qlt_add_vtarget(u64 port_name, u64 node_name, u64 parent_host)
 {
 	struct fc_vport *vport;
+	/*
+	 * This is the kernel SCSI host type name; SCST cannot rename the
+	 * external type.
+	 */
+	/* checkpatch-suppress-symbol CAMELCASE symbolName=Scsi_Host ; See the contract above. */
 	struct Scsi_Host *shost = NULL;
 	scsi_qla_host_t *vha = NULL, *npiv_vha;
 	struct qla_tgt *tgt;
 	struct fc_vport_identifiers vid;
-	uint8_t parent_wwn[WWN_SIZE];
+	u8 parent_wwn[WWN_SIZE];
 
 	memset(&vid, 0, sizeof(vid));
 
@@ -87,7 +93,7 @@ size_t qlt_add_vtarget(u64 port_name, u64 node_name, u64 parent_host)
 		return -EINVAL;
 	}
 
-	npiv_vha = (struct scsi_qla_host *) vport->dd_data;
+	npiv_vha = (struct scsi_qla_host *)vport->dd_data;
 	scsi_host_get(npiv_vha->host);
 
 	return 0;
@@ -98,7 +104,6 @@ size_t qlt_del_vtarget(u64 port_name)
 {
 	struct qla_tgt *tgt, *t;
 	scsi_qla_host_t *vha = NULL;
-	struct Scsi_Host *shost;
 	struct fc_host_attrs *fc_host;
 	struct fc_vport *vport;
 	unsigned long flags;
@@ -107,17 +112,19 @@ size_t qlt_del_vtarget(u64 port_name)
 	pr_info("%s: %llx", __func__, port_name);
 	mutex_lock(&qla_tgt_mutex);
 	list_for_each_entry_safe(tgt, t, &qla_tgt_glist, tgt_list_entry) {
+		struct Scsi_Host *shost;
+
 		vha = tgt->vha;
 		shost = vha->host;
 		fc_host = shost_to_fc_host(shost);
 		spin_lock_irqsave(shost->host_lock, flags);
 		/* We only allow support on Channel 0 !!! */
 		list_for_each_entry(vport, &fc_host->vports, peers) {
-			if ((vport->channel == 0) &&
-			    (vport->port_name == port_name)) {
+			if (vport->channel == 0 &&
+			    vport->port_name == port_name) {
 				match = 1;
 				dev_info(&vha->hw->pdev->dev,
-				    "%s: port_name %llx\n",
+					 "%s: port_name %llx\n",
 				    __func__, port_name);
 				break;
 			}
@@ -131,6 +138,10 @@ size_t qlt_del_vtarget(u64 port_name)
 	if (!match)
 		return -ENODEV;
 
+	/*
+	 * match exits both loops at the selected vport; !match returns before this use.
+	 */
+	/* coccinelle-suppress use_after_iter ; See the contract above. */
 	return fc_vport_terminate(vport);
 }
 EXPORT_SYMBOL(qlt_del_vtarget);

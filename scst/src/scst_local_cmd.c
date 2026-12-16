@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  scst_local_cmd.c
  *
@@ -32,7 +33,7 @@ enum scst_exec_res scst_report_luns_local(struct scst_cmd *cmd)
 	int buffer_size;
 	int i;
 	struct scst_tgt_dev *tgt_dev = NULL;
-	uint8_t *buffer;
+	u8 *buffer;
 	int offs, overflow = 0;
 
 	TRACE_ENTRY();
@@ -64,7 +65,7 @@ enum scst_exec_res scst_report_luns_local(struct scst_cmd *cmd)
 
 	rcu_read_lock();
 	for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-		struct list_head *head = &cmd->sess->sess_tgt_dev_list[i];
+		const struct list_head *head = &cmd->sess->sess_tgt_dev_list[i];
 
 		list_for_each_entry_rcu(tgt_dev, head,
 					sess_tgt_dev_list_entry) {
@@ -87,6 +88,10 @@ inc_dev_cnt:
 			list_for_each_entry(ua, &tgt_dev->UA_list, UA_list_entry) {
 				if (scst_analyze_sense(ua->UA_sense_buffer, ua->UA_valid_sense_len,
 						       SCST_SENSE_ALL_VALID,
+						       /*
+							* checkpatch-suppress LONG_LINE ; Keep the
+							* complete symbolic sense name.
+							*/
 						       SCST_LOAD_SENSE(scst_sense_reported_luns_data_changed))) {
 					TRACE_DBG("Freeing not needed REPORTED LUNS DATA CHANGED UA %p",
 						  ua);
@@ -127,7 +132,7 @@ enum scst_exec_res scst_request_sense_local(struct scst_cmd *cmd)
 {
 	enum scst_exec_res res = SCST_EXEC_COMPLETED;
 	struct scst_tgt_dev *tgt_dev = cmd->tgt_dev;
-	uint8_t *buffer;
+	u8 *buffer;
 	int buffer_size = 0, sl = 0;
 
 	TRACE_ENTRY();
@@ -148,7 +153,7 @@ enum scst_exec_res scst_request_sense_local(struct scst_cmd *cmd)
 	if (tgt_dev->tgt_dev_valid_sense_len == 0) {
 		if (test_bit(SCST_TGT_DEV_UA_PENDING, &cmd->tgt_dev->tgt_dev_flags)) {
 			int rc, size = sizeof(tgt_dev->tgt_dev_sense);
-			uint8_t *buf;
+			u8 *buf;
 
 			spin_unlock_bh(&tgt_dev->tgt_dev_lock);
 
@@ -249,12 +254,12 @@ out_unlock_put_not_completed:
 /* SPC-4 REPORT TARGET PORT GROUPS command */
 static enum scst_exec_res scst_report_tpgs(struct scst_cmd *cmd)
 {
-	struct scst_device *dev;
-	uint8_t *address;
+	const struct scst_device *dev;
+	u8 *address;
 	void *buf;
-	int32_t buf_len;
-	uint32_t data_length, length;
-	uint8_t data_format;
+	s32 buf_len;
+	u32 data_length, length;
+	u8 data_format;
 	int res;
 
 	TRACE_ENTRY();
@@ -275,7 +280,7 @@ static enum scst_exec_res scst_report_tpgs(struct scst_cmd *cmd)
 		goto out_put;
 	}
 
-	length = min_t(uint32_t, data_length, buf_len);
+	length = min_t(u32, data_length, buf_len);
 	memcpy(address, buf, length);
 	kfree(buf);
 	if (length < cmd->resp_data_len)
@@ -303,7 +308,7 @@ static enum scst_exec_res scst_exec_set_tpgs(struct scst_cmd *cmd)
 		PRINT_ERROR("SET TARGET PORT GROUPS: not explicit ALUA mode (dev %s)",
 			    dev->virt_name);
 		/* Invalid opcode, i.e. SA field */
-		scst_set_invalid_field_in_cdb(cmd, 1, 0 | SCST_INVAL_FIELD_BIT_OFFS_VALID);
+		scst_set_invalid_field_in_cdb(cmd, 1, SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		goto out;
 	}
 
@@ -324,8 +329,8 @@ static enum scst_exec_res scst_report_supported_tm_fns(struct scst_cmd *cmd)
 {
 	const enum scst_exec_res res = SCST_EXEC_COMPLETED;
 	int length, resp_len = 0;
-	uint8_t *address;
-	uint8_t buf[16];
+	u8 *address;
+	u8 buf[16];
 
 	TRACE_ENTRY();
 
@@ -342,6 +347,8 @@ static enum scst_exec_res scst_report_supported_tm_fns(struct scst_cmd *cmd)
 		resp_len = 4;
 	} else {
 		buf[3] = 0x0C;
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
+/* checkpatch-suppress IF_1 ; Retain the existing debug or alternative implementation. */
 #if 1
 		buf[4] = 1; /* TMFTMOV */
 		buf[6] = 0xA0; /* ATTS, CACATS */
@@ -373,8 +380,8 @@ static enum scst_exec_res scst_report_supported_opcodes(struct scst_cmd *cmd)
 {
 	const enum scst_exec_res res = SCST_EXEC_COMPLETED;
 	int length, buf_len, i, offs;
-	uint8_t *address;
-	uint8_t *buf;
+	u8 *address;
+	u8 *buf;
 	bool inline_buf;
 	bool rctd = cmd->cdb[2] >> 7;
 	int options = cmd->cdb[2] & 7;
@@ -415,7 +422,13 @@ static enum scst_exec_res scst_report_supported_opcodes(struct scst_cmd *cmd)
 					      req_opcode, cmd->dev->virt_name,
 					      cmd->sess->initiator_name);
 					scst_set_invalid_field_in_cdb(cmd, 2,
-								      SCST_INVAL_FIELD_BIT_OFFS_VALID | 0);
+								      /*
+								       * checkpatch-suppress
+								       * LONG_LINE ; Keep the sense-
+								       * field flag and bit
+								       * together.
+								       */
+								      SCST_INVAL_FIELD_BIT_OFFS_VALID);
 					goto out_compl;
 				}
 				buf_len = 4 + op->od_cdb_size;
@@ -442,7 +455,13 @@ static enum scst_exec_res scst_report_supported_opcodes(struct scst_cmd *cmd)
 					      req_opcode, cmd->dev->virt_name,
 					      cmd->sess->initiator_name);
 					scst_set_invalid_field_in_cdb(cmd, 2,
-								      SCST_INVAL_FIELD_BIT_OFFS_VALID | 0);
+								      /*
+								       * checkpatch-suppress
+								       * LONG_LINE ; Keep the sense-
+								       * field flag and bit
+								       * together.
+								       */
+								      SCST_INVAL_FIELD_BIT_OFFS_VALID);
 					goto out_compl;
 				}
 				if (req_sa != op->od_serv_action) {
@@ -465,7 +484,7 @@ static enum scst_exec_res scst_report_supported_opcodes(struct scst_cmd *cmd)
 	default:
 		PRINT_ERROR("REPORT SUPPORTED OPERATION CODES: REPORTING OPTIONS %x not supported (dev %s, initiator %s)",
 			    options, cmd->dev->virt_name, cmd->sess->initiator_name);
-		scst_set_invalid_field_in_cdb(cmd, 2, SCST_INVAL_FIELD_BIT_OFFS_VALID | 0);
+		scst_set_invalid_field_in_cdb(cmd, 2, SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		goto out_compl;
 	}
 
@@ -753,7 +772,7 @@ enum scst_exec_res scst_persistent_reserve_in_local(struct scst_cmd *cmd)
 	struct scst_tgt_dev *tgt_dev;
 	struct scst_session *session;
 	int action;
-	uint8_t *buffer;
+	u8 *buffer;
 	int buffer_size;
 
 	TRACE_ENTRY();
@@ -842,7 +861,7 @@ out_done:
 	return SCST_EXEC_COMPLETED;
 
 out_unsup_act:
-	scst_set_invalid_field_in_cdb(cmd, 1, SCST_INVAL_FIELD_BIT_OFFS_VALID | 0);
+	scst_set_invalid_field_in_cdb(cmd, 1, SCST_INVAL_FIELD_BIT_OFFS_VALID);
 	goto out_complete;
 }
 
@@ -854,7 +873,7 @@ enum scst_exec_res scst_persistent_reserve_out_local(struct scst_cmd *cmd)
 	struct scst_tgt_dev *tgt_dev;
 	struct scst_session *session;
 	int action;
-	uint8_t *buffer;
+	u8 *buffer;
 	int buffer_size;
 	struct scst_lksb pr_lksb;
 	bool aborted = false;
@@ -970,7 +989,7 @@ enum scst_exec_res scst_persistent_reserve_out_local(struct scst_cmd *cmd)
 		scst_pr_register_and_move(cmd, buffer, buffer_size);
 		break;
 	default:
-		scst_set_invalid_field_in_cdb(cmd, 1, SCST_INVAL_FIELD_BIT_OFFS_VALID | 0);
+		scst_set_invalid_field_in_cdb(cmd, 1, SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		goto out_unlock;
 	}
 

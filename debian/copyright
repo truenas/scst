@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: SCST
-Source: <https://sourceforge.net/p/scst/svn/HEAD/tree/trunk/>
+Source: <https://github.com/SCST-project/scst>
 
 Files: *
 Copyright: 2008-2017, Bart Van Assche <bvanassche@acm.org>
@@ -16,15 +16,15 @@ Files: Makefile
        qla2x00t/qla2x00-target/Makefile
        qla2x00t/qla2x00-target/qla2x00t.c
        qla2x00t/qla2x00-target/qla2x00t.h
-       scripts/blockdev-perftest
-       scripts/filter-trace-entry-exit
-       scripts/generate-kernel-patch
-       scripts/generate-patched-kernel
+       scripts/runtime/blockdev-perftest
+       scripts/kernel/filter-trace-entry-exit
+       scripts/kernel/generate-kernel-patch
+       scripts/kernel/generate-patched-kernel
        scripts/generate-scst-patch
-       scripts/list-double-blank-lines
-       scripts/monitor-memory-usage
-       scripts/run-regression-tests
-       scripts/specialize-patch
+       scripts/source/list-double-blank-lines
+       scripts/runtime/monitor-memory-usage
+       scripts/kernel/run-regression-tests
+       scripts/kernel/specialize-patch
        scst-dkms.spec.in
        scst.spec.in
        usr/Makefile
@@ -215,8 +215,10 @@ Files: scst/Makefile
        scst/src/dev_handlers/scst_processor.c
        scst/src/dev_handlers/scst_raid.c
        scst/src/dev_handlers/scst_tape.c
-       scst/src/dev_handlers/scst_user.c
-       scst/src/dev_handlers/scst_vdisk.c
+       scst/src/dev_handlers/scst_user_main.c
+       scst/src/dev_handlers/scst_user_priv.h
+       scst/src/dev_handlers/scst_vdisk_main.c
+       scst/src/dev_handlers/scst_vdisk_priv.h
        scst/src/scst_debug.c
        scst/src/scst_dlm.c
        scst/src/scst_dlm.h
@@ -253,9 +255,7 @@ Copyright: 2009-2011, Bart Van Assche <bvanassche@acm.org>
            2008, Mark Buechler <mark.buechler@gmail.com>
 License: GPL-2+
 
-Files: scstadmin/scstadmin.procfs/scst-0.8.22/lib/*
-       scstadmin/scstadmin.procfs/scstadmin
-       scstadmin/scstadmin.spec.in
+Files: scstadmin/scstadmin.spec.in
        scstadmin/scstadmin.sysfs/scst-1.0.0/lib/*
        scstadmin/scstadmin.sysfs/scstadmin
 Copyright: 2011-2015, Bart Van Assche <bvanassche@acm.org>

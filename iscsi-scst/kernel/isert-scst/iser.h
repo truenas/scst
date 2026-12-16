@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR Linux-OpenIB */
 /*
  * This file is part of iser target kernel module.
  *
@@ -171,6 +172,7 @@ struct isert_conn {
 	struct isert_wr		*post_recv_first;
 	struct isert_wr		*post_recv_curr;
 
+	/* Protects the receive WR chain and its pending count above. */
 	spinlock_t		post_recv_lock;
 
 	spinlock_t		tx_lock ____cacheline_aligned;
@@ -185,6 +187,7 @@ struct isert_conn {
 	struct isert_cq		*cq_desc;
 
 	enum isert_conn_state	state;
+	/* Serializes connection-state changes, disconnect and drain posting. */
 	struct mutex		state_mutex;
 
 	u32			responder_resources;
@@ -249,6 +252,7 @@ struct isert_device {
 };
 
 struct isert_global {
+	/* Protects portal-list membership and live portal accounting. */
 	spinlock_t		portal_lock;
 	/* protected by portal_lock */
 	struct list_head	portal_list;
@@ -274,7 +278,7 @@ void isert_wait_for_portal_release(void);
 
 void isert_dev_list_add(struct isert_device *isert_dev);
 void isert_dev_list_remove(struct isert_device *isert_dev);
-struct isert_device *isert_device_find(struct ib_device *ib_dev);
+struct isert_device *isert_device_find(const struct ib_device *ib_dev);
 
 void isert_conn_queue_work(struct work_struct *w);
 
@@ -282,10 +286,10 @@ extern struct kmem_cache *isert_cmnd_cache;
 extern struct kmem_cache *isert_conn_cache;
 
 /* iser portal */
-struct isert_portal *isert_portal_create(struct sockaddr *sa, size_t addr_len);
+struct isert_portal *isert_portal_create(const struct sockaddr *sa, size_t addr_len);
 void isert_portal_release(struct isert_portal *portal);
 void isert_portal_list_release_all(void);
-struct isert_portal *isert_portal_start(struct sockaddr *sa, size_t addr_len);
+struct isert_portal *isert_portal_start(const struct sockaddr *sa, size_t addr_len);
 
 /* iser connection */
 int isert_post_recv(struct isert_conn *isert_conn,
@@ -321,7 +325,7 @@ int isert_wr_init(struct isert_wr *wr,
 		  enum isert_wr_op wr_op,
 		  struct isert_buf *isert_buf,
 		  struct isert_conn *isert_conn,
-		  struct isert_cmnd *pdu,
+		  const struct isert_cmnd *pdu,
 		  struct ib_sge *sge,
 		  int sg_offset,
 		  int sg_cnt,
@@ -380,6 +384,6 @@ void isert_tx_pdu_init_iscsi(struct isert_cmnd *isert_pdu);
 
 /* global */
 void isert_global_cleanup(void);
-int isert_get_addr_size(struct sockaddr *sa, size_t *size);
+int isert_get_addr_size(const struct sockaddr *sa, size_t *addr_len);
 
 #endif

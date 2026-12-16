@@ -1,4 +1,11 @@
 /*
+ * The file has no complete file-specific license grant; do not infer one solely
+ * from adjacent sources. Defer SPDX conversion pending provenance/maintainer
+ * resolution; this exception covers only the missing tag in this exact existing
+ * source.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
+/*
  * Copyright (C) 2008 - 2010 Richard Sharpe
  * Copyright (C) 1992 Eric Youngdale
  * Copyright (C) 2008 - 2018 Vladislav Bolkhovitin <vst@vlnb.net>
@@ -48,10 +55,7 @@ static inline u32 blk_mq_unique_tag(struct request *rq)
 
 #ifndef INSIDE_KERNEL_TREE
 #if defined(CONFIG_HIGHMEM4G) || defined(CONFIG_HIGHMEM64G)
-#warning HIGHMEM kernel configurations are not supported by this module, \
-because nowadays it is not worth the effort. Consider changing \
-VMSPLIT option or use a 64-bit configuration instead. See SCST core \
-README file for details.
+#warning "HIGHMEM is unsupported; change VMSPLIT or use a 64-bit kernel. See SCST core README."
 #endif
 #endif
 
@@ -97,8 +101,8 @@ struct scst_local_tgt {
 	struct list_head tgts_list_entry;
 
 	/* SCSI version descriptors */
-	uint16_t scsi_transport_version;
-	uint16_t phys_transport_version;
+	u16 scsi_transport_version;
+	u16 phys_transport_version;
 };
 
 struct scst_local_sess {
@@ -112,11 +116,13 @@ struct scst_local_sess {
 
 	int number;
 
+	/* Protects transport_id replacement and access to its length/data. */
 	struct mutex tr_id_mutex;
-	uint8_t *transport_id;
+	u8 *transport_id;
 	int transport_id_len;
 
 	struct work_struct aen_work;
+	/* Protects the pending AEN work list. */
 	spinlock_t aen_lock;
 	struct list_head aen_work_list; /* protected by aen_lock */
 
@@ -151,12 +157,12 @@ MODULE_LICENSE("GPL");
 MODULE_VERSION(SCST_LOCAL_VERSION);
 MODULE_IMPORT_NS(SCST_NAMESPACE);
 
-static int scst_local_get_sas_transport_id(struct scst_local_sess *sess, uint8_t **transport_id,
+static int scst_local_get_sas_transport_id(const struct scst_local_sess *sess, u8 **transport_id,
 					   int *len)
 {
 	int res = 0;
 	int tr_id_size = 0;
-	uint8_t *tr_id = NULL;
+	u8 *tr_id = NULL;
 
 	TRACE_ENTRY();
 
@@ -170,7 +176,7 @@ static int scst_local_get_sas_transport_id(struct scst_local_sess *sess, uint8_t
 		goto out;
 	}
 
-	tr_id[0] = 0x00 | SCSI_TRANSPORTID_PROTOCOLID_SAS;
+	tr_id[0] = SCSI_TRANSPORTID_PROTOCOLID_SAS;
 
 	/*
 	 * Assemble a valid SAS address = 0x5OOUUIIR12345678 ... Does SCST
@@ -199,10 +205,16 @@ out:
 	return res;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by
+ * its interface.
+ */
+/* cppcheck-suppress-begin constParameterCallback symbolName=scst_sess */
 static int scst_local_get_initiator_port_transport_id(struct scst_tgt *tgt,
 						      struct scst_session *scst_sess,
-						      uint8_t **transport_id)
+						      u8 **transport_id)
 {
+	/* cppcheck-suppress-end constParameterCallback symbolName=scst_sess */
 	int res = 0;
 	struct scst_local_sess *sess;
 
@@ -293,7 +305,7 @@ static const struct attribute *scst_local_tgtt_attrs[] = {
 static ssize_t scst_local_scsi_transport_version_show(struct kobject *kobj,
 						      struct kobj_attribute *attr, char *buf)
 {
-	struct scst_tgt *scst_tgt;
+	const struct scst_tgt *scst_tgt;
 	struct scst_local_tgt *tgt;
 	ssize_t res = -ENOENT;
 
@@ -324,7 +336,7 @@ static ssize_t scst_local_scsi_transport_version_store(struct kobject *kobj,
 						       const char *buffer, size_t size)
 {
 	ssize_t res = -ENOENT;
-	struct scst_tgt *scst_tgt;
+	const struct scst_tgt *scst_tgt;
 	struct scst_local_tgt *tgt;
 	unsigned long val;
 
@@ -362,7 +374,7 @@ static struct kobj_attribute scst_local_scsi_transport_version_attr =
 static ssize_t scst_local_phys_transport_version_show(struct kobject *kobj,
 						      struct kobj_attribute *attr, char *buf)
 {
-	struct scst_tgt *scst_tgt;
+	const struct scst_tgt *scst_tgt;
 	struct scst_local_tgt *tgt;
 	ssize_t res = -ENOENT;
 
@@ -392,7 +404,7 @@ static ssize_t scst_local_phys_transport_version_store(struct kobject *kobj,
 						       const char *buffer, size_t size)
 {
 	ssize_t res = -ENOENT;
-	struct scst_tgt *scst_tgt;
+	const struct scst_tgt *scst_tgt;
 	struct scst_local_tgt *tgt;
 	unsigned long val;
 
@@ -439,7 +451,7 @@ static const struct attribute *scst_local_tgt_attrs[] = {
 
 static ssize_t host_no_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	struct scst_session *scst_sess = container_of(kobj, struct scst_session, sess_kobj);
+	const struct scst_session *scst_sess = container_of(kobj, struct scst_session, sess_kobj);
 	struct scst_local_sess *sess = scst_sess_get_tgt_priv(scst_sess);
 	struct Scsi_Host *host;
 
@@ -455,9 +467,9 @@ static struct kobj_attribute scst_local_host_no_attr = __ATTR_RO(host_no);
 static ssize_t scst_local_transport_id_show(struct kobject *kobj, struct kobj_attribute *attr,
 					    char *buf)
 {
-	struct scst_session *scst_sess;
+	const struct scst_session *scst_sess;
 	struct scst_local_sess *sess;
-	uint8_t *tr_id;
+	u8 *tr_id;
 	int tr_id_len, i;
 	ssize_t res;
 
@@ -495,7 +507,7 @@ static ssize_t scst_local_transport_id_store(struct kobject *kobj, struct kobj_a
 					     const char *buffer, size_t size)
 {
 	ssize_t res;
-	struct scst_session *scst_sess;
+	const struct scst_session *scst_sess;
 	struct scst_local_sess *sess;
 
 	if (down_read_trylock(&scst_local_exit_rwsem) == 0)
@@ -790,7 +802,7 @@ static int scst_local_target_reset(struct scsi_cmnd *scmd)
 	return ret;
 }
 
-static void scst_local_copy_sense(struct scsi_cmnd *cmnd, struct scst_cmd *scst_cmnd)
+static void scst_local_copy_sense(struct scsi_cmnd *cmnd, const struct scst_cmd *scst_cmnd)
 {
 	int scst_cmnd_sense_len = scst_cmd_get_sense_buffer_len(scst_cmnd);
 
@@ -913,8 +925,7 @@ static enum scsi_qc_status scst_local_queuecommand(struct Scsi_Host *host, struc
 	if (scsi_bidi_cmnd(scmd)) {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 1, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(8, 3))
-		/* Some of these symbols are only defined after 2.6.24 */
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(8, 3))
 		dir = SCST_DATA_BIDI;
 		scst_cmd_set_expected(scst_cmd, dir, scsi_bufflen(scmd));
 		scst_cmd_set_expected_out_transfer_len(scst_cmd, scsi_in(scmd)->length);
@@ -1037,7 +1048,7 @@ out:
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 6))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 6))
 static int scst_local_slave_alloc(struct scsi_device *sdev)
 {
 	struct request_queue *q = sdev->request_queue;
@@ -1045,9 +1056,7 @@ static int scst_local_slave_alloc(struct scsi_device *sdev)
 #ifdef QUEUE_FLAG_BIDI
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 17, 0) &&	\
 	!defined(CONFIG_SUSE_KERNEL)
-#if !defined(RHEL_MAJOR) || RHEL_MAJOR -0 >= 6
 	queue_flag_set_unlocked(QUEUE_FLAG_BIDI, q);
-#endif
 #elif LINUX_VERSION_CODE < KERNEL_VERSION(5, 1, 0)
 	blk_queue_flag_set(QUEUE_FLAG_BIDI, q);
 #endif
@@ -1066,7 +1075,7 @@ static int scst_local_slave_alloc(struct scsi_device *sdev)
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 14, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(10, 1))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(10, 1))
 static int scst_local_slave_configure(struct scsi_device *sdev)
 #else
 static int scst_local_sdev_configure(struct scsi_device *sdev, struct queue_limits *lim)
@@ -1205,6 +1214,8 @@ out:
 	return res;
 }
 
+/* scst_tgt_template.release requires a mutable target callback. */
+/* cppcheck-suppress constParameterCallback symbolName=tgt */
 static int scst_local_targ_release(struct scst_tgt *tgt)
 {
 	TRACE_ENTRY();
@@ -1247,6 +1258,11 @@ static void scst_local_close_session_impl(struct scst_local_sess *sess,
  * invoking scst_add() from class_interface_register() and since scst_add()
  * also may lock an SCST mutex.
  */
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_sess */
 static int scst_local_close_session(struct scst_session *scst_sess)
 {
 	struct scst_local_sess *sess = scst_sess_get_tgt_priv(scst_sess);
@@ -1311,22 +1327,32 @@ static int scst_local_targ_xmit_response(struct scst_cmd *scst_cmd)
 	return SCST_TGT_RES_SUCCESS;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=mgmt_cmd */
 static void scst_local_targ_task_mgmt_done(struct scst_mgmt_cmd *mgmt_cmd)
 {
-	struct completion *compl;
+	struct completion *completion;
 
 	TRACE_ENTRY();
 
-	compl = scst_mgmt_cmd_get_tgt_priv(mgmt_cmd);
-	if (compl)
-		complete(compl);
+	completion = scst_mgmt_cmd_get_tgt_priv(mgmt_cmd);
+	if (completion)
+		complete(completion);
 
 	TRACE_EXIT();
 }
 
-static uint16_t scst_local_get_scsi_transport_version(struct scst_tgt *scst_tgt)
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_tgt */
+static u16 scst_local_get_scsi_transport_version(struct scst_tgt *scst_tgt)
 {
-	struct scst_local_tgt *tgt = scst_tgt_get_tgt_priv(scst_tgt);
+	const struct scst_local_tgt *tgt = scst_tgt_get_tgt_priv(scst_tgt);
 
 	/*
 	 * It's OK to not check tgt != NULL here, because new sessions
@@ -1339,9 +1365,14 @@ static uint16_t scst_local_get_scsi_transport_version(struct scst_tgt *scst_tgt)
 		return tgt->scsi_transport_version;
 }
 
-static uint16_t scst_local_get_phys_transport_version(struct scst_tgt *scst_tgt)
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_tgt */
+static u16 scst_local_get_phys_transport_version(struct scst_tgt *scst_tgt)
 {
-	struct scst_local_tgt *tgt = scst_tgt_get_tgt_priv(scst_tgt);
+	const struct scst_local_tgt *tgt = scst_tgt_get_tgt_priv(scst_tgt);
 
 	/*
 	 * It's OK to not check tgt != NULL here, because new sessions
@@ -1386,14 +1417,14 @@ static const struct scsi_host_template scst_lcl_ini_driver_template = {
 	.change_queue_depth		= scst_local_change_queue_depth,
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 6))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 6))
 	.slave_alloc			= scst_local_slave_alloc,
 #else
 	.dma_alignment			= (4096 - 1),
 #endif
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 14, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(10, 1))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(10, 1))
 	.slave_configure		= scst_local_slave_configure,
 #else
 	.sdev_configure			= scst_local_sdev_configure,
@@ -1459,12 +1490,6 @@ static int scst_local_driver_probe(struct device *dev)
 	hpnt->max_id = 1;        /* Don't want more than one id */
 	hpnt->max_lun = SCST_MAX_LUN + 1;
 
-	/*
-	 * Because of a change in the size of this field at 2.6.26
-	 * we use this check ... it allows us to work on earlier
-	 * kernels. If we don't,  max_cmd_size gets set to 4 (and we get
-	 * a compiler warning) so a scan never occurs.
-	 */
 	hpnt->max_cmd_len = 260;
 
 	ret = scsi_add_host(hpnt, &sess->dev);
@@ -1485,7 +1510,7 @@ out:
  */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 2))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 2))
 #define DRIVER_REMOVE_RET int
 #else
 #define DRIVER_REMOVE_RET void
@@ -1511,9 +1536,13 @@ static DRIVER_REMOVE_RET scst_local_driver_remove(struct device *dev)
 	return (DRIVER_REMOVE_RET)0;
 }
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0) &&		\
+	(!defined(RHEL_RELEASE_CODE) ||				\
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 8))
 static int scst_local_bus_match(struct device *dev, struct device_driver *drv)
 #else
+/* bus_type.match requires a mutable device argument. */
+/* cppcheck-suppress constParameterCallback symbolName=dev */
 static int scst_local_bus_match(struct device *dev, const struct device_driver *drv)
 #endif
 {
@@ -1523,6 +1552,7 @@ static int scst_local_bus_match(struct device *dev, const struct device_driver *
 	return 1;
 }
 
+/* checkpatch-suppress CONST_STRUCT ; Older kernels require mutable registration objects. */
 static struct bus_type scst_local_lld_bus = {
 	.name   = "scst_local_bus",
 	.match  = scst_local_bus_match,
@@ -1537,9 +1567,14 @@ static struct device_driver scst_local_driver = {
 
 static struct device *scst_local_root;
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_sess */
 static void scst_local_free_sess(struct scst_session *scst_sess)
 {
-	struct scst_local_sess *sess = scst_sess_get_tgt_priv(scst_sess);
+	const struct scst_local_sess *sess = scst_sess_get_tgt_priv(scst_sess);
 
 	kfree(sess);
 }
@@ -1561,9 +1596,6 @@ static void scst_local_release_adapter(struct device *dev)
 	 * To prevent a race between us and AEN handling we must flush the
 	 * workqueue before we clean up the AEN list (calling scst_process_aens
 	 * with cleanup_only set to true) and then unregister the session.
-	 *
-	 * For kernels after 2.6.22 it is sufficient to cancel any outstanding
-	 * work.
 	 */
 
 	cancel_work_sync(&sess->aen_work);
@@ -1756,14 +1788,14 @@ static int __init scst_local_init(void)
 
 #ifndef INSIDE_KERNEL_TREE
 #if defined(CONFIG_HIGHMEM4G) || defined(CONFIG_HIGHMEM64G)
-	PRINT_ERROR("HIGHMEM kernel configurations are not supported. "
-		    "Consider changing VMSPLIT option or use a 64-bit configuration instead. "
-		    "See SCST core README file for details.");
+	PRINT_ERROR("HIGHMEM kernel configurations are not supported. Consider changing VMSPLIT option or use a 64-bit configuration instead. See SCST core README file for details.");
 	ret = -EINVAL;
 	goto out;
 #endif
 #endif
 
+	/* HIGHMEM configurations deliberately exit above; other configurations continue here. */
+	/* cppcheck-suppress unreachableCode */
 	scst_local_root = root_device_register(SCST_LOCAL_NAME);
 	if (IS_ERR(scst_local_root)) {
 		ret = PTR_ERR(scst_local_root);

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  Copyright (C) 2002 - 2003 Ardis Technologies <roman@ardistech.com>
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
@@ -28,6 +29,7 @@
 #include <netdb.h>
 #include <ifaddrs.h>
 #include <unistd.h>
+#include <time.h>
 
 #include "iscsid.h"
 
@@ -36,12 +38,12 @@ struct __qelem targets_list = LIST_HEAD_INIT(targets_list);
 int send_targets_link_local = DEFAULT_SEND_TARGETS_LINK_LOCAL;
 
 const char *iscsi_make_full_initiator_name(int per_portal_acl,
-	const char *initiator_name, const char *target_portal,
+					   const char *initiator_name, const char *target_portal,
 	char *buf, int size)
 {
 	if (per_portal_acl)
 		snprintf(buf, size, "%s#%s", initiator_name,
-			target_portal);
+			 target_portal);
 	else
 		snprintf(buf, size, "%s", initiator_name);
 
@@ -66,7 +68,7 @@ static int __wildcmp(const char *wild, const char *string, int recursion_level)
 	const char *cp = NULL, *mp = NULL;
 
 	while ((*string) && (*wild != '*')) {
-		if ((*wild == '!') && (recursion_level == 0))
+		if ((*wild == '!') && recursion_level == 0)
 			return !__wildcmp(++wild, string, ++recursion_level);
 
 		if ((tolower(*wild) != tolower(*string)) && (*wild != '?'))
@@ -77,7 +79,7 @@ static int __wildcmp(const char *wild, const char *string, int recursion_level)
 	}
 
 	while (*string) {
-		if ((*wild == '!') && (recursion_level == 0))
+		if ((*wild == '!') && recursion_level == 0)
 			return !__wildcmp(++wild, string, ++recursion_level);
 
 		if (*wild == '*') {
@@ -85,7 +87,7 @@ static int __wildcmp(const char *wild, const char *string, int recursion_level)
 				return 1;
 
 			mp = wild;
-			cp = string+1;
+			cp = string + 1;
 		} else if ((tolower(*wild) == tolower(*string)) || (*wild == '?')) {
 			wild++;
 			string++;
@@ -139,7 +141,7 @@ static int wildcmp(const char *wild, const char *string)
  *   the positive patterns must match and none of the negative.
  */
 int target_portal_allowed(struct target *target,
-	const char *target_portal, const char *initiator_name)
+			  const char *target_portal, const char *initiator_name)
 {
 	int res;
 	char full_initiator_name[ISCSI_FULL_NAME_LEN];
@@ -163,10 +165,10 @@ int target_portal_allowed(struct target *target,
 			goto out;
 	}
 
-	res = kernel_initiator_allowed(target->tid,
-		iscsi_make_full_initiator_name(target->per_portal_acl,
-			initiator_name, target_portal,
-			full_initiator_name, sizeof(full_initiator_name)));
+	initiator_name = iscsi_make_full_initiator_name(target->per_portal_acl, initiator_name,
+							target_portal, full_initiator_name,
+							sizeof(full_initiator_name));
+	res = kernel_initiator_allowed(target->tid, initiator_name);
 	if (res < 0)
 		res = 0; /* false */
 
@@ -174,7 +176,7 @@ out:
 	return res;
 }
 
-static int is_addr_loopback(char *addr)
+static int is_addr_loopback(const char *addr)
 {
 	struct in_addr ia;
 	struct in6_addr ia6;
@@ -188,7 +190,7 @@ static int is_addr_loopback(char *addr)
 	return 0;
 }
 
-static int is_addr_unspecified(char *addr)
+static int is_addr_unspecified(const char *addr)
 {
 	struct in_addr ia;
 	struct in6_addr ia6;
@@ -202,7 +204,7 @@ static int is_addr_unspecified(char *addr)
 	return 0;
 }
 
-static void target_print_addr(struct connection *conn, char *addr, int family)
+static void target_print_addr(struct connection *conn, const char *addr, int family)
 {
 	char taddr[NI_MAXHOST + NI_MAXSERV + 5];
 
@@ -211,14 +213,14 @@ static void target_print_addr(struct connection *conn, char *addr, int family)
 		return;
 
 	snprintf(taddr, sizeof(taddr),
-		(family == AF_INET) ? "%s:%d,1" : "[%s]:%d,1",
+		 (family == AF_INET) ? "%s:%d,1" : "[%s]:%d,1",
 							addr, server_port);
 
 	text_key_add(conn, "TargetAddress", taddr);
 }
 
 static void target_list_build_ifaddrs(struct connection *conn,
-	struct target *target, char *exclude_addr, int family)
+				      struct target *target, const char *exclude_addr, int family)
 {
 	struct ifaddrs *ifaddr, *ifa;
 	char if_addr[NI_MAXHOST];
@@ -232,7 +234,7 @@ static void target_list_build_ifaddrs(struct connection *conn,
 		int sa_family = ifa->ifa_addr->sa_family;
 
 		if (sa_family == family) {
-			if (getnameinfo(ifa->ifa_addr, (family == AF_INET) ?
+			if (getnameinfo(ifa->ifa_addr, family == AF_INET ?
 						sizeof(struct sockaddr_in) :
 						sizeof(struct sockaddr_in6),
 					if_addr, sizeof(if_addr),
@@ -247,10 +249,9 @@ static void target_list_build_ifaddrs(struct connection *conn,
 	}
 
 	freeifaddrs(ifaddr);
-	return;
 }
 
-void target_list_build(struct connection *conn, char *target_name)
+void target_list_build(struct connection *conn, const char *target_name)
 {
 	struct target *target;
 	struct sockaddr_storage ss1, ss2;
@@ -258,7 +259,7 @@ void target_list_build(struct connection *conn, char *target_name)
 	char portal[NI_MAXHOST];
 	int family, i;
 
-	if (conn->getsockname(conn->fd, (struct sockaddr *) &ss1, &slen)) {
+	if (conn->getsockname(conn->fd, (struct sockaddr *)&ss1, &slen)) {
 		log_error("getsockname failed: %m");
 		return;
 	}
@@ -282,27 +283,32 @@ void target_list_build(struct connection *conn, char *target_name)
 			slen = sizeof(struct sockaddr_storage);
 
 			if (getsockname(poll_array[i].fd,
-					(struct sockaddr *) &ss2, &slen))
+					(struct sockaddr *)&ss2, &slen))
 				continue;
 
-			if (getnameinfo((struct sockaddr *) &ss2, slen, portal,
+			if (getnameinfo((struct sockaddr *)&ss2, slen, portal,
 					sizeof(portal), NULL, 0, NI_NUMERICHOST))
 				continue;
 
+			/*
+			 * Successful getsockname and getnameinfo precede the family comparison
+			 * on this listening socket.
+			 * clang-suppress core.UndefinedBinaryOperatorResult: The left operand of
+			 * '!=' is a garbage value
+			 */
 			if (ss2.ss_family != family)
 				continue;
 
 			if (is_addr_unspecified(portal))
 				target_list_build_ifaddrs(conn, target,
-					conn->target_portal, family);
+							  conn->target_portal, family);
 			else if (strcmp(conn->target_portal, portal) &&
 				 !is_addr_loopback(portal) &&
 				 target_portal_allowed(target, portal,
 						       conn->initiator))
-					target_print_addr(conn, portal, family);
+				target_print_addr(conn, portal, family);
 		}
 	}
-	return;
 }
 
 u32 target_find_id_by_name(const char *name)
@@ -376,7 +382,7 @@ int target_del(u32 tid, u32 cookie)
 
 		/* We have not yet received session(s) removal event(s), so keep waiting */
 		log_debug(1, "Target %d has sessions, keep waiting", tid);
-		usleep(50000);
+		nanosleep(&(const struct timespec){ .tv_nsec = 50000000 }, NULL);
 	}
 
 	/*
@@ -402,7 +408,6 @@ void target_free(struct target *target)
 	iscsi_attrs_free(&target->allowed_portals);
 
 	free(target);
-	return;
 }
 
 int target_create(const char *name, struct target **out_target)
@@ -410,19 +415,19 @@ int target_create(const char *name, struct target **out_target)
 	int res = 0;
 	struct target *target;
 
-	if (name == NULL) {
+	if (!name) {
 		res = EINVAL;
 		goto out;
 	}
 
 	target = malloc(sizeof(*target));
-	if (target == NULL) {
+	if (!target) {
 		res = -ENOMEM;
 		goto out;
 	}
 
 	memset(target, 0, sizeof(*target));
-	strlcpy(target->name, name, sizeof(target->name));
+	iscsi_strscpy(target->name, name, sizeof(target->name));
 
 	params_set_defaults(target->target_params, target_keys);
 	params_set_defaults(target->session_params, session_keys);
@@ -456,12 +461,11 @@ int target_add(struct target *target, u32 *tid, u32 cookie)
 
 	list_add_tail(&target->tlist, &targets_list);
 
-
 out:
 	return err;
 }
 
-bool target_redirected(struct target *target, struct connection *conn)
+bool target_redirected(const struct target *target, struct connection *conn)
 {
 	bool res = false, rc;
 	union {
@@ -490,16 +494,23 @@ bool target_redirected(struct target *target, struct connection *conn)
 		goto out;
 	}
 
-	if ((p = strrchr(tmp, '%')))
+	p = strrchr(tmp, '%');
+	if (p)
 		*p = '\0';
 
+	/*
+	 * getsockname filled the Internet socket address and getnameinfo succeeded before the
+	 * redirect address is formatted.
+	 * clang-suppress core.UndefinedBinaryOperatorResult: The left operand of '==' is a
+	 * garbage value
+	 */
 	if (sa.sa.sa_family == AF_INET6)
 		snprintf(addr, sizeof(addr), "[%s]", tmp);
 	else
 		snprintf(addr, sizeof(addr), "%s", tmp);
 
 	snprintf(redirect, sizeof(redirect), "%s:%d", target->redirect.addr,
-		target->redirect.port);
+		 target->redirect.port);
 
 	if (strcmp(target->redirect.addr, addr)) {
 		text_key_add(conn, "TargetAddress", redirect);

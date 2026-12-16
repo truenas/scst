@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  Copyright (C) 2002 - 2003 Ardis Technologies <roman@ardistech.com>
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
@@ -29,7 +30,7 @@
 #undef DEFAULT_SYMBOL_NAMESPACE
 #define DEFAULT_SYMBOL_NAMESPACE	SCST_NAMESPACE
 
-#if defined(CONFIG_LOCKDEP) && !defined(CONFIG_SCST_PROC)
+#ifdef CONFIG_LOCKDEP
 static struct lock_class_key scst_conn_key;
 static struct lockdep_map scst_conn_dep_map =
 	STATIC_LOCKDEP_MAP_INIT("iscsi_conn_kref", &scst_conn_key);
@@ -87,6 +88,7 @@ static void iscsi_conn_release(struct kobject *kobj)
 	TRACE_EXIT();
 }
 
+/* checkpatch-suppress CONST_STRUCT ; Older kernels require mutable registration objects. */
 struct kobj_type iscsi_conn_ktype = {
 	.release = iscsi_conn_release,
 };
@@ -364,7 +366,7 @@ void iscsi_make_conn_rd_active(struct iscsi_conn *conn)
 	if (conn->rd_state == ISCSI_CONN_RD_STATE_IDLE) {
 		list_add_tail(&conn->rd_list_entry, &p->rd_list);
 		conn->rd_state = ISCSI_CONN_RD_STATE_IN_LIST;
-		wake_up(&p->rd_waitQ);
+		wake_up(&p->rd_waitq);
 	}
 
 	spin_unlock_bh(&p->rd_lock);
@@ -393,7 +395,7 @@ void iscsi_make_conn_wr_active(struct iscsi_conn *conn)
 	if (conn->wr_state == ISCSI_CONN_WR_STATE_IDLE) {
 		list_add_tail(&conn->wr_list_entry, &p->wr_list);
 		conn->wr_state = ISCSI_CONN_WR_STATE_IN_LIST;
-		wake_up(&p->wr_waitQ);
+		wake_up(&p->wr_waitq);
 	}
 
 	spin_unlock_bh(&p->wr_lock);
@@ -487,7 +489,7 @@ void __iscsi_write_space_ready(struct iscsi_conn *conn)
 		TRACE_DBG("wr space ready (conn %p)", conn);
 		list_add_tail(&conn->wr_list_entry, &p->wr_list);
 		conn->wr_state = ISCSI_CONN_WR_STATE_IN_LIST;
-		wake_up(&p->wr_waitQ);
+		wake_up(&p->wr_waitq);
 	}
 	spin_unlock_bh(&p->wr_lock);
 
@@ -628,6 +630,12 @@ again:
 		 * This should not happen, because DATA OUT commands can't get
 		 * into write_timeout_list.
 		 */
+		/*
+		 * Use the established SCST assertion macro spelling from
+		 * scst_debug.h; this naming exception does not waive AVOID_BUG
+		 * or assess whether the assertion should recover.
+		 */
+		/* checkpatch-suppress-symbol CAMELCASE symbolName=sBUG_ON ; Public ABI. */
 		sBUG_ON(cmnd->cmd_req);
 
 		if (test_bit(ISCSI_CMD_ABORTED, &cmnd->prelim_compl_flags)) {
@@ -754,6 +762,7 @@ static int conn_setup_sock(struct iscsi_conn *conn)
 	}
 #endif
 
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 	conn->sock->sk->sk_allocation = GFP_NOIO;
 #endif
@@ -827,7 +836,7 @@ void conn_free(struct iscsi_conn *conn)
 }
 
 int iscsi_init_conn(struct iscsi_session *session,
-		    struct iscsi_kern_conn_info *info,
+		    const struct iscsi_kern_conn_info *info,
 		    struct iscsi_conn *conn)
 {
 	int res;
@@ -855,7 +864,7 @@ int iscsi_init_conn(struct iscsi_session *session,
 	INIT_LIST_HEAD(&conn->write_list);
 	INIT_LIST_HEAD(&conn->write_timeout_list);
 	timer_setup(&conn->rsp_timer, conn_rsp_timer_fn, 0);
-	init_waitqueue_head(&conn->read_state_waitQ);
+	init_waitqueue_head(&conn->read_state_waitq);
 	init_completion(&conn->ready_to_free);
 	INIT_LIST_HEAD(&conn->reinst_pending_cmd_list);
 	INIT_LIST_HEAD(&conn->nop_req_list);
@@ -916,6 +925,8 @@ int iscsi_conn_alloc(struct iscsi_session *session, struct iscsi_kern_conn_info 
 	conn->file = fget(info->fd);
 
 	res = conn_setup_sock(conn);
+	/* Socket setup can fail with -EINVAL on supported kernels before 6.5. */
+	/* cppcheck-suppress knownConditionTrueFalse */
 	if (res != 0)
 		goto out_fput;
 
@@ -1011,7 +1022,7 @@ int __del_conn(struct iscsi_session *session, struct iscsi_kern_conn_info *info)
 
 #ifdef CONFIG_SCST_EXTRACHECKS
 
-void iscsi_extracheck_is_rd_thread(struct iscsi_conn *conn)
+void iscsi_extracheck_is_rd_thread(const struct iscsi_conn *conn)
 {
 	if (unlikely(current != conn->rd_task)) {
 		pr_emerg("conn %p rd_task != current %p (pid %d)\n",
@@ -1026,7 +1037,7 @@ void iscsi_extracheck_is_rd_thread(struct iscsi_conn *conn)
 	}
 }
 
-void iscsi_extracheck_is_wr_thread(struct iscsi_conn *conn)
+void iscsi_extracheck_is_wr_thread(const struct iscsi_conn *conn)
 {
 	if (unlikely(current != conn->wr_task)) {
 		pr_emerg("conn %p wr_task != current %p (pid %d)\n",

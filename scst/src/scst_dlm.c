@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2013 - 2014 Fusion-io, Inc. All rights reserved.
  * Copyright (C) 2014 - 2018 Western Digital Corporation.
@@ -29,6 +30,7 @@
 #include "scst_priv.h"
 #include "scst_pres.h"
 #include "scst_dlm.h"
+#include "scst_dlm_test.h"
 
 #if (defined(CONFIG_DLM) || defined(CONFIG_DLM_MODULE)) && \
 	!defined(CONFIG_SCST_NO_DLM)
@@ -66,7 +68,7 @@ static void scst_dlm_pr_reg_send_rem_ua(struct scst_device *dev,
 static void scst_dlm_rm_rem_ua_ls(dlm_lockspace_t *ls, struct scst_dlm_rem_ua *ua);
 static struct scst_dlm_rem_ua *scst_dlm_pr_reg_recv_rem_ua(struct scst_device *dev,
 							   dlm_lockspace_t *ls,
-							   struct scst_dev_registrant *reg,
+							   const struct scst_dev_registrant *reg,
 							   int index);
 static void scst_dlm_remove_lock(dlm_lockspace_t *ls, struct scst_lksb *lksb,
 				 const char *name);
@@ -83,7 +85,7 @@ static void scst_dlm_ast(void *astarg)
 {
 	struct scst_lksb *scst_lksb = astarg;
 
-	complete(&scst_lksb->compl);
+	complete(&scst_lksb->completion);
 }
 
 /*
@@ -95,11 +97,11 @@ static int scst_dlm_cancel(dlm_lockspace_t *ls, struct scst_lksb *lksb,
 	int res;
 
 	res = dlm_unlock(ls, lksb->lksb.sb_lkid,
-			      DLM_LKF_CANCEL | (flags & DLM_LKF_VALBLK),
+			 DLM_LKF_CANCEL | (flags & DLM_LKF_VALBLK),
 			      &lksb->lksb, lksb);
 	if (res < 0)
 		goto out;
-	res = wait_for_completion_timeout(&lksb->compl, 10 * HZ);
+	res = wait_for_completion_timeout(&lksb->completion, 10 * HZ);
 
 out:
 	return res;
@@ -120,13 +122,13 @@ static int scst_dlm_lock_wait(dlm_lockspace_t *ls, int mode,
 {
 	int res;
 
-	init_completion(&lksb->compl);
+	init_completion(&lksb->completion);
 	res = dlm_lock(ls, mode, &lksb->lksb, flags,
-			    (void *)name, name ? strlen(name) : 0, 0,
+		       (void *)name, name ? strlen(name) : 0, 0,
 			    scst_dlm_ast, lksb, bast);
 	if (res < 0)
 		goto out;
-	res = wait_for_completion_timeout(&lksb->compl, 60 * HZ);
+	res = wait_for_completion_timeout(&lksb->completion, 60 * HZ);
 	if (res > 0)
 		res = lksb->lksb.sb_status;
 	else if (res == 0)
@@ -168,7 +170,7 @@ static void scst_dlm_force_unlock_and_drain(dlm_lockspace_t *ls,
 	u32 lkid = lksb->lksb.sb_lkid;
 	int res;
 
-	init_completion(&lksb->compl);
+	init_completion(&lksb->completion);
 	res = dlm_unlock(ls, lkid, DLM_LKF_FORCEUNLOCK, &lksb->lksb, lksb);
 	if (res < 0) {
 		PRINT_ERROR("dlm_unlock(FORCEUNLOCK, lkid=%08x, name=%s) submission failed: %d",
@@ -177,7 +179,7 @@ static void scst_dlm_force_unlock_and_drain(dlm_lockspace_t *ls,
 	}
 
 	while (true) {
-		long wait = wait_for_completion_timeout(&lksb->compl, 60 * HZ);
+		long wait = wait_for_completion_timeout(&lksb->completion, 60 * HZ);
 
 		if (wait > 0) {
 			int status = lksb->lksb.sb_status;
@@ -198,10 +200,10 @@ static void scst_dlm_force_unlock_and_drain(dlm_lockspace_t *ls,
 }
 
 /* Number of persistent reservation registrants. */
-static uint32_t scst_pr_num_regs(struct scst_device *dev)
+static u32 scst_pr_num_regs(struct scst_device *dev)
 {
 	struct scst_dev_registrant *reg;
-	uint32_t num_regs = 0;
+	u32 num_regs = 0;
 
 	lockdep_assert_pr_read_lock_held(dev);
 
@@ -269,18 +271,15 @@ static bool scst_copy_res_from_dlm(struct scst_device *dev, struct pr_lvb *lvb)
 	pr_dlm->reserved_by_nodeid = be32_to_cpu(lvb->reserved_by_nodeid);
 	if (dev->reserved_by &&
 	    pr_dlm->reserved_by_nodeid != pr_dlm->local_nodeid) {
-		PRINT_WARNING("%s: dropping SPC-2 reservation for %s (due to"
-			      " split-brain ?) because node %d holds a"
-			      " reservation", dev->virt_name,
+		PRINT_WARNING("%s: dropping SPC-2 reservation for %s (due to split-brain ?) because node %d holds a reservation",
+			      dev->virt_name,
 			      dev->reserved_by->initiator_name,
 			      pr_dlm->reserved_by_nodeid);
 		swap(dev->reserved_by, dropped_res);
 	}
 	if (!dev->reserved_by &&
 	    pr_dlm->reserved_by_nodeid == pr_dlm->local_nodeid) {
-		PRINT_WARNING("%s: dropping SPC-2 reservation (due to restart"
-			      " or split-brain ?) and triggering LVB update"
-			      " because of inconstency (holder %d / not rsrvd)",
+		PRINT_WARNING("%s: dropping SPC-2 reservation (due to restart or split-brain ?) and triggering LVB update because of inconstency (holder %d / not rsrvd)",
 			      dev->virt_name, pr_dlm->reserved_by_nodeid);
 		pr_dlm->reserved_by_nodeid = 0;
 		lvb->reserved_by_nodeid = 0;
@@ -323,8 +322,8 @@ static int scst_copy_from_dlm(struct scst_device *dev, dlm_lockspace_t *ls,
 	struct scst_lksb *reg_lksb = NULL;
 	struct scst_dev_registrant *reg, *tmp_reg;
 	int i, res = -ENOMEM;
-	uint32_t nr_registrants;
-	void *reg_lvb_content = NULL;
+	u32 nr_registrants;
+	u8 *reg_lvb_content = NULL;
 
 	lockdep_assert_held(&pr_dlm->ls_mutex);
 
@@ -337,8 +336,7 @@ static int scst_copy_from_dlm(struct scst_device *dev, dlm_lockspace_t *ls,
 				    sizeof(*reg_lksb) + PR_DLM_LVB_LEN);
 			goto out;
 		}
-		reg_lvb_content = (void *)reg_lksb +
-			nr_registrants * sizeof(*reg_lksb);
+		reg_lvb_content = (u8 *)(reg_lksb + nr_registrants);
 	}
 
 	for (i = 0; i < nr_registrants; i++) {
@@ -346,7 +344,7 @@ static int scst_copy_from_dlm(struct scst_device *dev, dlm_lockspace_t *ls,
 		struct pr_reg_lvb *reg_lvb;
 
 		snprintf(reg_name, sizeof(reg_name), PR_REG_LOCK, i);
-		reg_lvb = reg_lvb_content + i * PR_DLM_LVB_LEN;
+		reg_lvb = (struct pr_reg_lvb *)(reg_lvb_content + i * PR_DLM_LVB_LEN);
 		reg_lksb[i].lksb.sb_lvbptr = (void *)reg_lvb;
 		res = scst_dlm_lock_wait(ls, DLM_LOCK_PW, &reg_lksb[i],
 					 DLM_LKF_VALBLK, reg_name, NULL);
@@ -386,10 +384,11 @@ static int scst_copy_from_dlm(struct scst_device *dev, dlm_lockspace_t *ls,
 
 	for (i = 0; i < nr_registrants; i++) {
 		struct pr_reg_lvb *reg_lvb;
-		uint16_t rel_tgt_id;
+		u16 rel_tgt_id;
 
 		reg_lvb = (struct pr_reg_lvb *)reg_lksb[i].lksb.sb_lvbptr;
 		rel_tgt_id = be16_to_cpu(reg_lvb->rel_tgt_id);
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 		PRINT_INFO("Transport ID in %s." PR_REG_LOCK " (len %d):",
 			   dev->virt_name, i, scst_tid_size(reg_lvb->tid));
@@ -429,12 +428,13 @@ static int scst_copy_from_dlm(struct scst_device *dev, dlm_lockspace_t *ls,
 		}
 
 		/* Does the registrant have UAs that need to be delivered here? */
-		if (unlikely((reg->registered_by_nodeid == pr_dlm->local_nodeid) &&
-			     (reg->next_rem_ua_idx))) {
-			struct scst_dlm_rem_ua *ua;
+		if (unlikely(reg->registered_by_nodeid == pr_dlm->local_nodeid &&
+			     reg->next_rem_ua_idx)) {
 			int j;
 
 			for (j = 0; j < reg->next_rem_ua_idx; j++) {
+				struct scst_dlm_rem_ua *ua;
+
 				ua = scst_dlm_pr_reg_recv_rem_ua(dev, ls, reg, j);
 				if (ua) {
 					if (reg->tgt_dev)
@@ -526,9 +526,8 @@ static void scst_copy_to_dlm(struct scst_device *dev, dlm_lockspace_t *ls)
 	struct pr_reg_lvb *reg_lvb;
 	struct scst_dev_registrant *reg;
 	struct scst_dlm_rem_ua *ua;
-	int i;
 	char reg_name[32];
-	uint32_t nr_registrants, tid_size;
+	u32 nr_registrants, tid_size;
 
 	lockdep_assert_held(&pr_dlm->ls_mutex);
 
@@ -550,7 +549,8 @@ static void scst_copy_to_dlm(struct scst_device *dev, dlm_lockspace_t *ls)
 		if (reg->dlm_idx >= nr_registrants)
 			scst_dlm_pr_rm_reg_ls(ls, reg, false);
 		if (reg->dlm_idx < 0) {
-			i = scst_get_available_dlm_idx(dev);
+			int i = scst_get_available_dlm_idx(dev);
+
 			snprintf(reg_name, sizeof(reg_name), PR_REG_LOCK, i);
 			if (scst_dlm_lock_wait(ls, DLM_LOCK_NL,
 					       &reg->lksb, 0, reg_name, NULL)
@@ -579,6 +579,7 @@ static void scst_copy_to_dlm(struct scst_device *dev, dlm_lockspace_t *ls)
 			reg_lvb->registered_by_nodeid = cpu_to_be32(reg->registered_by_nodeid);
 			reg_lvb->next_rem_ua_idx = cpu_to_be16(reg->next_rem_ua_idx);
 			tid_size = scst_tid_size(reg->transport_id);
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 			PRINT_INFO("Copying transport ID into %s." PR_REG_LOCK
 				   " (len %d)", dev->virt_name, reg->dlm_idx,
@@ -652,7 +653,7 @@ static int scst_read_file(const char *path, char *buf, int buf_len)
 	loff_t pos;
 	int ret;
 
-	f = filp_open(path, 0, 0400);
+	f = scst_filp_open(path, 0, 0400);
 	if (IS_ERR(f)) {
 		ret = PTR_ERR(f);
 		goto out;
@@ -675,7 +676,7 @@ out:
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 11, 0) ||		\
 	(defined(RHEL_RELEASE_CODE) &&				\
-	 RHEL_RELEASE_CODE -0 >= RHEL_RELEASE_VERSION(7, 5))
+	 RHEL_RELEASE_CODE - 0 >= RHEL_RELEASE_VERSION(7, 5))
 #define HAVE_ITERATE_DIR
 #endif
 
@@ -722,6 +723,7 @@ scst_dlm_filldir(struct dir_context *arg, const char *name_arg,
 	char **entries = &ctx->entries;
 #endif
 	int i;
+	size_t len;
 
 	snprintf(name, sizeof(name), "%.*s", name_len, name_arg);
 	if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || !*entries)
@@ -730,13 +732,14 @@ scst_dlm_filldir(struct dir_context *arg, const char *name_arg,
 		;
 	i = p - *entries;
 	q = *entries;
-	*entries = krealloc(q, i + strlen(name) + 2, GFP_KERNEL);
+	len = strlen(name);
+	*entries = krealloc(q, i + len + 2, GFP_KERNEL);
 	if (!*entries) {
 		kfree(q);
 		goto out;
 	}
-	strcpy(*entries + i, name);
-	i += strlen(name);
+	memcpy(*entries + i, name, len + 1);
+	i += len;
 	(*entries)[i + 1] = '\0';
 
 out:
@@ -747,43 +750,59 @@ out:
 #endif
 }
 
-/*
- * scst_dlm_update_nodeids - Update the Corosync node ID array pr_dlm->nodeid[]
- */
-static int scst_dlm_update_nodeids(struct scst_pr_dlm_data *pr_dlm)
+static const char scst_dlm_comms_dir[] = "/sys/kernel/config/dlm/cluster/comms";
+
+/* The caller owns *entries even when reading the directory fails. */
+SCST_KUNIT_VISIBLE
+int scst_dlm_read_nodeids(char **entries)
 {
-	static const char comms_dir[] = "/sys/kernel/config/dlm/cluster/comms";
 	struct file *comms;
-	char *p, *entries = kzalloc(1, GFP_KERNEL);
-	unsigned long nodeid;
-	uint32_t *new;
-	int i, ret, num_nodes;
-	char path[256], buf[64];
+	int ret;
 
-	lockdep_assert_held(&pr_dlm->ls_mutex);
+	SCST_KUNIT_REDIRECT(scst_dlm_read_nodeids, entries);
 
-	num_nodes = 0;
+	*entries = kzalloc(1, GFP_KERNEL);
+	if (!*entries)
+		return -ENOMEM;
 
-	comms = filp_open(comms_dir, 0, 0400);
-	if (IS_ERR(comms)) {
-		ret = PTR_ERR(comms);
-		goto out;
-	}
+	comms = scst_filp_open(scst_dlm_comms_dir, 0, 0400);
+	if (IS_ERR(comms))
+		return PTR_ERR(comms);
 #ifndef HAVE_ITERATE_DIR
-	ret = vfs_readdir(comms, scst_dlm_filldir, &entries);
+	ret = vfs_readdir(comms, scst_dlm_filldir, entries);
 #else
 	{
 		struct scst_dlm_readdir_context ctx = {
 			.ctx = {
 				.actor = scst_dlm_filldir,
 			},
-			.entries = entries,
+			.entries = *entries,
 		};
 		ret = iterate_dir(comms, &ctx.ctx);
-		entries = ctx.entries;
+		*entries = ctx.entries;
 	}
 #endif
 	filp_close(comms, NULL);
+	return ret;
+}
+
+/*
+ * scst_dlm_update_nodeids - Update the Corosync node ID array pr_dlm->nodeid[]
+ */
+SCST_KUNIT_VISIBLE
+int scst_dlm_update_nodeids(struct scst_pr_dlm_data *pr_dlm)
+{
+	char *p, *entries = NULL;
+	unsigned long nodeid;
+	u32 *new;
+	int i, ret, num_nodes = 0;
+	char path[256], buf[64];
+
+	lockdep_assert_held(&pr_dlm->ls_mutex);
+
+	ret = scst_dlm_read_nodeids(&entries);
+	if (ret < 0)
+		goto out;
 	ret = -ENOMEM;
 	if (!entries)
 		goto out;
@@ -799,7 +818,7 @@ static int scst_dlm_update_nodeids(struct scst_pr_dlm_data *pr_dlm)
 		ret = kstrtoul(p, 0, &nodeid);
 		if (WARN_ON_ONCE(ret < 0))
 			continue;
-		snprintf(path, sizeof(path), "%s/%s/local", comms_dir, p);
+		snprintf(path, sizeof(path), "%s/%s/local", scst_dlm_comms_dir, p);
 		if (scst_read_file(path, buf, sizeof(buf)) >= 0 &&
 		    strcmp(buf, "1\n") == 0)
 			pr_dlm->local_nodeid = nodeid;
@@ -830,7 +849,8 @@ static void scst_pr_toggle_lock(struct scst_pr_dlm_data *pr_dlm,
 	for (i = 0; i < pr_dlm->participants; i++) {
 		if (pr_dlm->nodeid[i] == pr_dlm->local_nodeid)
 			continue;
-		snprintf(lock_name, sizeof(lock_name), fmt, pr_dlm->nodeid[i]);
+		/* Preserve the signed node-ID representation in existing lock names. */
+		snprintf(lock_name, sizeof(lock_name), fmt, (int)pr_dlm->nodeid[i]);
 		lksb.lksb.sb_lkid = 0;
 		res = scst_dlm_lock_wait(ls, DLM_LOCK_PR, &lksb, 0,
 					 lock_name, NULL);
@@ -936,15 +956,25 @@ static void dump_lockspace(const char *cl_dev_id)
 	char *argv2 = kasprintf(GFP_KERNEL,
 				"{ echo lockspace-dump-start;"
 				" grep -aH '' /sys/kernel/debug/dlm/%s%s*;"
-				" echo lockspace-dump-end; } 2>&1 |"
-				" while read line; do logger \"$line\"; done",
+				" echo lockspace-dump-end; } 2>&1 | while read line; do logger \"$line\"; done",
 				SCST_DLM_LOCKSPACE_PFX, cl_dev_id);
+	/*
+	 * The usermode-helper arrays contain per-invocation allocated strings,
+	 * are passed as char **, and are freed after UMH_WAIT_PROC; static
+	 * storage would share mutable lifetime across calls.
+	 */
+	/* checkpatch-suppress STATIC_CONST_CHAR_ARRAY ; See the contract above. */
 	char *argv[] = { argv0, argv1, argv2, NULL };
+	/*
+	 * The usermode-helper arrays contain per-invocation allocated strings,
+	 * are passed as char **, and are freed after UMH_WAIT_PROC; static
+	 * storage would share mutable lifetime across calls.
+	 */
+	/* checkpatch-suppress STATIC_CONST_CHAR_ARRAY ; See the contract above. */
 	char *envp[] = {
 		kstrdup("PATH=/usr/bin:/bin:/usr/sbin:/sbin", GFP_KERNEL),
 		NULL
 	};
-
 
 	if (!argv[0] || !argv[1] || !argv[2] || !envp[0]) {
 		PRINT_ERROR("%s: out of memory", __func__);
@@ -980,8 +1010,8 @@ static void release_lockspace(dlm_lockspace_t *ls, const char *cl_dev_id)
 		 */
 		res = dlm_release_lockspace(ls, 2);
 		if (res)
-			PRINT_ERROR("forcibly releasing lockspace for %s"
-				    " failed: %d", cl_dev_id, res);
+			PRINT_ERROR("forcibly releasing lockspace for %s failed: %d",
+				    cl_dev_id, res);
 	}
 	if (res == 0)
 		PRINT_INFO("released lockspace for %s", cl_dev_id);
@@ -997,7 +1027,7 @@ static dlm_lockspace_t *get_lockspace(struct scst_device *dev)
 	char lsp_name[32], lock_name[32];
 	int res;
 	bool modified_lvb = false;
-	uint32_t flags;
+	u32 flags;
 
 	if (pr_dlm->ls || !pr_dlm->cl_dev_id || in_interrupt() ||
 	    time_is_after_jiffies(pr_dlm->latest_lscr_attempt + 1 * HZ))
@@ -1049,7 +1079,7 @@ static dlm_lockspace_t *get_lockspace(struct scst_device *dev)
 		goto unlock_dlm_pr;
 
 	snprintf(lock_name, sizeof(lock_name), PR_POST_JOIN_LOCK,
-		 pr_dlm->local_nodeid);
+		 (int)pr_dlm->local_nodeid);
 	pr_dlm->post_join_lksb.pr_dlm = pr_dlm;
 	res = scst_dlm_lock_wait(ls, DLM_LOCK_NL,
 				 &pr_dlm->post_join_lksb, 0, lock_name,
@@ -1058,7 +1088,7 @@ static dlm_lockspace_t *get_lockspace(struct scst_device *dev)
 		goto release_lockspace;
 
 	snprintf(lock_name, sizeof(lock_name), PR_PRE_JOIN_LOCK,
-		 pr_dlm->local_nodeid);
+		 (int)pr_dlm->local_nodeid);
 	pr_dlm->pre_join_lksb.pr_dlm = pr_dlm;
 	res = scst_dlm_lock_wait(ls, DLM_LOCK_EX,
 				 &pr_dlm->pre_join_lksb, 0, lock_name,
@@ -1078,7 +1108,7 @@ static dlm_lockspace_t *get_lockspace(struct scst_device *dev)
 	}
 
 	snprintf(lock_name, sizeof(lock_name), PR_POST_UPDATE_LOCK,
-		 pr_dlm->local_nodeid);
+		 (int)pr_dlm->local_nodeid);
 	pr_dlm->post_upd_lksb.pr_dlm = pr_dlm;
 	res = scst_dlm_lock_wait(ls, DLM_LOCK_NL,
 				 &pr_dlm->post_upd_lksb, 0, lock_name,
@@ -1087,7 +1117,7 @@ static dlm_lockspace_t *get_lockspace(struct scst_device *dev)
 		goto release_lockspace;
 
 	snprintf(lock_name, sizeof(lock_name), PR_PRE_UPDATE_LOCK,
-		 pr_dlm->local_nodeid);
+		 (int)pr_dlm->local_nodeid);
 	pr_dlm->pre_upd_lksb.pr_dlm = pr_dlm;
 	res = scst_dlm_lock_wait(ls, DLM_LOCK_EX, &pr_dlm->pre_upd_lksb,
 				 0, lock_name, scst_dlm_pre_bast);
@@ -1267,15 +1297,28 @@ static void scst_dlm_res_unlock(struct scst_device *dev,
 	scst_dlm_remove_lock(ls, pr_lksb, PR_LOCK);
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=dev */
+/* cppcheck-suppress-begin constParameterCallback symbolName=sess */
 static bool scst_dlm_is_rsv_holder(struct scst_device *dev,
 				   struct scst_session *sess)
 {
+	/* cppcheck-suppress-end constParameterCallback symbolName=sess */
 	return dev->reserved_by == sess;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by
+ * its interface.
+ */
+/* cppcheck-suppress-begin constParameterCallback symbolName=sess */
 static bool scst_dlm_is_not_rsv_holder(struct scst_device *dev,
 				       struct scst_session *sess)
 {
+	/* cppcheck-suppress-end constParameterCallback symbolName=sess */
 	return dev->pr_dlm->reserved_by_nodeid && dev->reserved_by != sess;
 }
 
@@ -1389,7 +1432,7 @@ static void scst_copy_to_dlm_work(struct work_struct *work)
 
 unlock_pr:
 	dlm_lock(ls, DLM_LOCK_NL, &pr_dlm->post_join_lksb.lksb,
-		      DLM_LKF_CONVERT, NULL, 0, 0, scst_dlm_post_ast,
+		 DLM_LKF_CONVERT, NULL, 0, 0, scst_dlm_post_ast,
 		      &pr_dlm->post_join_lksb, scst_dlm_post_bast);
 
 	PRINT_INFO("Finished copying PR state to the DLM");
@@ -1452,7 +1495,7 @@ static void scst_copy_from_dlm_work(struct work_struct *work)
 
 unlock_pr:
 	dlm_lock(ls, DLM_LOCK_NL, &pr_dlm->post_upd_lksb.lksb,
-		      DLM_LKF_CONVERT, NULL, 0, 0, scst_dlm_post_ast,
+		 DLM_LKF_CONVERT, NULL, 0, 0, scst_dlm_post_ast,
 		      &pr_dlm->post_upd_lksb, scst_dlm_post_bast);
 
 	scst_dlm_update_nodeids(pr_dlm);
@@ -1466,6 +1509,11 @@ unlock_ls:
 		queue_work(pr_dlm->upd_wq, &pr_dlm->reread_lvb_work);
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=astarg */
 static void scst_dlm_post_ast(void *astarg)
 {
 }
@@ -1667,7 +1715,7 @@ static struct scst_dlm_rem_ua *scst_dlm_alloc_rem_ua(void)
 	struct scst_dlm_rem_ua *ua = NULL;
 
 	ua = kzalloc_obj(struct scst_dlm_rem_ua);
-	if (ua == NULL) {
+	if (!ua) {
 		PRINT_ERROR("Unable to allocate unit attention");
 		goto out;
 	}
@@ -1700,7 +1748,7 @@ static void scst_dlm_pr_reg_queue_rem_ua(struct scst_device *dev,
 	TRACE_ENTRY();
 
 	ua = scst_dlm_alloc_rem_ua();
-	if (ua == NULL) {
+	if (!ua) {
 		PRINT_ERROR("Unable to allocate unit attention for dlm registrant");
 		return;
 	}
@@ -1802,7 +1850,7 @@ static void scst_dlm_rm_rem_ua_ls(dlm_lockspace_t *ls, struct scst_dlm_rem_ua *u
  */
 static struct scst_dlm_rem_ua *scst_dlm_pr_reg_recv_rem_ua(struct scst_device *dev,
 							   dlm_lockspace_t *ls,
-							   struct scst_dev_registrant *reg,
+							   const struct scst_dev_registrant *reg,
 							   int index)
 {
 	char reg_ua_name[32];
@@ -1820,17 +1868,14 @@ static struct scst_dlm_rem_ua *scst_dlm_pr_reg_recv_rem_ua(struct scst_device *d
 	res = scst_dlm_lock_wait(ls, DLM_LOCK_PW, &ua->lksb,
 				 DLM_LKF_VALBLK, reg_ua_name, NULL);
 	if (res < 0) {
-		res = -EFAULT;
 		PRINT_ERROR("locking %s.%s failed", dev->virt_name,
 			    reg_ua_name);
 		goto cancel;
 	} else if (ua->lksb.lksb.sb_flags & DLM_SBF_VALNOTVALID) {
-		res = -EINVAL;
 		PRINT_WARNING("%s.%s has an invalid lock value block",
 			      dev->virt_name, reg_ua_name);
 		goto unlock_cancel;
 	} else if (ua_lvb->version != 1) {
-		res = -EPROTONOSUPPORT;
 		PRINT_ERROR("%s.%s.version = %d instead of 1",
 			    dev->virt_name, reg_ua_name,
 			    ua_lvb->version);

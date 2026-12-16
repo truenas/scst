@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  scst_tg.c
  *
@@ -165,7 +166,7 @@ static struct scst_target_group *__lookup_tg_by_name(struct scst_dev_group *dg,
 
 /* Look up a target group by group ID. */
 static struct scst_target_group *__lookup_tg_by_group_id(struct scst_dev_group *dg,
-							 uint16_t group_id)
+							 u16 group_id)
 {
 	struct scst_target_group *tg;
 
@@ -207,7 +208,7 @@ static struct scst_target_group *__lookup_tg_by_tgt(struct scst_dev_group *dg,
 
 /* Look up a device node by device pointer in the given device group. */
 static struct scst_dg_dev *__lookup_dg_dev_by_dev(struct scst_dev_group *dg,
-						  struct scst_device *dev)
+						  const struct scst_device *dev)
 {
 	struct scst_dg_dev *dgd;
 
@@ -239,12 +240,12 @@ static struct scst_dg_dev *__lookup_dg_dev_by_name(struct scst_dev_group *dg,
 static struct scst_dg_dev *__global_lookup_dg_dev_by_name(const char *name)
 {
 	struct scst_dev_group *dg;
-	struct scst_dg_dev *dgd;
 
 	lockdep_assert_held(&scst_dg_mutex);
 
 	list_for_each_entry(dg, &scst_dev_group_list, entry) {
-		dgd = __lookup_dg_dev_by_name(dg, name);
+		struct scst_dg_dev *dgd = __lookup_dg_dev_by_name(dg, name);
+
 		if (dgd)
 			return dgd;
 	}
@@ -266,7 +267,7 @@ static struct scst_dev_group *__lookup_dg_by_name(const char *name)
 }
 
 /* Look up a device group by device pointer. */
-static struct scst_dev_group *__lookup_dg_by_dev(struct scst_device *dev)
+static struct scst_dev_group *__lookup_dg_by_dev(const struct scst_device *dev)
 {
 	struct scst_dev_group *dg;
 
@@ -285,13 +286,14 @@ static struct scst_dev_group *__lookup_dg_by_dev(struct scst_device *dev)
 
 static void scst_release_tg_tgt(struct kobject *kobj)
 {
-	struct scst_tg_tgt *tg_tgt;
+	const struct scst_tg_tgt *tg_tgt;
 
 	tg_tgt = container_of(kobj, struct scst_tg_tgt, kobj);
 	kfree(tg_tgt->name);
 	kfree(tg_tgt);
 }
 
+/* checkpatch-suppress CONST_STRUCT ; Older kernels require mutable registration objects. */
 static struct kobj_type scst_tg_tgt_ktype = {
 	.sysfs_ops = &scst_sysfs_ops,
 	.release = scst_release_tg_tgt,
@@ -336,6 +338,7 @@ static int scst_tg_accept_standby(struct scst_cmd *cmd)
 			goto out;
 		}
 		break;
+	/* NOLINTNEXTLINE(bugprone-branch-clone) REPORT and SET use distinct opcodes. */
 	case MAINTENANCE_IN:
 		switch (cmd->cdb[1] & 0x1f) {
 		case MI_REPORT_TARGET_PGS:
@@ -385,6 +388,7 @@ static int scst_tg_accept_unav(struct scst_cmd *cmd)
 			goto out;
 		}
 		break;
+	/* NOLINTNEXTLINE(bugprone-branch-clone) REPORT and SET use distinct opcodes. */
 	case MAINTENANCE_IN:
 		switch (cmd->cdb[1] & 0x1f) {
 		case MI_REPORT_TARGET_PGS:
@@ -522,8 +526,8 @@ static void scst_check_alua_invariant(void)
 	struct scst_tgt_dev *tgt_dev;
 	struct scst_dev_group *dg;
 	struct scst_target_group *tg;
-	enum scst_tg_state expected_state;
 
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 	lockdep_assert_held(&scst_mutex); /* scst_dev_list, dev_tgt_dev_list */
 #endif
@@ -536,6 +540,8 @@ static void scst_check_alua_invariant(void)
 		dg = __lookup_dg_by_dev(dev);
 		list_for_each_entry(tgt_dev, &dev->dev_tgt_dev_list,
 				    dev_tgt_dev_list_entry) {
+			enum scst_tg_state expected_state;
+
 			tg = dg ?
 			    __lookup_tg_by_tgt(dg, tgt_dev->acg_dev->acg->tgt) :
 			    NULL;
@@ -584,11 +590,12 @@ static void scst_tg_change_tgt_dev_state(struct scst_tgt_dev *tgt_dev,
 void scst_tg_init_tgt_dev(struct scst_tgt_dev *tgt_dev)
 {
 	struct scst_dev_group *dg;
-	struct scst_target_group *tg;
 
 	mutex_lock(&scst_dg_mutex);
 	dg = __lookup_dg_by_dev(tgt_dev->dev);
 	if (dg) {
+		const struct scst_target_group *tg;
+
 		tg = __lookup_tg_by_tgt(dg, tgt_dev->acg_dev->acg->tgt);
 		if (tg) {
 			scst_update_tgt_dev_alua_filter(tgt_dev, tg->state);
@@ -602,8 +609,8 @@ void scst_tg_init_tgt_dev(struct scst_tgt_dev *tgt_dev)
  * Update the ALUA filter of all tgt_devs associated with target group @tg
  * and target @tgt.
  */
-static void scst_update_tgt_alua_filter(struct scst_target_group *tg,
-					struct scst_tgt *tgt)
+static void scst_update_tgt_alua_filter(const struct scst_target_group *tg,
+					const struct scst_tgt *tgt)
 {
 	struct scst_dg_dev *dgd;
 	struct scst_tgt_dev *tgt_dev;
@@ -626,8 +633,8 @@ static void scst_update_tgt_alua_filter(struct scst_target_group *tg,
  * Reset the ALUA filter of all tgt_devs associated with target group @tg
  * and target @tgt.
  */
-static void scst_reset_tgt_alua_filter(struct scst_target_group *tg,
-				       struct scst_tgt *tgt)
+static void scst_reset_tgt_alua_filter(const struct scst_target_group *tg,
+				       const struct scst_tgt *tgt)
 {
 	struct scst_dg_dev *dgd;
 	struct scst_tgt_dev *tgt_dev;
@@ -741,7 +748,7 @@ out:
 }
 
 /* Called from the target removal code. */
-void scst_tg_tgt_remove_by_tgt(struct scst_tgt *tgt)
+void scst_tg_tgt_remove_by_tgt(const struct scst_tgt *tgt)
 {
 	struct scst_dev_group *dg;
 	struct scst_target_group *tg;
@@ -762,13 +769,14 @@ void scst_tg_tgt_remove_by_tgt(struct scst_tgt *tgt)
 
 static void scst_release_tg(struct kobject *kobj)
 {
-	struct scst_target_group *tg;
+	const struct scst_target_group *tg;
 
 	tg = container_of(kobj, struct scst_target_group, kobj);
 	kfree(tg->name);
 	kfree(tg);
 }
 
+/* checkpatch-suppress CONST_STRUCT ; Older kernels require mutable registration objects. */
 static struct kobj_type scst_tg_ktype = {
 	.sysfs_ops = &scst_sysfs_ops,
 	.release = scst_release_tg,
@@ -818,7 +826,7 @@ out_put:
 	goto out;
 }
 
-static void __scst_tg_remove(struct scst_dev_group *dg,
+static void __scst_tg_remove(const struct scst_dev_group *dg,
 			     struct scst_target_group *tg)
 {
 	struct scst_tg_tgt *tg_tgt;
@@ -942,14 +950,14 @@ out_fail:
  * @invoke_callbacks: Whether or not to invoke the on_alua_state_changed_*
  *	callback functions.
  */
-static void __scst_tgt_set_state(struct scst_target_group *tg, struct scst_tgt_dev *tgt_dev,
+static void __scst_tgt_set_state(const struct scst_target_group *tg, struct scst_tgt_dev *tgt_dev,
 				 enum scst_tg_state state, bool invoke_callbacks)
 {
 	bool gen_ua = state != SCST_TG_STATE_TRANSITIONING;
-	struct scst_tgt *tgt = tgt_dev->sess->tgt;
+	const struct scst_tgt *tgt = tgt_dev->sess->tgt;
 	enum scst_tg_state old_state = tg->state;
 	struct scst_device *dev = tgt_dev->dev;
-	struct scst_dev_group *dg = tg->dg;
+	const struct scst_dev_group *dg = tg->dg;
 
 	if (invoke_callbacks && dev->handler->on_alua_state_change_start)
 		dev->handler->on_alua_state_change_start(dev, old_state,
@@ -979,8 +987,7 @@ static void __scst_tg_set_state(struct scst_target_group *tg,
 	struct scst_dg_dev *dg_dev;
 	struct scst_device *dev;
 	struct scst_tgt_dev *tgt_dev;
-	struct scst_tgt *tgt;
-	bool invoke_callbacks;
+	const struct scst_tgt *tgt;
 	bool tg_is_remote;
 
 	sBUG_ON(state >= ARRAY_SIZE(scst_alua_filter));
@@ -1001,7 +1008,8 @@ static void __scst_tg_set_state(struct scst_target_group *tg,
 	tg_is_remote = __scst_tg_have_tgt(tg, NULL);
 
 	list_for_each_entry(dg_dev, &tg->dg->dev_list, entry) {
-		invoke_callbacks = true;
+		bool invoke_callbacks = true;
+
 		dev = dg_dev->dev;
 
 		list_for_each_entry(tgt_dev, &dev->dev_tgt_dev_list,
@@ -1079,7 +1087,7 @@ static void __scst_gen_alua_state_changed_ua(struct scst_target_group *tg)
 	struct scst_dg_dev *dg_dev;
 	struct scst_device *dev;
 	struct scst_tgt_dev *tgt_dev;
-	struct scst_tgt *tgt;
+	const struct scst_tgt *tgt;
 
 	lockdep_assert_held(&scst_dg_mutex);
 
@@ -1090,6 +1098,10 @@ static void __scst_gen_alua_state_changed_ua(struct scst_target_group *tg)
 			tgt = tgt_dev->sess->tgt;
 			if (__scst_tg_have_tgt(tg, tgt))
 				scst_gen_aen_or_ua(tgt_dev,
+						   /*
+						    * checkpatch-suppress LONG_LINE ; Keep the
+						    * complete symbolic sense name.
+						    */
 						   SCST_LOAD_SENSE(scst_sense_asym_access_state_changed));
 		}
 	}
@@ -1140,12 +1152,13 @@ static void scst_update_dev_alua_filter(struct scst_dev_group *dg,
 					struct scst_device *dev)
 {
 	struct scst_tgt_dev *tgt_dev;
-	struct scst_target_group *tg;
 
 	lockdep_assert_held(&scst_dg_mutex);
 
 	list_for_each_entry(tgt_dev, &dev->dev_tgt_dev_list,
 			    dev_tgt_dev_list_entry) {
+		const struct scst_target_group *tg;
+
 		tg = __lookup_tg_by_tgt(dg, tgt_dev->acg_dev->acg->tgt);
 		if (tg)
 			scst_update_tgt_dev_alua_filter(tgt_dev, tg->state);
@@ -1257,7 +1270,7 @@ out:
 }
 
 /* Called from the device removal code. */
-int scst_dg_dev_remove_by_dev(struct scst_device *dev)
+int scst_dg_dev_remove_by_dev(const struct scst_device *dev)
 {
 	struct scst_dev_group *dg;
 	struct scst_dg_dev *dgdev;
@@ -1286,13 +1299,14 @@ out:
 
 static void scst_release_dg(struct kobject *kobj)
 {
-	struct scst_dev_group *dg;
+	const struct scst_dev_group *dg;
 
 	dg = container_of(kobj, struct scst_dev_group, kobj);
 	kfree(dg->name);
 	kfree(dg);
 }
 
+/* checkpatch-suppress CONST_STRUCT ; Older kernels require mutable registration objects. */
 static struct kobj_type scst_dg_ktype = {
 	.sysfs_ops = &scst_sysfs_ops,
 	.release = scst_release_dg,
@@ -1393,7 +1407,7 @@ out:
  * Note: The caller must hold a reference on the kobject to avoid that the
  * object disappears before the caller stops using the device group pointer.
  */
-struct scst_dev_group *scst_lookup_dg_by_kobj(struct kobject *kobj)
+struct scst_dev_group *scst_lookup_dg_by_kobj(const struct kobject *kobj)
 {
 	int res;
 	struct scst_dev_group *dg;
@@ -1412,7 +1426,7 @@ out:
 	return dg;
 }
 
-struct scst_dev_group *scst_lookup_dg_by_dev(struct scst_device *dev)
+struct scst_dev_group *scst_lookup_dg_by_dev(const struct scst_device *dev)
 {
 	return __lookup_dg_by_dev(dev);
 }
@@ -1427,10 +1441,10 @@ void scst_tg_init(void)
 
 void scst_tg_cleanup(void)
 {
-	struct scst_dev_group *tg;
-
 	mutex_lock(&scst_dg_mutex);
 	while (!list_empty(&scst_dev_group_list)) {
+		struct scst_dev_group *tg;
+
 		tg = list_first_entry(&scst_dev_group_list,
 				      struct scst_dev_group, entry);
 		__scst_dg_remove(tg);
@@ -1449,12 +1463,12 @@ void scst_tg_cleanup(void)
  *
  * Returns a non-zero number if the lookup was successful and zero if not.
  */
-uint16_t scst_lookup_tg_id(struct scst_device *dev, struct scst_tgt *tgt)
+u16 scst_lookup_tg_id(const struct scst_device *dev, const struct scst_tgt *tgt)
 {
 	struct scst_dev_group *dg;
-	struct scst_target_group *tg;
-	struct scst_tg_tgt *tg_tgt;
-	uint16_t tg_id = 0;
+	const struct scst_target_group *tg;
+	const struct scst_tg_tgt *tg_tgt;
+	u16 tg_id = 0;
 
 	TRACE_ENTRY();
 	mutex_lock(&scst_dg_mutex);
@@ -1482,11 +1496,11 @@ EXPORT_SYMBOL_GPL(scst_lookup_tg_id);
  *
  * Returns a valid ALUA state (SCST_TG_STATE_OPTIMIZED is no ALUA configured)
  */
-enum scst_tg_state scst_get_alua_state(struct scst_device *dev, struct scst_tgt *tgt)
+enum scst_tg_state scst_get_alua_state(const struct scst_device *dev, const struct scst_tgt *tgt)
 {
 	struct scst_dev_group *dg;
-	struct scst_target_group *tg;
-	struct scst_tg_tgt *tg_tgt;
+	const struct scst_target_group *tg;
+	const struct scst_tg_tgt *tg_tgt;
 	enum scst_tg_state res = SCST_TG_STATE_OPTIMIZED;
 
 	TRACE_ENTRY();
@@ -1512,7 +1526,7 @@ EXPORT_SYMBOL_GPL(scst_get_alua_state);
  * scst_alua_configured() - Whether implicit ALUA has been configured.
  * @dev: Pointer to the SCST device to verify.
  */
-bool scst_alua_configured(struct scst_device *dev)
+bool scst_alua_configured(const struct scst_device *dev)
 {
 	struct scst_dev_group *dg;
 
@@ -1531,16 +1545,16 @@ EXPORT_SYMBOL_GPL(scst_alua_configured);
  * @dev: Pointer to the SCST device for which to obtain group information.
  * @data_format: Three-bit response data format specification.
  */
-int scst_tg_get_group_info(void **buf, uint32_t *length,
-			   struct scst_device *dev, uint8_t data_format)
+int scst_tg_get_group_info(void **buf, u32 *length,
+			   const struct scst_device *dev, u8 data_format)
 {
 	struct scst_dev_group *dg;
 	struct scst_target_group *tg;
 	struct scst_tg_tgt *tgtgt;
 	struct scst_tgt *tgt;
-	uint8_t *p;
-	uint32_t ret_data_len;
-	uint16_t rel_tgt_id;
+	u8 *p;
+	u32 ret_data_len;
+	u16 rel_tgt_id;
 	int res;
 
 	TRACE_ENTRY();
@@ -1628,7 +1642,7 @@ int scst_tg_get_group_info(void **buf, uint32_t *length,
 	}
 
 done:
-	WARN_ON(p - (uint8_t *)*buf != *length);
+	WARN_ON(p - (u8 *)*buf != *length);
 
 	res = 0;
 
@@ -1654,6 +1668,10 @@ static void scst_stpg_check_blocking_done(struct scst_stpg_wait *wait)
 
 	TRACE_DBG("wait %p, left %d", wait, atomic_read(&wait->stpg_wait_left));
 
+	/*
+	 * One setup token pins the wait while callbacks are added; zero completes the operation.
+	 */
+	/* coccinelle-suppress atomic_as_refcounter ; See the contract above. */
 	if (atomic_dec_and_test(&wait->stpg_wait_left)) {
 		if (wait->status == 0)
 			scst_event_queue(SCST_EVENT_STPG_USER_INVOKE,
@@ -1669,7 +1687,7 @@ static void scst_stpg_check_blocking_done(struct scst_stpg_wait *wait)
 }
 
 /* No locks */
-static void scst_stpg_ext_blocking_done(struct scst_device *dev, uint8_t *data, int len)
+static void scst_stpg_ext_blocking_done(struct scst_device *dev, u8 *data, int len)
 {
 	sBUG_ON(len != sizeof(data));
 	scst_stpg_check_blocking_done(*((struct scst_stpg_wait **)data));
@@ -1687,7 +1705,7 @@ static void scst_stpg_ext_blocking_done(struct scst_device *dev, uint8_t *data, 
  * @new_state: new target port group ALUA state.
  */
 struct osi {
-	uint16_t	       group_id;
+	u16	       group_id;
 	struct scst_target_group *tg;
 	enum scst_tg_state     prev_state;
 	enum scst_tg_state     new_state;
@@ -1802,9 +1820,9 @@ static int scst_emit_stpg_event(struct scst_cmd *cmd, struct scst_dev_group *dg,
 
 		atomic_inc(&wait->stpg_wait_left);
 
-		rc = scst_ext_block_dev(dgd->dev,
-					scst_stpg_ext_blocking_done,
-					&wait, sizeof(wait), true);
+		/* NOLINTNEXTLINE(bugprone-sizeof-expression) Copy the wait pointer. */
+		rc = scst_ext_block_dev(dgd->dev, scst_stpg_ext_blocking_done, &wait, sizeof(wait),
+					true);
 		if (rc != 0) {
 			TRACE_DBG("scst_ext_block_dev() failed with %d, reverting (cmd %p)",
 				  rc, cmd);
@@ -1849,7 +1867,7 @@ out:
 int scst_tg_set_group_info(struct scst_cmd *cmd)
 {
 	struct scst_device *dev = cmd->dev;
-	uint8_t *buf;
+	u8 *buf;
 	int len;
 	int i, j, res = 1, tpg_desc_count;
 	struct scst_dev_group *dg;

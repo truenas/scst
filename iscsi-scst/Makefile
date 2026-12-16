@@ -138,16 +138,29 @@ CONFTEST_CFLAGS =					\
 ISER_CFLAGS = $(OFED_CFLAGS) -DOFED_FLAVOR=$(OFED_FLAVOR) $(CONFTEST_CFLAGS)
 
 mods: include/iscsi_scst_itf_ver.h $(CONFTEST_OUTPUTS)
-	$(MAKE) -C $(KDIR) M=$(KMOD) CONFTEST_CFLAGS="$(CONFTEST_CFLAGS)"\
+	$(MAKE) -C $(KDIR) M=$(KMOD) $(SCST_KUNIT_FLAGS) CONFTEST_CFLAGS="$(CONFTEST_CFLAGS)"\
 	  $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)")	\
 	  modules
 	echo "$@:  INFINIBAND_ENABLED = $(INFINIBAND_ENABLED)"
 	if $(INFINIBAND_ENABLED); then					\
 	  echo "  Building against $(OFED_FLAVOR) RDMA kernel headers.";\
-	  $(MAKE) -C $(KDIR) M=$(ISERTMOD) ISER_CFLAGS="$(ISER_CFLAGS)"	\
+	  $(MAKE) -C $(KDIR) M=$(ISERTMOD) $(SCST_KUNIT_FLAGS)		\
+	  ISER_CFLAGS="$(ISER_CFLAGS)"					\
 	  $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)")	\
 	  $(OFED_CONFIG) modules;					\
 	fi
+
+.PHONY: kunit-build
+kunit-build: include/iscsi_scst_itf_ver.h $(CONFTEST_OUTPUTS)
+	@if ! $(INFINIBAND_ENABLED); then \
+	  echo 'iSER KUnit tests require CONFIG_INFINIBAND=y or m' >&2; exit 1; \
+	fi
+	$(MAKE) -C $(KDIR) M=$(KMOD) $(SCST_KUNIT_FLAGS) \
+	  CONFTEST_CFLAGS="$(CONFTEST_CFLAGS)" \
+	  $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)") iscsi-scst.ko
+	$(MAKE) -C $(KDIR) M=$(ISERTMOD) $(SCST_KUNIT_FLAGS) \
+	  ISER_CFLAGS="$(ISER_CFLAGS)" $(OFED_CONFIG) \
+	  $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)") isert-scst.ko
 
 progs: include/iscsi_scst_itf_ver.h
 	$(MAKE) -C usr
@@ -165,15 +178,15 @@ install: all
 	@install -vD -m 644 doc/manpages/iscsi-scstd.8 $(DESTDIR)$(MANDIR)/man8/iscsi-scstd.8
 	@install -vD -m 755 usr/iscsi-scst-adm $(DESTDIR)$(SBINDIR)/iscsi-scst-adm
 	@install -vD -m 644 doc/manpages/iscsi-scst-adm.8 $(DESTDIR)$(MANDIR)/man8/iscsi-scst-adm.8
-	(cd $(KMOD) && KDIR=$(KDIR) ../../scripts/sign-modules)
-	$(MAKE) -C $(KDIR) M=$(KMOD)					\
+	(cd $(KMOD) && KDIR=$(KDIR) ../../scripts/kernel/sign-modules)
+	$(MAKE) -C $(KDIR) M=$(KMOD) $(SCST_KUNIT_FLAGS)	\
 	  $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)")	\
 	  INSTALL_MOD_DIR=$(INSTALL_MOD_DIR)				\
 	  $$([ -n "$(DEPMOD)" ] && echo "DEPMOD=$(DEPMOD)")		\
 	  CONFIG_MODULE_SIG_ALL= modules_install
 	echo "$@:  INFINIBAND_ENABLED = $(INFINIBAND_ENABLED)"
 	if $(INFINIBAND_ENABLED); then					\
-	  (cd $(ISERTMOD) && KDIR=$(KDIR) ../../../scripts/sign-modules);\
+	  (cd $(ISERTMOD) && KDIR=$(KDIR) ../../../scripts/kernel/sign-modules);\
 	  $(MAKE) -C $(KDIR) M=$(ISERTMOD)				\
 	    $(shell [ -n "$(PASS_CC_TO_MAKE)" ] && echo CC="$(CC)")	\
 	    INSTALL_MOD_DIR=$(INSTALL_MOD_DIR)				\
@@ -194,11 +207,18 @@ uninstall:
 clean:
 	rm -rf include/iscsi_scst_itf_ver.h
 	rm -rf conftest/*/{build-output,result}*.txt
+	status=0; pids=();						\
 	for d in conftest/* kernel kernel/isert-scst; do		\
-	  [ -d "$$d" ] && $(MAKE) -C $(KDIR) M=$(shell pwd)/$$d $@ &	\
-	  rm -f $$d/result*.txt;					\
+	  if [ -d "$$d" ]; then					\
+	    $(MAKE) -C $(KDIR) M=$(shell pwd)/$$d $@ &		\
+	    pids+=("$$!");						\
+	  fi;								\
+	  rm -f $$d/result*.txt || status=$$?;			\
 	done;								\
-	wait
+	for pid in "$${pids[@]}"; do					\
+	  wait "$$pid" || status=$$?;				\
+	done;								\
+	exit $$status
 	$(MAKE) -C usr $@
 
 extraclean: clean
@@ -323,6 +343,8 @@ conftest/use_pre_440_wr_structure/result-$(KVER).txt:			\
 		-DUSE_PRE_440_WR_STRUCTURE)" >"$@"
 
 release-archive:
-	../scripts/generate-release-archive iscsi-scst "$$(sed -n 's/^#define[[:blank:]]ISCSI_VERSION_STRING[[:blank:]]*\"\([^\"]*\)\".*/\1/p' include/iscsi_scst_ver.h)"
+	../scripts/release/generate-release-archive iscsi-scst "$$(sed -n 's/^#define[[:blank:]]ISCSI_VERSION_STRING[[:blank:]]*\"\([^\"]*\)\".*/\1/p' include/iscsi_scst_ver.h)"
 
 .PHONY: all mods progs install clean extraclean
+
+include ../scst/src/kunit/select.mk

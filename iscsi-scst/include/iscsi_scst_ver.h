@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
  *  Copyright (C) 2007 - 2018 Western Digital Corporation
@@ -13,8 +14,4 @@
  *  GNU General Public License for more details.
  */
 
-/* #define CONFIG_SCST_PROC */
-
-#define ISCSI_VERSION_STRING_SUFFIX
-
-#define ISCSI_VERSION_STRING	"3.11.0-pre" ISCSI_VERSION_STRING_SUFFIX
+#define ISCSI_VERSION_STRING	"3.11.0-pre"

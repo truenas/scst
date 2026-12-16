@@ -1,4 +1,8 @@
 /*
+ * Retain the original licensing text; SPDX conversion requires a separate license audit.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
+/*
  *  Network threads.
  *
  *  Copyright (C) 2004 - 2005 FUJITA Tomonori <tomof@acm.org>
@@ -28,6 +32,8 @@
 #include "iscsi_trace_flag.h"
 #include "iscsi.h"
 #include "digest.h"
+#include "nthread.h"
+#include "nthread_test.h"
 
 #undef DEFAULT_SYMBOL_NAMESPACE
 #define DEFAULT_SYMBOL_NAMESPACE	SCST_NAMESPACE
@@ -49,20 +55,10 @@ enum rx_state {
 	RX_PADDING,
 };
 
-enum tx_state {
-	TX_INIT = 0, /* Must be zero for better "switch" optimization. */
-	TX_BHS_DATA,
-	TX_INIT_PADDING,
-	TX_PADDING,
-	TX_INIT_DDIGEST,
-	TX_DDIGEST,
-	TX_END,
-};
-
 static void free_pending_commands(struct iscsi_conn *conn)
 {
 	struct iscsi_session *session = conn->session;
-	struct list_head *pending_list = &session->pending_list;
+	const struct list_head *pending_list = &session->pending_list;
 	int req_freed;
 	struct iscsi_cmnd *cmnd;
 
@@ -99,7 +95,7 @@ static void free_pending_commands(struct iscsi_conn *conn)
 static void free_orphaned_pending_commands(struct iscsi_conn *conn)
 {
 	struct iscsi_session *session = conn->session;
-	struct list_head *pending_list = &session->pending_list;
+	const struct list_head *pending_list = &session->pending_list;
 	int req_freed;
 	struct iscsi_cmnd *cmnd;
 
@@ -139,6 +135,7 @@ static void trace_conn_close(struct iscsi_conn *conn)
 {
 	struct iscsi_cmnd *cmnd;
 
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 	if (time_after(jiffies, start_waiting + 10 * HZ))
 		trace_flag |= TRACE_CONN_OC_DBG;
@@ -148,13 +145,16 @@ static void trace_conn_close(struct iscsi_conn *conn)
 	list_for_each_entry(cmnd, &conn->cmd_list, cmd_list_entry) {
 		TRACE_CONN_CLOSE_DBG("cmd %p, scst_cmd %p, scst_state %x, scst_cmd state %d, r2t_len_to_receive %d, ref_cnt %d, sn %u, parent_req %p, pending %d",
 				     cmnd, cmnd->scst_cmd, cmnd->scst_state,
-				     !cmnd->parent_req && cmnd->scst_cmd ? cmnd->scst_cmd->state : -1,
+				     !cmnd->parent_req && cmnd->scst_cmd ?
+				     cmnd->scst_cmd->state : -1,
 				     cmnd->r2t_len_to_receive, atomic_read(&cmnd->ref_cnt),
 				     cmnd->pdu.bhs.sn, cmnd->parent_req, cmnd->pending);
 	}
 	spin_unlock_bh(&conn->cmd_list_lock);
 }
 #else /* CONFIG_SCST_DEBUG */
+/* The debug implementation acquires and releases conn->cmd_list_lock. */
+/* cppcheck-suppress constParameterPointer symbolName=conn */
 static void trace_conn_close(struct iscsi_conn *conn) {}
 #endif /* CONFIG_SCST_DEBUG */
 
@@ -218,6 +218,18 @@ void iscsi_task_mgmt_affected_cmds_done(struct scst_mgmt_cmd *scst_mcmd)
 	}
 }
 
+#define CONN_PENDING_TIMEOUT	((typeof(jiffies))10 * HZ)
+#define CONN_WAIT_TIMEOUT	((typeof(jiffies))10 * HZ)
+#define CONN_REG_SHUT_TIMEOUT	((typeof(jiffies))125 * HZ)
+#define CONN_DEL_SHUT_TIMEOUT	((typeof(jiffies))10 * HZ)
+
+SCST_KUNIT_VISIBLE
+bool iscsi_shutdown_timed_out(bool deleting, unsigned long started, unsigned long now)
+{
+	return time_after(now, started +
+			  (deleting ? CONN_DEL_SHUT_TIMEOUT : CONN_REG_SHUT_TIMEOUT));
+}
+
 /* No locks */
 static void close_conn(struct iscsi_conn *conn)
 {
@@ -226,15 +238,10 @@ static void close_conn(struct iscsi_conn *conn)
 	typeof(jiffies) start_waiting = jiffies;
 	typeof(jiffies) shut_start_waiting = start_waiting;
 	bool pending_reported = 0, wait_expired = 0, shut_expired = 0;
-	uint32_t tid, cid;
-	uint64_t sid;
+	u32 tid, cid;
+	u64 sid;
 	int rc;
 	int lun = 0;
-
-#define CONN_PENDING_TIMEOUT	((typeof(jiffies))10 * HZ)
-#define CONN_WAIT_TIMEOUT	((typeof(jiffies))10 * HZ)
-#define CONN_REG_SHUT_TIMEOUT	((typeof(jiffies))125 * HZ)
-#define CONN_DEL_SHUT_TIMEOUT	((typeof(jiffies))10 * HZ)
 
 	TRACE_ENTRY();
 
@@ -270,7 +277,7 @@ static void close_conn(struct iscsi_conn *conn)
 			TRACE_CONN_CLOSE_DBG("Going to wait for cmnd %p to change state from RX_CMD",
 					     cmnd);
 		}
-		wait_event(conn->read_state_waitQ, cmnd->scst_state != ISCSI_CMD_STATE_RX_CMD);
+		wait_event(conn->read_state_waitq, cmnd->scst_state != ISCSI_CMD_STATE_RX_CMD);
 
 		TRACE_CONN_CLOSE_DBG("Releasing conn->read_cmnd %p (conn %p)",
 				     conn->read_cmnd, conn);
@@ -330,9 +337,7 @@ static void close_conn(struct iscsi_conn *conn)
 		}
 
 		if (wait_expired && !shut_expired &&
-		    time_after(jiffies, shut_start_waiting +
-				conn->deleting ? CONN_DEL_SHUT_TIMEOUT :
-						 CONN_REG_SHUT_TIMEOUT)) {
+		    iscsi_shutdown_timed_out(conn->deleting, shut_start_waiting, jiffies)) {
 			TRACE_CONN_CLOSE("Wait time after shutdown expired (conn %p)",
 					 conn);
 			conn->transport->iscsit_conn_close(conn, 0);
@@ -432,8 +437,13 @@ void start_close_conn(struct iscsi_conn *conn)
 
 	t = kthread_run(close_conn_thr, conn, "iscsi_conn_cleanup");
 	if (IS_ERR(t)) {
+		/*
+		 * Keep numeric error output on supported kernels without the %pe formatter.
+		 */
+		/* coccinelle-suppress-begin ptr_err_to_pe ; See the contract above. */
 		PRINT_ERROR("kthread_run() failed (%ld), closing conn %p directly",
 			    PTR_ERR(t), conn);
+		/* coccinelle-suppress-end ptr_err_to_pe */
 		close_conn(conn);
 	}
 
@@ -487,7 +497,7 @@ struct iscsi_cmnd *iscsi_get_send_cmnd(struct iscsi_conn *conn)
 
 	if (unlikely(cmnd_opcode(cmnd) == ISCSI_OP_SCSI_TASK_MGT_RSP)) {
 #ifdef CONFIG_SCST_DEBUG
-		struct iscsi_task_mgt_hdr *req_hdr =
+		const struct iscsi_task_mgt_hdr *req_hdr =
 			(struct iscsi_task_mgt_hdr *)&cmnd->parent_req->pdu.bhs;
 		struct iscsi_task_rsp_hdr *rsp_hdr =
 			(struct iscsi_task_rsp_hdr *)&cmnd->pdu.bhs;
@@ -540,11 +550,13 @@ restart:
 
 	oldfs = get_fs();
 	set_fs(KERNEL_DS);
+/* checkpatch-suppress-begin PARENTHESIS_ALIGNMENT ; Conditional socket API arguments. */
 	res = sock_recvmsg(conn->sock, msg,
 #if SOCK_RECVMSG_HAS_FOUR_ARGS
 			   read_size,
 #endif
 			   MSG_DONTWAIT | MSG_NOSIGNAL);
+/* checkpatch-suppress-end PARENTHESIS_ALIGNMENT */
 	set_fs(oldfs);
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0)
@@ -628,7 +640,13 @@ static int iscsi_rx_check_ddigest(struct iscsi_conn *conn)
 								   false);
 				} else {
 					set_scst_preliminary_status_rsp(orig_req, false,
-							SCST_LOAD_SENSE(iscsi_sense_crc_error));
+									/*
+									 * checkpatch-suppress
+									 * LONG_LINE ; Keep the
+									 * complete symbolic sense
+									 * name.
+									 */
+									SCST_LOAD_SENSE(iscsi_sense_crc_error));
 					/*
 					 * Let's prelim complete cmnd too to
 					 * handle the DATA OUT case
@@ -845,7 +863,6 @@ static int process_read_io(struct iscsi_conn *conn, int *closed)
 		default:
 			PRINT_CRIT_ERROR("%d %x", conn->read_state,
 					 cmnd_opcode(cmnd));
-			res = -1; /* to keep compiler happy */
 			sBUG();
 		}
 	} while (res == 0);
@@ -939,7 +956,7 @@ int istrd(void *arg)
 
 	spin_lock_bh(&p->rd_lock);
 	while (!kthread_should_stop()) {
-		scst_wait_event_interruptible_lock_bh(p->rd_waitQ, test_rd_list(p), p->rd_lock);
+		scst_wait_event_interruptible_lock_bh(p->rd_waitq, test_rd_list(p), p->rd_lock);
 		scst_do_job_rd(p);
 	}
 	spin_unlock_bh(&p->rd_lock);
@@ -1068,7 +1085,8 @@ out:
 	TRACE_EXIT();
 }
 
-static int write_data(struct iscsi_conn *conn)
+SCST_KUNIT_VISIBLE
+int write_data(struct iscsi_conn *conn)
 {
 	struct socket *sock;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
@@ -1086,6 +1104,8 @@ static int write_data(struct iscsi_conn *conn)
 	size_t sendsize, length;
 	int offset, idx, flags, res = 0;
 	bool ref_cmd_to_parent;
+
+	SCST_KUNIT_REDIRECT(write_data, conn);
 
 	TRACE_ENTRY();
 
@@ -1168,16 +1188,18 @@ static int write_data(struct iscsi_conn *conn)
 	sock = conn->sock;
 	flags = MSG_DONTWAIT;
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
+	sock_sendpage = sock_no_sendpage;
+#endif
 	if (sg != write_cmnd->rsp_sg &&
 	    (!parent_req->scst_cmd || parent_req->scst_state == ISCSI_CMD_STATE_AEN ||
-	     !scst_cmd_get_dh_data_buff_alloced(parent_req->scst_cmd)))
+	     !scst_cmd_get_dh_data_buff_alloced(parent_req->scst_cmd))) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
 		flags |= MSG_SPLICE_PAGES;
 #else
 		sock_sendpage = sock->ops->sendpage;
-	else
-		sock_sendpage = sock_no_sendpage;
 #endif
+	}
 
 	sg_size = size;
 
@@ -1324,6 +1346,22 @@ static void exit_tx(struct iscsi_conn *conn, int res)
 	}
 }
 
+SCST_KUNIT_VISIBLE
+int iscsi_tx_sendmsg(struct socket *sock, struct msghdr *msg,
+		     struct kvec *iov, size_t size)
+{
+	SCST_KUNIT_REDIRECT(iscsi_tx_sendmsg, sock, msg, iov, size);
+	return kernel_sendmsg(sock, msg, iov, 1, size);
+}
+
+SCST_KUNIT_VISIBLE
+void iscsi_tx_complete(struct iscsi_cmnd *cmnd)
+{
+	SCST_KUNIT_REDIRECT(iscsi_tx_complete, cmnd);
+	cmnd_tx_end(cmnd);
+	rsp_cmnd_release(cmnd);
+}
+
 static int tx_ddigest(struct iscsi_cmnd *cmnd, int state)
 {
 	int res, rest = cmnd->conn->write_size;
@@ -1337,7 +1375,7 @@ static int tx_ddigest(struct iscsi_cmnd *cmnd, int state)
 	iov.iov_base = (char *)(&cmnd->ddigest) + (sizeof(u32) - rest);
 	iov.iov_len = rest;
 
-	res = kernel_sendmsg(cmnd->conn->sock, &msg, &iov, 1, rest);
+	res = iscsi_tx_sendmsg(cmnd->conn->sock, &msg, &iov, rest);
 	if (res > 0) {
 		cmnd->conn->write_size -= res;
 		if (!cmnd->conn->write_size)
@@ -1372,10 +1410,10 @@ static int tx_padding(struct iscsi_cmnd *cmnd, int state)
 	int res, rest = cmnd->conn->write_size;
 	struct msghdr msg = {.msg_flags = MSG_NOSIGNAL | MSG_DONTWAIT};
 	struct kvec iov;
-	static const uint32_t padding;
+	static const u32 padding;
 
 	BUG_ON(rest < 1);
-	BUG_ON(rest >= sizeof(uint32_t));
+	BUG_ON(rest >= sizeof(u32));
 	iscsi_extracheck_is_wr_thread(cmnd->conn);
 
 	TRACE_DBG("Sending %d padding bytes (cmd %p)", rest, cmnd);
@@ -1383,7 +1421,7 @@ static int tx_padding(struct iscsi_cmnd *cmnd, int state)
 	iov.iov_base = (char *)&padding;
 	iov.iov_len = rest;
 
-	res = kernel_sendmsg(cmnd->conn->sock, &msg, &iov, 1, rest);
+	res = iscsi_tx_sendmsg(cmnd->conn->sock, &msg, &iov, rest);
 	if (res > 0) {
 		cmnd->conn->write_size -= res;
 		if (!cmnd->conn->write_size)
@@ -1485,9 +1523,7 @@ int iscsi_send(struct iscsi_conn *conn)
 				 res, cmnd_opcode(cmnd), conn->write_size);
 		sBUG();
 	}
-	cmnd_tx_end(cmnd);
-
-	rsp_cmnd_release(cmnd);
+	iscsi_tx_complete(cmnd);
 
 	conn->write_cmnd = NULL;
 	conn->write_state = TX_INIT;
@@ -1579,7 +1615,7 @@ int istwr(void *arg)
 
 	spin_lock_bh(&p->wr_lock);
 	while (!kthread_should_stop()) {
-		scst_wait_event_interruptible_lock_bh(p->wr_waitQ, test_wr_list(p), p->wr_lock);
+		scst_wait_event_interruptible_lock_bh(p->wr_waitq, test_wr_list(p), p->wr_lock);
 		scst_do_job_wr(p);
 	}
 	spin_unlock_bh(&p->wr_lock);

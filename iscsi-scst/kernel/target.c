@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  Copyright (C) 2002 - 2003 Ardis Technologies <roman@ardistech.com>
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
@@ -24,8 +25,9 @@
 #undef DEFAULT_SYMBOL_NAMESPACE
 #define DEFAULT_SYMBOL_NAMESPACE	SCST_NAMESPACE
 
-#define MAX_NR_TARGETS		(1UL << 30)
+#define MAX_NR_TARGETS		BIT(30)
 
+/* Serializes target, session and connection management requests. */
 DEFINE_MUTEX(target_mgmt_mutex);
 
 /* All 3 protected by target_mgmt_mutex */
@@ -393,7 +395,7 @@ void target_del_all(void)
 
 static ssize_t iscsi_tgt_tid_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	struct scst_tgt *scst_tgt;
+	const struct scst_tgt *scst_tgt;
 	struct iscsi_target *tgt;
 	ssize_t res = -E_TGT_PRIV_NOT_YET_SET;
 
@@ -419,7 +421,7 @@ const struct attribute *iscsi_tgt_attrs[] = {
 	NULL,
 };
 
-ssize_t iscsi_sysfs_send_event(uint32_t tid, enum iscsi_kern_event_code code, const char *param1,
+ssize_t iscsi_sysfs_send_event(u32 tid, enum iscsi_kern_event_code code, const char *param1,
 			       const char *param2, void **data)
 {
 	int res;
@@ -465,12 +467,18 @@ out:
 	return res;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_tgt */
+/* cppcheck-suppress constParameterPointer symbolName=scst_tgt */
 int iscsi_enable_target(struct scst_tgt *scst_tgt, bool enable)
 {
 	struct iscsi_target *tgt =
 		(struct iscsi_target *)scst_tgt_get_tgt_priv(scst_tgt);
 	int res;
-	uint32_t type;
+	u32 type;
 
 	TRACE_ENTRY();
 
@@ -493,9 +501,15 @@ out:
 	return res;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_tgt */
+/* cppcheck-suppress constParameterPointer symbolName=scst_tgt */
 bool iscsi_is_target_enabled(struct scst_tgt *scst_tgt)
 {
-	struct iscsi_target *tgt =
+	const struct iscsi_target *tgt =
 		(struct iscsi_target *)scst_tgt_get_tgt_priv(scst_tgt);
 
 	if (tgt)
@@ -504,6 +518,12 @@ bool iscsi_is_target_enabled(struct scst_tgt *scst_tgt)
 		return false;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=params */
+/* cppcheck-suppress constParameterPointer symbolName=params */
 ssize_t iscsi_sysfs_add_target(const char *target_name, char *params)
 {
 	int res;
@@ -528,7 +548,7 @@ ssize_t iscsi_sysfs_del_target(const char *target_name)
 
 	/* We don't want to have tgt visible after the mutex unlock */
 	{
-		struct iscsi_target *tgt;
+		const struct iscsi_target *tgt;
 
 		mutex_lock(&target_mgmt_mutex);
 		tgt = target_lookup_by_name(target_name);
@@ -568,7 +588,7 @@ ssize_t iscsi_sysfs_mgmt_cmd(char *cmd)
 static ssize_t iscsi_acg_sess_dedicated_threads_show(struct kobject *kobj,
 						     struct kobj_attribute *attr, char *buf)
 {
-	struct scst_acg *acg;
+	const struct scst_acg *acg;
 	bool dedicated;
 	ssize_t ret;
 

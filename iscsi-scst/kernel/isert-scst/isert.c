@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR Linux-OpenIB
 /*
  * This file is part of iser target kernel module.
  *
@@ -85,6 +86,8 @@ static void isert_close_conn(struct iscsi_conn *conn, int flags)
 		dev->state = CS_DISCONNECTED;
 }
 
+/* The shared transport callback must also accept the mutable TCP receive path. */
+/* cppcheck-suppress constParameterCallback symbolName=cmnd */
 static int isert_receive_cmnd_data(struct iscsi_cmnd *cmnd)
 {
 #ifdef CONFIG_SCST_EXTRACHECKS
@@ -109,17 +112,13 @@ static void isert_update_len_sn(struct iscsi_cmnd *cmnd)
 			cmnd_set_sn(cmnd, 1);
 		break;
 	case ISCSI_OP_SCSI_RSP:
-		cmnd_set_sn(cmnd, 1);
-		break;
 	case ISCSI_OP_SCSI_TASK_MGT_RSP:
-		cmnd_set_sn(cmnd, 1);
-		break;
 	case ISCSI_OP_TEXT_RSP:
 		cmnd_set_sn(cmnd, 1);
 		break;
 	case ISCSI_OP_SCSI_DATA_IN:
 	{
-		struct iscsi_data_in_hdr *rsp =
+		const struct iscsi_data_in_hdr *rsp =
 			(struct iscsi_data_in_hdr *)&cmnd->pdu.bhs;
 
 		cmnd_set_sn(cmnd, (rsp->flags & ISCSI_FLG_FINAL) ? 1 : 0);
@@ -132,8 +131,6 @@ static void isert_update_len_sn(struct iscsi_cmnd *cmnd)
 		cmnd->pdu.bhs.sn = (__force u32)cmnd_set_sn(cmnd, 0);
 		break;
 	case ISCSI_OP_ASYNC_MSG:
-		cmnd_set_sn(cmnd, 1);
-		break;
 	case ISCSI_OP_REJECT:
 		cmnd_set_sn(cmnd, 1);
 		break;
@@ -196,7 +193,7 @@ static struct iscsi_cmnd *isert_cmnd_alloc(struct iscsi_conn *conn,
 
 static void isert_cmnd_free(struct iscsi_cmnd *cmnd)
 {
-	struct isert_cmnd *isert_cmnd = container_of(cmnd, struct isert_cmnd,
+	const struct isert_cmnd *isert_cmnd = container_of(cmnd, struct isert_cmnd,
 						    iscsi);
 
 	TRACE_ENTRY();
@@ -250,7 +247,7 @@ static void isert_set_req_data(struct iscsi_cmnd *req, struct iscsi_cmnd *rsp)
 	rsp->bufflen = req->bufflen;
 }
 
-static void isert_send_data_rsp(struct iscsi_cmnd *req, u8 *sense,
+static void isert_send_data_rsp(struct iscsi_cmnd *req, const u8 *sense,
 				int sense_len, u8 status, int is_send_status)
 {
 	struct iscsi_cmnd *rsp;
@@ -277,6 +274,11 @@ static void isert_make_conn_wr_active(struct iscsi_conn *conn)
 	isert_process_all_writes(conn);
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=conn */
 static int isert_conn_activate(struct iscsi_conn *conn)
 {
 	return 0;
@@ -357,11 +359,6 @@ int isert_data_out_ready(struct iscsi_cmnd *cmnd)
 
 	TRACE_EXIT_RES(res);
 	return res;
-}
-
-int isert_data_in_sent(struct iscsi_cmnd *din)
-{
-	return 0;
 }
 
 void isert_pdu_err(struct iscsi_cmnd *pdu)
@@ -499,6 +496,11 @@ out:
 MODULE_AUTHOR("Yan Burman");
 MODULE_LICENSE("Dual BSD/GPL");
 MODULE_IMPORT_NS(SCST_NAMESPACE);
+/*
+ * The release updater and SRPT build recipes extract the first quoted version
+ * fragment; the separate literal suffix is part of that tooling contract.
+ */
+/* checkpatch-suppress STRING_FRAGMENTS ; See the contract above. */
 #define DRV_VERSION		"3.11.0-pre" "#" __stringify(OFED_FLAVOR)
 #define DRV_RELDATE		"29 December 2025"
 MODULE_DESCRIPTION("iSER target transport driver v" DRV_VERSION " (" DRV_RELDATE ")");

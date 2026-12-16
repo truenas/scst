@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  debug.c
  *
@@ -40,14 +41,14 @@ pid_t gettid(void)
 static char trace_buf[TRACE_BUF_SIZE];
 static pthread_spinlock_t trace_buf_lock;
 
-int debug_print_prefix(unsigned long trace_flag, const char *prefix,
-	const char *func, int line)
+int debug_print_prefix(unsigned long flags, const char *prefix,
+		       const char *func, int line)
 {
 	int i = 0;
 
 	pthread_spin_lock(&trace_buf_lock);
 
-	if (trace_flag & TRACE_TIME) {
+	if (flags & TRACE_TIME) {
 		struct tm t;
 		time_t tt;
 
@@ -56,14 +57,14 @@ int debug_print_prefix(unsigned long trace_flag, const char *prefix,
 		i += snprintf(&trace_buf[i], TRACE_BUF_SIZE - i, "%d:%d:%d ",
 			t.tm_hour, t.tm_min, t.tm_sec);
 	}
-	if (trace_flag & TRACE_PID)
+	if (flags & TRACE_PID)
 		i += snprintf(&trace_buf[i], TRACE_BUF_SIZE - i, "[%d]: ",
 			      gettid());
-	if (prefix != NULL)
+	if (prefix)
 		i += snprintf(&trace_buf[i], TRACE_BUF_SIZE - i, "%s:", prefix);
-	if (trace_flag & TRACE_FUNCTION)
+	if (flags & TRACE_FUNCTION)
 		i += snprintf(&trace_buf[i], TRACE_BUF_SIZE - i, "%s:", func);
-	if (trace_flag & TRACE_LINE)
+	if (flags & TRACE_LINE)
 		i += snprintf(&trace_buf[i], TRACE_BUF_SIZE - i, "%i:", line);
 
 	if (i > 0)
@@ -77,10 +78,9 @@ int debug_print_prefix(unsigned long trace_flag, const char *prefix,
 void debug_print_buffer(const void *data, int len)
 {
 	int z, z1, i;
-	const unsigned char *buf = (const unsigned char *) data;
-	int f = 0;
+	const unsigned char *buf = (const unsigned char *)data;
 
-	if (buf == NULL)
+	if (!buf)
 		return;
 
 	pthread_spin_lock(&trace_buf_lock);
@@ -93,8 +93,8 @@ void debug_print_buffer(const void *data, int len)
 					      " ");
 				for (; (z1 < z) && (i < TRACE_BUF_SIZE - 1);
 				     z1++) {
-					if ((buf[z1] >= 0x20) &&
-					    (buf[z1] < 0x80))
+					if (buf[z1] >= 0x20 &&
+					    buf[z1] < 0x80)
 						trace_buf[i++] = buf[z1];
 					else
 						trace_buf[i++] = '.';
@@ -102,7 +102,6 @@ void debug_print_buffer(const void *data, int len)
 				trace_buf[i] = '\0';
 				PRINT(LOG_INFO, "%s", trace_buf);
 				i = 0;
-				f = 1;
 			}
 			i += snprintf(&trace_buf[i], TRACE_BUF_SIZE - i,
 				      "%4x: ", z);
@@ -112,16 +111,13 @@ void debug_print_buffer(const void *data, int len)
 	}
 	i += snprintf(&trace_buf[i], TRACE_BUF_SIZE - i, "  ");
 	for (; (z1 < z) && (i < TRACE_BUF_SIZE - 1); z1++) {
-		if ((buf[z1] > 0x20) && (buf[z1] < 0x80))
+		if (buf[z1] > 0x20 && buf[z1] < 0x80)
 			trace_buf[i++] = buf[z1];
 		else
 			trace_buf[i++] = '.';
 	}
 	trace_buf[i] = '\0';
-	if (f)
-		PRINT(LOG_INFO, "%s", trace_buf);
-	else
-		PRINT(LOG_INFO, "%s", trace_buf);
+	PRINT(LOG_INFO, "%s", trace_buf);
 
 	pthread_spin_unlock(&trace_buf_lock);
 }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  scst_main.c
  *
@@ -39,15 +40,13 @@
 #include "scst_priv.h"
 #include "scst_mem.h"
 #include "scst_pres.h"
+#include "scst_main_test.h"
 
 #undef DEFAULT_SYMBOL_NAMESPACE
 #define DEFAULT_SYMBOL_NAMESPACE	SCST_NAMESPACE
 
 #if defined(CONFIG_HIGHMEM4G) || defined(CONFIG_HIGHMEM64G)
-#warning HIGHMEM kernel configurations are fully supported, but not \
-recommended for performance reasons. Consider changing VMSPLIT \
-option or use a 64-bit configuration instead. See README file for \
-details.
+#warning "HIGHMEM is supported; for better performance, change VMSPLIT or use 64-bit. See README."
 #endif
 
 /*
@@ -100,6 +99,7 @@ char *scst_cluster_name;
 
 unsigned int scst_setup_id;
 
+/* Protects the initialization command queue and poll accounting. */
 spinlock_t scst_init_lock;
 wait_queue_head_t scst_init_cmd_list_waitQ;
 struct list_head scst_init_cmd_list;
@@ -122,12 +122,14 @@ struct percpu_ref scst_cmd_count;
 struct percpu_ref scst_mcmd_count;
 struct scst_percpu_info scst_percpu_infos[NR_CPUS];
 
+/* Protects the active and delayed management-command queues. */
 spinlock_t scst_mcmd_lock;
 struct list_head scst_active_mgmt_cmd_list;
 struct list_head scst_delayed_mgmt_cmd_list;
 wait_queue_head_t scst_mgmt_cmd_list_waitQ;
 
 wait_queue_head_t scst_mgmt_waitQ;
+/* Protects the session initialization and shutdown queues. */
 spinlock_t scst_mgmt_lock;
 struct list_head scst_sess_init_list;
 struct list_head scst_sess_shut_list;
@@ -161,6 +163,7 @@ static int scst_virt_dev_last_id; /* protected by scst_mutex */
 
 cpumask_t default_cpu_mask;
 
+/* Serializes read/replace operations on the latency-measurement mode. */
 spinlock_t scst_measure_latency_lock;
 atomic_t scst_measure_latency;
 
@@ -356,6 +359,47 @@ out:
 }
 EXPORT_SYMBOL(__scst_register_target_template_non_gpl);
 
+static DECLARE_WAIT_QUEUE_HEAD(scst_sysfs_works_waitQ);
+
+/*
+ * Decrement *pcount, an active sysfs works counter, and wake up
+ * scst_wait_no_sysfs_works() when it drops to zero.
+ */
+void scst_dec_sysfs_works_count(int *pcount)
+{
+	lockdep_assert_held(&scst_mutex);
+
+	if (--*pcount == 0)
+		wake_up_all(&scst_sysfs_works_waitQ);
+}
+
+/*
+ * Wait until *pcount, an active sysfs works counter protected by scst_mutex,
+ * drops to zero. Must be called with scst_mutex held; drops and reacquires it
+ * while waiting, and returns only after seeing zero under scst_mutex. The
+ * caller is expected to have stopped new increments already. The wait is
+ * unbounded, since giving up would let a queued work call into a driver being
+ * torn down, so periodically report what is being waited for instead of
+ * hanging silently.
+ */
+static void scst_wait_no_sysfs_works(int *pcount, const char *category, const char *name)
+{
+	unsigned int waited_sec = 0;
+
+	lockdep_assert_held(&scst_mutex);
+
+	while (*pcount > 0) {
+		mutex_unlock(&scst_mutex);
+		if (!wait_event_timeout(scst_sysfs_works_waitQ,
+					READ_ONCE(*pcount) == 0, 10 * HZ)) {
+			waited_sec += 10;
+			PRINT_WARNING("Still waiting for %d active sysfs work(s) of %s %s (%u sec)",
+				      READ_ONCE(*pcount), category, name, waited_sec);
+		}
+		mutex_lock(&scst_mutex);
+	}
+}
+
 /*
  * scst_unregister_target_template() - unregister target template
  *
@@ -390,11 +434,8 @@ void scst_unregister_target_template(struct scst_tgt_template *vtt)
 	mutex_unlock(&scst_mutex2);
 
 	/* Wait for outstanding sysfs mgmt calls completed */
-	while (vtt->tgtt_active_sysfs_works_count > 0) {
-		mutex_unlock(&scst_mutex);
-		msleep(100);
-		mutex_lock(&scst_mutex);
-	}
+	scst_wait_no_sysfs_works(&vtt->tgtt_active_sysfs_works_count,
+				 "target template", vtt->name);
 
 	while (!list_empty(&vtt->tgt_list)) {
 		tgt = list_first_entry(&vtt->tgt_list, typeof(*tgt),
@@ -421,6 +462,29 @@ out_err_up:
 EXPORT_SYMBOL(scst_unregister_target_template);
 
 /*
+ * Undo a partial scst_tgt_sysfs_create() for a target that never got onto
+ * tgt_list. Must be called with scst_mutex held; drops and reacquires it.
+ *
+ * The target's sysfs entries have been visible, so works holding tgt_kobj
+ * references (e.g. "enabled", "rel_tgt_id") may already be queued or running.
+ * Mirror scst_unregister_target(): make them no-ops, wait for a running one,
+ * then wait for all kobject references to be dropped, since the caller frees
+ * the embedded kobject with scst_free_tgt().
+ */
+void scst_tgt_sysfs_abort(struct scst_tgt *tgt)
+{
+	lockdep_assert_held(&scst_mutex);
+
+	tgt->tgt_unregistering = 1;
+	scst_wait_no_sysfs_works(&tgt->tgt_active_sysfs_works_count,
+				 "target", tgt->tgt_name);
+	mutex_unlock(&scst_mutex);
+	scst_tgt_sysfs_del(tgt);
+	scst_tgt_sysfs_put(tgt);
+	mutex_lock(&scst_mutex);
+}
+
+/*
  * scst_register_target() - register target
  *
  * Registers a target for template vtt and returns new target structure on
@@ -443,7 +507,6 @@ struct scst_tgt *scst_register_target(struct scst_tgt_template *vtt, const char 
 	if (!tgt->tgt_name) {
 		PRINT_ERROR("Allocation of tgt name %s failed",
 			    target_name);
-		rc = -ENOMEM;
 		goto out_free_tgt;
 	}
 
@@ -454,7 +517,6 @@ struct scst_tgt *scst_register_target(struct scst_tgt_template *vtt, const char 
 	list_for_each_entry(t, &vtt->tgt_list, tgt_list_entry) {
 		if (strcmp(t->tgt_name, tgt->tgt_name) == 0) {
 			PRINT_ERROR("target %s already exists", tgt->tgt_name);
-			rc = -EEXIST;
 			goto out_unlock;
 		}
 	}
@@ -483,9 +545,7 @@ out:
 	return tgt;
 
 out_sysfs_del:
-	mutex_unlock(&scst_mutex);
-	scst_tgt_sysfs_del(tgt);
-	goto out_free_tgt;
+	scst_tgt_sysfs_abort(tgt);
 
 out_unlock:
 	mutex_unlock(&scst_mutex);
@@ -513,6 +573,20 @@ void scst_unregister_target(struct scst_tgt *tgt)
 	int res;
 
 	TRACE_ENTRY();
+
+	/*
+	 * Deleting the sysfs attributes below stops new "enabled" writes, but
+	 * not "enabled" works already queued: a write times out after 15 sec
+	 * (-EAGAIN) while its work stays queued until a sysfs thread gets to
+	 * it, possibly long after this unregistration has started. Make such
+	 * stale works no-ops and wait for a possibly running one to finish
+	 * before tgt->tgtt->release(tgt) tears the target down.
+	 */
+	mutex_lock(&scst_mutex);
+	tgt->tgt_unregistering = 1;
+	scst_wait_no_sysfs_works(&tgt->tgt_active_sysfs_works_count,
+				 "target", tgt->tgt_name);
+	mutex_unlock(&scst_mutex);
 
 	/*
 	 * Remove the sysfs attributes of a target before invoking
@@ -621,14 +695,21 @@ char *scst_get_cmd_state_name(char *name, int len, unsigned int state)
 	    scst_cmd_state_name[state])
 		strscpy(name, scst_cmd_state_name[state], len);
 	else
-		snprintf(name, len, "%d", state);
+		snprintf(name, len, "%u", state);
 	return name;
 }
 
-static char *scst_dump_cdb(char *buf, int buf_len, struct scst_cmd *cmd)
+SCST_KUNIT_VISIBLE
+char *scst_dump_cdb(char *buf, size_t buf_len, const struct scst_cmd *cmd)
 {
-	char *p = buf, *end = buf + buf_len;
+	char *p = buf;
+	const char *end;
 	int i;
+
+	if (!buf_len)
+		return buf;
+	*buf = '\0';
+	end = buf + buf_len;
 
 	for (i = 0; i < cmd->cdb_len && p < end; i++)
 		p += scnprintf(p, end - p, "%s%02x", i ? " " : "", cmd->cdb[i]);
@@ -642,7 +723,6 @@ void scst_trace_cmds(scst_show_fn show, void *arg)
 	struct scst_tgt *tgt;
 	struct scst_session *sess;
 	struct scst_cmd *cmd;
-	struct scst_tgt_dev *tgt_dev;
 	char state_name[32];
 	char cdb[64];
 
@@ -654,7 +734,8 @@ void scst_trace_cmds(scst_show_fn show, void *arg)
 				spin_lock_irq(&sess->sess_list_lock);
 				list_for_each_entry(cmd, &sess->sess_cmd_list,
 						    sess_cmd_list_entry) {
-					tgt_dev = cmd->tgt_dev;
+					const struct scst_tgt_dev *tgt_dev = cmd->tgt_dev;
+
 					scst_dump_cdb(cdb, sizeof(cdb), cmd);
 					scst_get_cmd_state_name(state_name, sizeof(state_name),
 								cmd->state);
@@ -663,7 +744,8 @@ void scst_trace_cmds(scst_show_fn show, void *arg)
 					     cmd, state_name, scst_get_opcode_name(cmd),
 					     (long)(jiffies - cmd->start_time) / HZ,
 					     t->name, tgt->tgt_name, sess->sess_name,
-					     tgt_dev ? (tgt_dev->acg_dev->acg->acg_name ?: "(default)") : "?",
+					     tgt_dev ?
+				     (tgt_dev->acg_dev->acg->acg_name ?: "(default)") : "?",
 					     cmd->lun, sess->initiator_name, cdb);
 				}
 				spin_unlock_irq(&sess->sess_list_lock);
@@ -693,7 +775,7 @@ char *scst_get_tm_fn_name(char *name, int len, unsigned int fn)
 	if (fn < ARRAY_SIZE(scst_tm_fn_name) && scst_tm_fn_name[fn])
 		strscpy(name, scst_tm_fn_name[fn], len);
 	else
-		snprintf(name, len, "%d", fn);
+		snprintf(name, len, "%u", fn);
 	return name;
 }
 
@@ -713,7 +795,7 @@ char *scst_get_mcmd_state_name(char *name, int len, unsigned int state)
 	    scst_mcmd_state_name[state])
 		strscpy(name, scst_mcmd_state_name[state], len);
 	else
-		snprintf(name, len, "%d", state);
+		snprintf(name, len, "%u", state);
 	return name;
 }
 
@@ -838,8 +920,11 @@ int scst_suspend_activity(unsigned long timeout)
 	bool rep = false;
 	unsigned long cur_time = jiffies, wait_time;
 
+	SCST_KUNIT_REDIRECT(scst_suspend_activity, timeout);
+
 	TRACE_ENTRY();
 
+	/* NOLINTNEXTLINE(bugprone-branch-clone) Lockdep expands differently across configs. */
 	rwlock_acquire_read(&scst_suspend_dep_map, 0, 0, _RET_IP_);
 
 	if (timeout != SCST_SUSPEND_TIMEOUT_UNLIMITED) {
@@ -864,7 +949,7 @@ int scst_suspend_activity(unsigned long timeout)
 	wait_for_completion(&scst_confirm_done);
 
 	/*
-	 * See comment in scst_user.c::dev_user_task_mgmt_fn() for more
+	 * See comment in scst_user_main.c::dev_user_task_mgmt_fn() for more
 	 * information about scst_user behavior.
 	 *
 	 * ToDo: make the global suspending unneeded (switch to per-device
@@ -920,6 +1005,7 @@ out_up:
 	mutex_unlock(&scst_suspend_mutex);
 
 out:
+	/* NOLINTNEXTLINE(bugprone-branch-clone) Both lockdep hooks can compile away. */
 	if (res == 0)
 		lock_acquired(&scst_suspend_dep_map, _RET_IP_);
 	else
@@ -992,6 +1078,8 @@ out:
  */
 void scst_resume_activity(void)
 {
+	SCST_KUNIT_REDIRECT(scst_resume_activity);
+
 	TRACE_ENTRY();
 
 	rwlock_release(&scst_suspend_dep_map, _RET_IP_);
@@ -1013,6 +1101,7 @@ static int scst_register_device(struct scsi_device *scsidp)
 {
 	DECLARE_COMPLETION_ONSTACK(c);
 	struct scst_device *dev, *d;
+	bool sysfs_del = false;
 	int res;
 
 	TRACE_ENTRY();
@@ -1056,13 +1145,31 @@ static int scst_register_device(struct scsi_device *scsidp)
 	if (res != 0)
 		goto out_free_dev;
 
-	list_add_tail(&dev->dev_list_entry, &scst_dev_list);
-
+	/*
+	 * Don't add the device to scst_dev_list until its sysfs entries
+	 * exist, so that nothing can find it and, for example, assign a dev
+	 * handler to it while it may still be freed below.
+	 */
 	mutex_unlock(&scst_mutex);
 
 	res = scst_dev_sysfs_create(dev);
 	if (res != 0)
-		goto out_del_unlocked;
+		goto out_lock_pr_clear_dev;
+
+	mutex_lock(&scst_mutex);
+
+	list_for_each_entry(d, &scst_dev_list, dev_list_entry) {
+		if (strcmp(d->virt_name, dev->virt_name) == 0) {
+			PRINT_ERROR("Device %s already exists", dev->virt_name);
+			res = -EEXIST;
+			sysfs_del = true;
+			goto out_pr_clear_dev;
+		}
+	}
+
+	list_add_tail(&dev->dev_list_entry, &scst_dev_list);
+
+	mutex_unlock(&scst_mutex);
 
 	percpu_ref_get(&dev->refcnt);
 
@@ -1074,25 +1181,29 @@ out:
 	TRACE_EXIT_RES(res);
 	return res;
 
-out_del_unlocked:
+out_lock_pr_clear_dev:
 	mutex_lock(&scst_mutex);
-	list_del_init(&dev->dev_list_entry);
 
+out_pr_clear_dev:
 	/* If used as a forwarding source (see also tgt_forward_src). */
 	scst_pr_clear_dev(dev);
 
 out_free_dev:
+	mutex_unlock(&scst_mutex);
+	if (sysfs_del)
+		scst_dev_sysfs_del(dev);
 	dev->remove_completion = &c;
 	percpu_ref_kill(&dev->refcnt);
 	wait_for_completion(&c);
 	scst_free_device(dev);
+	goto out;
 
 out_unlock:
 	mutex_unlock(&scst_mutex);
 	goto out;
 }
 
-static struct scst_device *__scst_lookup_device(struct scsi_device *scsidp)
+static struct scst_device *__scst_lookup_device(const struct scsi_device *scsidp)
 {
 	struct scst_device *d;
 
@@ -1105,10 +1216,42 @@ static struct scst_device *__scst_lookup_device(struct scsi_device *scsidp)
 	return NULL;
 }
 
+static void scst_dev_del_all_luns(struct scst_device *dev)
+{
+	lockdep_assert_held(&scst_mutex);
+
+	/*
+	 * scst_acg_del_lun() drops scst_mutex, so concurrent ACG teardown
+	 * can unlink entries. Restart from the list head every iteration.
+	 */
+	while (!list_empty(&dev->dev_acg_dev_list)) {
+		struct scst_acg_dev *acg_dev =
+			list_first_entry(&dev->dev_acg_dev_list,
+					 struct scst_acg_dev,
+					 dev_acg_dev_list_entry);
+
+		scst_acg_del_lun(acg_dev->acg, acg_dev->lun, true);
+	}
+}
+
+static DECLARE_WAIT_QUEUE_HEAD(scst_devt_dev_waitQ);
+
+static void scst_devt_get(struct scst_dev_type *devt)
+{
+	if (devt != &scst_null_devtype)
+		atomic_inc(&devt->devt_dev_cnt);
+}
+
+static void scst_devt_put(struct scst_dev_type *devt)
+{
+	if (devt != &scst_null_devtype &&
+	    atomic_dec_and_test(&devt->devt_dev_cnt))
+		wake_up_all(&scst_devt_dev_waitQ);
+}
+
 static void scst_unregister_device(struct scsi_device *scsidp)
 {
 	struct scst_device *dev;
-	struct scst_acg_dev *acg_dev, *aa;
 	DECLARE_COMPLETION_ONSTACK(c);
 
 	TRACE_ENTRY();
@@ -1135,10 +1278,7 @@ static void scst_unregister_device(struct scsi_device *scsidp)
 
 	scst_dg_dev_remove_by_dev(dev);
 
-	list_for_each_entry_safe(acg_dev, aa, &dev->dev_acg_dev_list,
-				 dev_acg_dev_list_entry) {
-		scst_acg_del_lun(acg_dev->acg, acg_dev->lun, true);
-	}
+	scst_dev_del_all_luns(dev);
 
 	dev->remove_completion = &c;
 
@@ -1388,7 +1528,6 @@ void scst_unregister_virtual_device(int id,
 				    void *arg)
 {
 	struct scst_device *d, *dev = NULL;
-	struct scst_acg_dev *acg_dev, *aa;
 	DECLARE_COMPLETION_ONSTACK(c);
 
 	TRACE_ENTRY();
@@ -1420,10 +1559,7 @@ void scst_unregister_virtual_device(int id,
 
 	scst_dg_dev_remove_by_dev(dev);
 
-	list_for_each_entry_safe(acg_dev, aa, &dev->dev_acg_dev_list,
-				 dev_acg_dev_list_entry) {
-		scst_acg_del_lun(acg_dev->acg, acg_dev->lun, true);
-	}
+	scst_dev_del_all_luns(dev);
 
 	dev->remove_completion = &c;
 
@@ -1565,6 +1701,17 @@ void scst_unregister_dev_driver(struct scst_dev_type *dev_type)
 	mutex_unlock(&scst_mutex);
 	scst_resume_activity();
 
+	/*
+	 * scst_unregister_device() takes a device off scst_dev_list and drops
+	 * scst_mutex before it switches the device to scst_null_devtype, so
+	 * the loop above can miss a device that still points at dev_type.
+	 * Wait until no device references dev_type anymore. Otherwise the
+	 * dev handler's module, and dev_type with it, can be freed while
+	 * scst_assign_dev_handler() is still using dev->handler.
+	 */
+	wait_event(scst_devt_dev_waitQ,
+		   atomic_read(&dev_type->devt_dev_cnt) == 0);
+
 	scst_devt_sysfs_del(dev_type);
 
 	PRINT_INFO("Device handler \"%s\" for type %d unloaded",
@@ -1645,11 +1792,8 @@ void scst_unregister_virtual_dev_driver(struct scst_dev_type *dev_type)
 	list_del(&dev_type->dev_type_list_entry);
 
 	/* Wait for outstanding sysfs mgmt calls completed */
-	while (dev_type->devt_active_sysfs_works_count > 0) {
-		mutex_unlock(&scst_mutex);
-		msleep(100);
-		mutex_lock(&scst_mutex);
-	}
+	scst_wait_no_sysfs_works(&dev_type->devt_active_sysfs_works_count,
+				 "device handler", dev_type->name);
 
 	mutex_unlock(&scst_mutex);
 
@@ -1761,6 +1905,7 @@ out_wait:
 		 */
 		wait_event(cmd_threads->ioctx_wq,
 			   cmd_threads->io_context_ready);
+		/* Pair with scst_ioctx_get() before sharing the initialized I/O context. */
 		smp_rmb();
 	}
 
@@ -1927,7 +2072,10 @@ int scst_assign_dev_handler(struct scst_device *dev, struct scst_dev_type *handl
 	scst_stop_dev_threads(dev);
 
 assign:
+	if (dev->handler)
+		scst_devt_put(dev->handler);
 	dev->handler = handler;
+	scst_devt_get(handler);
 	dev->threads_num = handler->threads_num;
 	dev->threads_pool_type = handler->threads_pool_type;
 	dev->max_tgt_dev_commands = handler->max_tgt_dev_commands;
@@ -1940,7 +2088,8 @@ assign:
 		if (res != 0) {
 			PRINT_ERROR("New device handler's %s attach() failed: %d",
 				    handler->name, res);
-			goto out;
+			/* attach() didn't complete, so skip detach(). */
+			goto out_put;
 		}
 	}
 
@@ -1990,6 +2139,8 @@ out_detach:
 		TRACE_DBG("Handler's detach() returned");
 	}
 
+out_put:
+	scst_devt_put(handler);
 	dev->handler = &scst_null_devtype;
 	dev->threads_num = scst_null_devtype.threads_num;
 	dev->threads_pool_type = scst_null_devtype.threads_pool_type;
@@ -2118,7 +2269,7 @@ EXPORT_SYMBOL_GPL(scst_get_setup_id);
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 4))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 4))
 static int scst_add(struct device *cdev, struct class_interface *intf)
 #else
 static int scst_add(struct device *cdev)
@@ -2141,7 +2292,7 @@ static int scst_add(struct device *cdev)
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 4))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 4))
 static void scst_remove(struct device *cdev, struct class_interface *intf)
 #else
 static void scst_remove(struct device *cdev)
@@ -2238,6 +2389,11 @@ static inline void __init scst_print_config(void)
 		PRINT_INFO("%s", config);
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=ref */
 static void scst_suspended(struct percpu_ref *ref)
 {
 	WARN_ON_ONCE(ref != &scst_cmd_count && ref != &scst_mcmd_count);
@@ -2253,11 +2409,10 @@ static int __init init_scst(void)
 	TRACE_ENTRY();
 
 	{
-		struct scsi_sense_hdr *shdr;
-		struct scst_order_data *o;
-		struct scst_cmd *c;
+		const struct scst_order_data *o;
+		const struct scst_cmd *c;
 
-		BUILD_BUG_ON(sizeof(*shdr) > SCST_SENSE_BUFFERSIZE);
+		BUILD_BUG_ON(sizeof(struct scsi_sense_hdr) > SCST_SENSE_BUFFERSIZE);
 		BUILD_BUG_ON(sizeof(o->curr_sn) != sizeof(o->expected_sn));
 		BUILD_BUG_ON(sizeof(c->sn) != sizeof(o->expected_sn));
 	}
@@ -2308,34 +2463,64 @@ static int __init init_scst(void)
 	}
 
 /* Used for rarely used or read-mostly on fast path structures */
-#define INIT_CACHEP(p, s) ({						\
-		(p) = KMEM_CACHE(s, SCST_SLAB_FLAGS);			\
-		TRACE_MEM("Slab create: %s at %p size %zd", #s, (p),	\
-			  sizeof(struct s));				\
-		(p);							\
+/*
+ * This argument is a structure or member name used in generated accesses, type expressions and
+ * diagnostic stringification, not an evaluated expression.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_REUSE ; See the contract above. */
+#define INIT_CACHEP(p, s) ({							\
+		struct kmem_cache *__scst_cache =				\
+			KMEM_CACHE(s, SCST_SLAB_FLAGS);				\
+										\
+		(p) = __scst_cache;						\
+		TRACE_MEM("Slab create: %s at %p size %zu", #s, __scst_cache,	\
+			  sizeof(struct s));					\
+		__scst_cache;							\
 	})
 
-#define INIT_CACHEP_USERCOPY(p, s, f) ({				\
-		(p) = KMEM_CACHE_USERCOPY(s, SCST_SLAB_FLAGS, f);	\
-		TRACE_MEM("Slab create: %s at %p size %zd", #s, (p),	\
-			  sizeof(struct s));				\
-		(p);							\
+/*
+ * This argument is a structure or member name used in generated accesses, type expressions and
+ * diagnostic stringification, not an evaluated expression.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_REUSE ; See the contract above. */
+#define INIT_CACHEP_USERCOPY(p, s, f) ({					\
+		struct kmem_cache *__scst_cache =				\
+			KMEM_CACHE_USERCOPY(s, SCST_SLAB_FLAGS, f);		\
+										\
+		(p) = __scst_cache;						\
+		TRACE_MEM("Slab create: %s at %p size %zu", #s, __scst_cache,	\
+			  sizeof(struct s));					\
+		__scst_cache;							\
 	})
 
 /* Used for structures with fast path write access */
-#define INIT_CACHEP_ALIGN(p, s) ({					\
-		(p) = KMEM_CACHE(s,					\
-				 SCST_SLAB_FLAGS | SLAB_HWCACHE_ALIGN);	\
-		TRACE_MEM("Slab create: %s at %p size %zd", #s, (p),	\
-			  sizeof(struct s));				\
-		(p);							\
+/*
+ * This argument is a structure or member name used in generated accesses, type expressions and
+ * diagnostic stringification, not an evaluated expression.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_REUSE ; See the contract above. */
+#define INIT_CACHEP_ALIGN(p, s) ({						\
+		struct kmem_cache *__scst_cache =				\
+			KMEM_CACHE(s, SCST_SLAB_FLAGS | SLAB_HWCACHE_ALIGN);	\
+										\
+		(p) = __scst_cache;						\
+		TRACE_MEM("Slab create: %s at %p size %zu", #s, __scst_cache,	\
+			  sizeof(struct s));					\
+		__scst_cache;							\
 	})
-#define INIT_CACHEP_ALIGN_USERCOPY(p, s, f) ({				\
-		(p) = KMEM_CACHE_USERCOPY(s, SCST_SLAB_FLAGS |		\
-					  SLAB_HWCACHE_ALIGN, f);	\
-		TRACE_MEM("Slab create: %s at %p size %zd", #s, (p),	\
-			  sizeof(struct s));				\
-		(p);							\
+/*
+ * This argument is a structure or member name used in generated accesses, type expressions and
+ * diagnostic stringification, not an evaluated expression.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_REUSE ; See the contract above. */
+#define INIT_CACHEP_ALIGN_USERCOPY(p, s, f) ({					\
+		struct kmem_cache *__scst_cache =				\
+			KMEM_CACHE_USERCOPY(s, SCST_SLAB_FLAGS | SLAB_HWCACHE_ALIGN, f);	\
+										\
+		(p) = __scst_cache;						\
+		TRACE_MEM("Slab create: %s at %p size %zu", #s, __scst_cache,	\
+			  sizeof(struct s));					\
+		__scst_cache;							\
 	})
 
 	res = -ENOMEM;
@@ -2346,7 +2531,7 @@ static int __init init_scst(void)
 	if (!INIT_CACHEP(scst_ua_cachep, scst_tgt_dev_UA))
 		goto out_destroy_mgmt_stub_cache;
 	{
-		struct scst_sense { uint8_t s[SCST_SENSE_BUFFERSIZE]; };
+		struct scst_sense { u8 s[SCST_SENSE_BUFFERSIZE]; };
 		if (!INIT_CACHEP_USERCOPY(scst_sense_cachep, scst_sense, s))
 			goto out_destroy_ua_cache;
 	}
@@ -2424,8 +2609,9 @@ static int __init init_scst(void)
 
 		si_meminfo(&si);
 #if BITS_PER_LONG == 32
-		scst_max_cmd_mem = min((((uint64_t)(si.totalram - si.totalhigh) << PAGE_SHIFT) >> 20) >> 2,
-				       (uint64_t)1 << 30);
+		scst_max_cmd_mem =
+			min((((u64)(si.totalram - si.totalhigh) << PAGE_SHIFT) >> 20) >> 2,
+			    (u64)1 << 30);
 #else
 		scst_max_cmd_mem = (((si.totalram - si.totalhigh) << PAGE_SHIFT) >> 20) >> 2;
 #endif
@@ -2441,7 +2627,7 @@ static int __init init_scst(void)
 		scst_max_dev_cmd_mem = scst_max_cmd_mem * 2 / 5;
 	}
 
-	res = scst_sgv_pools_init(((uint64_t)scst_max_cmd_mem << 10) >> (PAGE_SHIFT - 10), 0);
+	res = scst_sgv_pools_init(((u64)scst_max_cmd_mem << 10) >> (PAGE_SHIFT - 10), 0);
 	if (res != 0)
 		goto out_sysfs_cleanup;
 
@@ -2605,9 +2791,11 @@ static void __exit exit_scst(void)
 
 	rcu_barrier();
 
-#define DEINIT_CACHEP(p) do {		\
-		kmem_cache_destroy(p);	\
-		p = NULL;		\
+#define DEINIT_CACHEP(p) do {							\
+		struct kmem_cache **__scst_cache = &(p);			\
+										\
+		kmem_cache_destroy(*__scst_cache);				\
+		*__scst_cache = NULL;						\
 	} while (0)
 
 	mempool_destroy(scst_mgmt_mempool);

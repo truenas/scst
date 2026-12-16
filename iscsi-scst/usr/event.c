@@ -1,4 +1,11 @@
 /*
+ * The existing GPL notice does not name a version; do not invent an only/or-
+ * later version grant. Defer SPDX conversion pending provenance/maintainer
+ * resolution; this exception covers only the missing tag in this exact existing
+ * source.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
+/*
  *  Event notification code.
  *
  *  Copyright (C) 2005 FUJITA Tomonori <tomof@acm.org>
@@ -36,7 +43,7 @@
 
 #define ISCSI_ISNS_SYSFS_ACCESS_CONTROL_ENABLED	"AccessControl"
 
-#define STATIC_ASSERT(e) ((void)sizeof(int[1-2*!(e)]))
+#define STATIC_ASSERT(e) ((void)sizeof(int[1 - 2 * !(e)]))
 
 static struct sockaddr_nl src_addr, dest_addr;
 
@@ -84,19 +91,20 @@ static int nl_read(int fd, void *data, int len, bool wait)
 	msg.msg_iovlen = 2;
 
 	res = recvmsg(fd, &msg, wait ? 0 : MSG_DONTWAIT);
+	if (res < 0)
+		return -errno;
 	if (res > 0) {
 		res -= NLMSG_HDRLEN;
 		if (res < 0)
 			res = -EPIPE;
 		else if (res < iov[1].iov_len)
-			log_error("read netlink fd (%d) error: received %d"
-				  " bytes but expected %zd bytes (%d)", fd, res,
+			log_error("read netlink fd (%d) error: received %d bytes but expected %zd bytes (%d)",
+				  fd, res,
 				  iov[1].iov_len, len);
 	}
 
 	return res;
 }
-
 
 static int strncasecmp_numwild(const char *name, const char *mask)
 {
@@ -119,7 +127,7 @@ out:
 }
 
 static int send_mgmt_cmd_res(u32 tid, u32 cookie, u32 req_cmd, int result,
-	const char *res_str)
+			     const char *res_str)
 {
 	struct iscsi_kern_mgmt_cmd_res_info cinfo;
 	int res;
@@ -130,16 +138,16 @@ static int send_mgmt_cmd_res(u32 tid, u32 cookie, u32 req_cmd, int result,
 	cinfo.req_cmd = req_cmd;
 	cinfo.result = result;
 
-	if (res_str != NULL)
-		strlcpy(cinfo.value, res_str, sizeof(cinfo.value));
+	if (res_str)
+		iscsi_strscpy(cinfo.value, res_str, sizeof(cinfo.value));
 
 	log_debug(1, "Sending result %d (cookie %d)", result, cookie);
 
 	res = ioctl(ctrl_fd, MGMT_CMD_CALLBACK, &cinfo);
 	if (res != 0) {
 		res = -errno;
-		log_error("Can't send mgmt reply (cookie %d, result %d, "
-			"res %d): %s\n", cookie, result, res, strerror(errno));
+		log_error("Can't send mgmt reply (cookie %d, result %d, res %d): %s\n",
+			  cookie, result, res, strerror(errno));
 	}
 
 	return res;
@@ -163,7 +171,7 @@ static int handle_e_add_target(int fd, const struct iscsi_kern_event *event)
 		1 + NLMSG_ALIGNTO - 1;
 
 	buf = malloc(size);
-	if (buf == NULL) {
+	if (!buf) {
 		log_error("Unable to allocate tmp buffer (size %d)", size);
 		res = -ENOMEM;
 		goto out;
@@ -172,33 +180,35 @@ static int handle_e_add_target(int fd, const struct iscsi_kern_event *event)
 	offs = sprintf(buf, "Target ");
 
 	while (1) {
-		if ((rc = nl_read(fd, &buf[offs], event->param1_size, true)) < 0) {
-			if ((errno == EINTR) || (errno == EAGAIN))
+		rc = nl_read(fd, &buf[offs], event->param1_size, true);
+		if (rc < 0) {
+			if (rc == -EINTR || rc == -EAGAIN)
 				continue;
 			log_error("read netlink fd (%d) failed: %s", fd,
-				strerror(errno));
-			send_mgmt_cmd_res(0, event->cookie, E_ADD_TARGET, -errno, NULL);
+				  strerror(-rc));
+			send_mgmt_cmd_res(0, event->cookie, E_ADD_TARGET, rc, NULL);
 			exit(1);
 		}
 		break;
 	}
 
-	offs += min((unsigned)rc, (unsigned)event->param1_size);
+	offs += min((unsigned int)rc, (unsigned int)event->param1_size);
 	offs += sprintf(&buf[offs], "; ");
 
 	if (event->param2_size > 0) {
 		while (1) {
-			if ((rc = nl_read(fd, &buf[offs], event->param2_size, true)) < 0) {
-				if ((errno == EINTR) || (errno == EAGAIN))
+			rc = nl_read(fd, &buf[offs], event->param2_size, true);
+			if (rc < 0) {
+				if (rc == -EINTR || rc == -EAGAIN)
 					continue;
 				log_error("read netlink fd (%d) failed: %s", fd,
-					strerror(errno));
-				send_mgmt_cmd_res(0, event->cookie, E_ADD_TARGET, -errno, NULL);
+					  strerror(-rc));
+				send_mgmt_cmd_res(0, event->cookie, E_ADD_TARGET, rc, NULL);
 				exit(1);
 			}
 			break;
 		}
-		offs += min((unsigned)rc, (unsigned)event->param2_size);
+		offs += min((unsigned int)rc, (unsigned int)event->param2_size);
 	}
 
 	buf[offs] = '\0';
@@ -230,7 +240,8 @@ static int handle_add_user(struct target *target, int dir,
 			   const char *sysfs_name, char *p, u32 cookie)
 {
 	int res;
-	char *name, *pass;
+	char *name;
+	const char *pass;
 
 	name = config_sep_string(&p);
 	pass = config_sep_string(&p);
@@ -240,8 +251,9 @@ static int handle_add_user(struct target *target, int dir,
 	return res;
 }
 
-static int __handle_add_attr(struct target *target, struct __qelem *attrs_list,
-	const char *sysfs_name_tmpl, char *p, int single_param_only, u32 cookie)
+static int __handle_add_attr(const struct target *target, struct __qelem *attrs_list,
+			     const char *sysfs_name_tmpl, char *p, int single_param_only,
+			     u32 cookie)
 {
 	int res;
 	const char *name = p;
@@ -251,24 +263,24 @@ static int __handle_add_attr(struct target *target, struct __qelem *attrs_list,
 	key = config_sep_string(&p);
 	val = config_sep_string(&p);
 
-	if (target == NULL) {
+	if (!target) {
 		log_error("Target expected for attr %s", name);
 		res = -EINVAL;
 		goto out;
 	}
 
-	if ((key == NULL) || (*key == '\0')) {
+	if (!key || (*key == '\0')) {
 		log_error("Value expected for attr %s", name);
 		res = -EINVAL;
 		goto out;
 	}
 
-	if (val != NULL)
+	if (val)
 		if (*val == '\0')
 			val = NULL;
 
 	if (single_param_only) {
-		if (val != NULL) {
+		if (val) {
 			log_error("Only one value expected for attr %s", key);
 			res = -EINVAL;
 			goto out;
@@ -276,7 +288,7 @@ static int __handle_add_attr(struct target *target, struct __qelem *attrs_list,
 	}
 
 	res = iscsi_attr_create(sizeof(*attr), attrs_list, sysfs_name_tmpl, key,
-			val, 0644, &attr);
+				val, 0644, &attr);
 	if (res != 0) {
 		log_error("Unknown portal %s", key);
 		goto out;
@@ -302,12 +314,12 @@ static int handle_add_attr(struct target *target, char *p, u32 cookie)
 	pp = config_sep_string(&p);
 
 	dir = params_index_by_name_numwild(pp, user_keys);
-	if (dir >= 0)
+	if (dir >= 0) {
 		res = handle_add_user(target, dir, pp, p, cookie);
-	else if (strncasecmp_numwild(ISCSI_ALLOWED_PORTAL_ATTR_NAME, pp) == 0)
+	} else if (strncasecmp_numwild(ISCSI_ALLOWED_PORTAL_ATTR_NAME, pp) == 0) {
 		res = __handle_add_attr(target, &target->allowed_portals,
-				ISCSI_ALLOWED_PORTAL_ATTR_NAME, p, 1, cookie);
-	else {
+					ISCSI_ALLOWED_PORTAL_ATTR_NAME, p, 1, cookie);
+	} else {
 		log_error("Syntax error at %s", pp);
 		res = -EINVAL;
 		goto out;
@@ -317,21 +329,25 @@ out:
 	return res;
 }
 
-static int handle_del_user(struct target *target, int dir, char *p, u32 cookie)
+static int handle_del_user(const struct target *target, int dir, char *p, u32 cookie)
 {
 	int res;
 	char *name;
 
 	name = config_sep_string(&p);
 
-	res = config_account_del((target != NULL) ? target->tid : 0, dir,
-			name, cookie);
+	res = config_account_del((target) ? target->tid : 0, dir,
+				 name, cookie);
 
 	return res;
 }
 
-static int __handle_del_attr(struct target *target, struct __qelem *attrs_list,
-	char *p, u32 cookie)
+/*
+ * Removing boundary attributes through remque also modifies the list head.
+ */
+/* cppcheck-suppress constParameterPointer symbolName=attrs_list */
+static int __handle_del_attr(const struct target *target, struct __qelem *attrs_list,
+			     char *p, u32 cookie)
 {
 	int res;
 	const char *key;
@@ -339,14 +355,14 @@ static int __handle_del_attr(struct target *target, struct __qelem *attrs_list,
 
 	key = config_sep_string(&p);
 
-	if (target == NULL) {
+	if (!target) {
 		log_error("Target expected for attr %s", p);
 		res = -EINVAL;
 		goto out;
 	}
 
 	attr = iscsi_attr_lookup_by_key(attrs_list, key);
-	if (attr == NULL) {
+	if (!attr) {
 		log_error("Unknown portal %s", key);
 		res = -EINVAL;
 		goto out;
@@ -370,12 +386,12 @@ static int handle_del_attr(struct target *target, char *p, u32 cookie)
 	pp = config_sep_string(&p);
 
 	dir = params_index_by_name_numwild(pp, user_keys);
-	if (dir >= 0)
+	if (dir >= 0) {
 		res = handle_del_user(target, dir, p, cookie);
-	else if (strncasecmp_numwild(ISCSI_ALLOWED_PORTAL_ATTR_NAME, pp) == 0)
+	} else if (strncasecmp_numwild(ISCSI_ALLOWED_PORTAL_ATTR_NAME, pp) == 0) {
 		res = __handle_del_attr(target, &target->allowed_portals,
-				p, cookie);
-	else {
+					p, cookie);
+	} else {
 		log_error("Syntax error at %s", pp);
 		res = -EINVAL;
 		goto out;
@@ -402,25 +418,26 @@ static int handle_e_mgmt_cmd(int fd, const struct iscsi_kern_event *event)
 	size = NLMSG_ALIGN(event->param1_size + 1);
 
 	buf = malloc(size);
-	if (buf == NULL) {
+	if (!buf) {
 		log_error("Unable to allocate tmp buffer (size %d)", size);
 		res = -ENOMEM;
 		goto out;
 	}
 
 	while (1) {
-		if ((rc = nl_read(fd, buf, event->param1_size, true)) < 0) {
-			if ((errno == EINTR) || (errno == EAGAIN))
+		rc = nl_read(fd, buf, event->param1_size, true);
+		if (rc < 0) {
+			if (rc == -EINTR || rc == -EAGAIN)
 				continue;
 			log_error("read netlink fd (%d) failed: %s", fd,
-				strerror(errno));
-			send_mgmt_cmd_res(0, event->cookie, E_MGMT_CMD, -errno, NULL);
+				  strerror(-rc));
+			send_mgmt_cmd_res(0, event->cookie, E_MGMT_CMD, rc, NULL);
 			exit(1);
 		}
 		break;
 	}
 
-	buf[min((unsigned)rc, (unsigned)event->param1_size)] = '\0';
+	buf[min((unsigned int)rc, (unsigned int)event->param1_size)] = '\0';
 
 	log_debug(1, "Going to parse %s", buf);
 
@@ -433,7 +450,7 @@ static int handle_e_mgmt_cmd(int fd, const struct iscsi_kern_event *event)
 
 		pp = config_sep_string(&p);
 		target = target_find_by_name(pp);
-		if (target == NULL) {
+		if (!target) {
 			log_error("Target %s not found", pp);
 			res = -ENOENT;
 			goto out_free;
@@ -446,7 +463,7 @@ static int handle_e_mgmt_cmd(int fd, const struct iscsi_kern_event *event)
 
 		pp = config_sep_string(&p);
 		target = target_find_by_name(pp);
-		if (target == NULL) {
+		if (!target) {
 			log_error("Target %s not found", pp);
 			res = -ENOENT;
 			goto out_free;
@@ -469,8 +486,7 @@ static void add_key_mark(char *res_str, int res_str_len, int new_line)
 	int offs = strlen(res_str);
 
 	snprintf(&res_str[offs], res_str_len - offs, "%s%s\n",
-		new_line ? "\n" : "", SCST_SYSFS_KEY_MARK);
-	return;
+		 new_line ? "\n" : "", SCST_SYSFS_KEY_MARK);
 }
 
 static int handle_e_get_attr_value(int fd, const struct iscsi_kern_event *event)
@@ -494,25 +510,26 @@ static int handle_e_get_attr_value(int fd, const struct iscsi_kern_event *event)
 	size = NLMSG_ALIGN(event->param1_size + 1);
 
 	buf = malloc(size);
-	if (buf == NULL) {
+	if (!buf) {
 		log_error("Unable to allocate tmp buffer (size %d)", size);
 		res = -ENOMEM;
 		goto out;
 	}
 
 	while (1) {
-		if ((rc = nl_read(fd, buf, event->param1_size, true)) < 0) {
-			if ((errno == EINTR) || (errno == EAGAIN))
+		rc = nl_read(fd, buf, event->param1_size, true);
+		if (rc < 0) {
+			if (rc == -EINTR || rc == -EAGAIN)
 				continue;
 			log_error("read netlink fd (%d) failed: %s", fd,
-				strerror(errno));
-			send_mgmt_cmd_res(0, event->cookie, E_GET_ATTR_VALUE, -errno, NULL);
+				  strerror(-rc));
+			send_mgmt_cmd_res(0, event->cookie, E_GET_ATTR_VALUE, rc, NULL);
 			exit(1);
 		}
 		break;
 	}
 
-	buf[min((unsigned)rc, (unsigned)event->param1_size)] = '\0';
+	buf[min((unsigned int)rc, (unsigned int)event->param1_size)] = '\0';
 
 	log_debug(1, "Going to parse name %s", buf);
 
@@ -520,54 +537,63 @@ static int handle_e_get_attr_value(int fd, const struct iscsi_kern_event *event)
 
 	p = buf;
 	pp = config_sep_string(&p);
-	if (!((idx = params_index_by_name(pp, target_keys)) < 0)) {
-		if (target == NULL) {
+	idx = params_index_by_name(pp, target_keys);
+	if (idx >= 0) {
+		if (!target) {
 			log_error("Target expected for attr %s", pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 
 		params_val_to_str(target_keys, idx, target->target_params[idx],
-			res_str, sizeof(res_str));
+				  res_str, sizeof(res_str));
 
 		if (target->target_params[idx] != target_keys[idx].local_def)
 			add_key_mark(res_str, sizeof(res_str), 1);
-	} else if (!((idx = params_index_by_name(pp, session_keys)) < 0)) {
-		if (target == NULL) {
+		goto done;
+	}
+
+	idx = params_index_by_name(pp, session_keys);
+	if (idx >= 0) {
+		if (!target) {
 			log_error("Target expected for attr %s", pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 
 		params_val_to_str(session_keys, idx, target->session_params[idx],
-			res_str, sizeof(res_str));
+				  res_str, sizeof(res_str));
 
 		if (target->session_params[idx] != session_keys[idx].local_def)
 			add_key_mark(res_str, sizeof(res_str), 1);
-	} else if (!((idx = params_index_by_name_numwild(pp, user_keys)) < 0)) {
-		struct iscsi_attr *user;
+		goto done;
+	}
+
+	idx = params_index_by_name_numwild(pp, user_keys);
+	if (idx >= 0) {
+		const struct iscsi_attr *user;
 
 		user = account_lookup_by_sysfs_name(target, idx, pp);
-		if (user == NULL) {
+		if (!user) {
 			log_error("Unknown user attribute %s", pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 
 		snprintf(res_str, sizeof(res_str), "%s %s\n", ISCSI_USER_NAME(user),
-			ISCSI_USER_PASS(user));
+			 ISCSI_USER_PASS(user));
 		add_key_mark(res_str, sizeof(res_str), 0);
 	} else if (strncasecmp_numwild(ISCSI_ALLOWED_PORTAL_ATTR_NAME, pp) == 0) {
-		struct iscsi_attr *portal;
+		const struct iscsi_attr *portal;
 
-		if (target == NULL) {
+		if (!target) {
 			log_error("Target expected for attr %s", pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 
 		portal = iscsi_attr_lookup_by_sysfs_name(&target->allowed_portals, pp);
-		if (portal == NULL) {
+		if (!portal) {
 			log_error("Unknown portal attribute %s", pp);
 			res = -EINVAL;
 			goto out_free;
@@ -576,24 +602,24 @@ static int handle_e_get_attr_value(int fd, const struct iscsi_kern_event *event)
 		snprintf(res_str, sizeof(res_str), "%s\n", portal->attr_key);
 		add_key_mark(res_str, sizeof(res_str), 0);
 	} else if (strcasecmp(ISCSI_ENABLED_ATTR_NAME, pp) == 0) {
-		if (target != NULL) {
+		if (target) {
 			log_error("Not NULL target %s for global attribute %s",
-				target->name, pp);
+				  target->name, pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 		snprintf(res_str, sizeof(res_str), "%d\n", iscsi_enabled);
 	} else if (strcasecmp(ISCSI_PER_PORTAL_ACL_ATTR_NAME, pp) == 0) {
-		if (target == NULL) {
+		if (!target) {
 			log_error("Target expected for attr %s", pp);
 			res = -EINVAL;
 			goto out_free;
 		}
-		snprintf(res_str, sizeof(res_str), "%d\n", target->per_portal_acl);
+		snprintf(res_str, sizeof(res_str), "%u\n", target->per_portal_acl);
 		if (target->per_portal_acl)
 			add_key_mark(res_str, sizeof(res_str), 0);
 	} else if (strcasecmp(ISCSI_TARGET_REDIRECTION_ATTR_NAME, pp) == 0) {
-		if (target == NULL) {
+		if (!target) {
 			log_error("Target expected for attr %s", pp);
 			res = -EINVAL;
 			goto out_free;
@@ -604,15 +630,16 @@ static int handle_e_get_attr_value(int fd, const struct iscsi_kern_event *event)
 						ISCSI_TARGET_REDIRECTION_VALUE_PERM;
 			if (target->redirect.port != ISCSI_LISTEN_PORT)
 				snprintf(res_str, sizeof(res_str), "%s:%d %s\n",
-					target->redirect.addr, target->redirect.port, type);
+					 target->redirect.addr, target->redirect.port, type);
 			else
 				snprintf(res_str, sizeof(res_str), "%s %s\n",
-					target->redirect.addr, type);
+					 target->redirect.addr, type);
 			add_key_mark(res_str, sizeof(res_str), 0);
-		} else
+		} else {
 			*res_str = '\0';
+		}
 	} else if (strcasecmp(ISCSI_TARGET_ALIAS_ATTR_NAME, pp) == 0) {
-		if (target == NULL) {
+		if (!target) {
 			log_error("Target expected for attr %s", pp);
 			res = -EINVAL;
 			goto out_free;
@@ -620,34 +647,37 @@ static int handle_e_get_attr_value(int fd, const struct iscsi_kern_event *event)
 		if (target->alias) {
 			snprintf(res_str, sizeof(res_str), "%s\n", target->alias);
 			add_key_mark(res_str, sizeof(res_str), 0);
-		} else
+		} else {
 			*res_str = '\0';
+		}
 	} else if (strcasecmp(ISCSI_ISNS_SERVER_ATTR_NAME, pp) == 0) {
-		if (target != NULL) {
+		if (target) {
 			log_error("Not NULL target %s for global attribute %s",
-				target->name, pp);
+				  target->name, pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 
-		if (isns_server != NULL) {
+		if (isns_server) {
 			snprintf(res_str, sizeof(res_str), "%s %s\n", isns_server,
-				isns_access_control ? ISCSI_ISNS_SYSFS_ACCESS_CONTROL_ENABLED : "");
+				 isns_access_control ?
+				 ISCSI_ISNS_SYSFS_ACCESS_CONTROL_ENABLED : "");
 			add_key_mark(res_str, sizeof(res_str), 0);
-		} else
+		} else {
 			snprintf(res_str, sizeof(res_str), "\n");
+		}
 	} else if (strcasecmp(ISCSI_ISNS_ENTITY_ATTR_NAME, pp) == 0)	{
-		if (target != NULL) {
+		if (target) {
 			log_error("Not NULL target %s for global attribute %s",
-				target->name, pp);
+				  target->name, pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 		snprintf(res_str, sizeof(res_str), "%s", isns_entity_target_name);
 	} else if (strcasecmp(ISCSI_LINK_LOCAL_ATTR_NAME, pp) == 0)	{
-		if (target != NULL) {
+		if (target) {
 			log_error("Not NULL target %s for global attribute %s",
-				target->name, pp);
+				  target->name, pp);
 			res = -EINVAL;
 			goto out_free;
 		}
@@ -655,23 +685,25 @@ static int handle_e_get_attr_value(int fd, const struct iscsi_kern_event *event)
 		if (send_targets_link_local != DEFAULT_SEND_TARGETS_LINK_LOCAL)
 			add_key_mark(res_str, sizeof(res_str), 0);
 	} else if (strcasecmp(ISCSI_INTERNAL_PORTAL_ATTR_NAME, pp) == 0)	{
-		if (target != NULL) {
+		if (target) {
 			log_error("Not NULL target %s for global attribute %s",
-				target->name, pp);
+				  target->name, pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 		if (internal_portal) {
 			snprintf(res_str, sizeof(res_str), "%s\n", internal_portal);
 			add_key_mark(res_str, sizeof(res_str), 0);
-		} else
+		} else {
 			snprintf(res_str, sizeof(res_str), "\n");
+		}
 	} else	{
 		log_error("Unknown attribute %s", pp);
 		res = -EINVAL;
 		goto out_free;
 	}
 
+done:
 	send_mgmt_cmd_res(event->tid, event->cookie, E_GET_ATTR_VALUE, 0, res_str);
 
 out_free:
@@ -681,7 +713,7 @@ out:
 	return res;
 }
 
-static bool is_addr(char *addr)
+static bool is_addr(const char *addr)
 {
 	struct in_addr ia;
 	struct in6_addr ia6;
@@ -693,6 +725,7 @@ static int handle_target_redirect(struct target *target, char *p)
 {
 	int res = 0;
 	char *addr, *type, *t, *port;
+	size_t addr_len;
 	int port_num = ISCSI_LISTEN_PORT;
 	int type_num;
 	union {
@@ -722,24 +755,25 @@ static int handle_target_redirect(struct target *target, char *p)
 	}
 
 	t = strrchr(addr, ']');
-	if (t != NULL)
+	if (t)
 		port = strchr(t, ':');
 	else
 		port = strrchr(addr, ':');
-	if (port != NULL) {
+	if (port) {
 		*port = '\0';
 		port++;
-		port_num = strtol(port, (char **) NULL, 10);
-		if ((port_num <= 0) || (errno == EINVAL)) {
+		port_num = strtol(port, (char **)NULL, 10);
+		if (port_num <= 0 || errno == EINVAL) {
 			log_error("Invalid port %s", port);
 			res = -EINVAL;
 			goto out;
 		}
 	}
 
-	if (strlen(addr) >= sizeof(target->redirect.addr)) {
+	addr_len = strlen(addr);
+	if (addr_len >= sizeof(target->redirect.addr)) {
 		log_error("Too long addr %s, max allowed %zd", addr,
-			sizeof(target->redirect.addr)-1);
+			  sizeof(target->redirect.addr) - 1);
 		res = -ERANGE;
 		goto out;
 	}
@@ -748,10 +782,10 @@ static int handle_target_redirect(struct target *target, char *p)
 		char tmp[sizeof(target->redirect.addr)];
 
 		if (*addr == '[')
-			t = addr+1;
+			t = addr + 1;
 		else
 			t = addr;
-		strlcpy(tmp, t, strchrnul(t, ']')-t+1);
+		iscsi_strscpy(tmp, t, strchrnul(t, ']') - t + 1);
 		if (inet_pton(AF_INET6, tmp, &ia) != 1) {
 			log_error("Invalid addr %s", addr);
 			res = -EINVAL;
@@ -772,10 +806,10 @@ static int handle_target_redirect(struct target *target, char *p)
 	}
 
 	log_info("Target %s %s redirected to %s:%d", target->name,
-		(type_num == ISCSI_STATUS_TGT_MOVED_TEMP) ? "temporarily" : "permanently",
+		 (type_num == ISCSI_STATUS_TGT_MOVED_TEMP) ? "temporarily" : "permanently",
 		addr, port_num);
 
-	strcpy(target->redirect.addr, addr);
+	memcpy(target->redirect.addr, addr, addr_len + 1);
 	target->redirect.port = port_num;
 	target->redirect.type = type_num;
 
@@ -808,40 +842,42 @@ static int handle_e_set_attr_value(int fd, const struct iscsi_kern_event *event)
 		NLMSG_ALIGNTO - 1;
 
 	buf = malloc(size);
-	if (buf == NULL) {
+	if (!buf) {
 		log_error("Unable to allocate tmp buffer (size %d)", size);
 		res = -ENOMEM;
 		goto out;
 	}
 
 	while (1) {
-		if ((rc = nl_read(fd, buf, event->param1_size, true)) < 0) {
-			if ((errno == EINTR) || (errno == EAGAIN))
+		rc = nl_read(fd, buf, event->param1_size, true);
+		if (rc < 0) {
+			if (rc == -EINTR || rc == -EAGAIN)
 				continue;
 			log_error("read netlink fd (%d) failed: %s", fd,
-				strerror(errno));
-			send_mgmt_cmd_res(0, event->cookie, E_SET_ATTR_VALUE, -errno, NULL);
+				  strerror(-rc));
+			send_mgmt_cmd_res(0, event->cookie, E_SET_ATTR_VALUE, rc, NULL);
 			exit(1);
 		}
 		break;
 	}
 
-	offs = min((unsigned)rc, (unsigned)event->param1_size);
+	offs = min((unsigned int)rc, (unsigned int)event->param1_size);
 	offs += sprintf(&buf[offs], " ");
 
 	while (1) {
-		if ((rc = nl_read(fd, &buf[offs], event->param2_size, true)) < 0) {
-			if ((errno == EINTR) || (errno == EAGAIN))
+		rc = nl_read(fd, &buf[offs], event->param2_size, true);
+		if (rc < 0) {
+			if (rc == -EINTR || rc == -EAGAIN)
 				continue;
 			log_error("read netlink fd (%d) failed: %s", fd,
-				strerror(errno));
-			send_mgmt_cmd_res(0, event->cookie, E_SET_ATTR_VALUE, -errno, NULL);
+				  strerror(-rc));
+			send_mgmt_cmd_res(0, event->cookie, E_SET_ATTR_VALUE, rc, NULL);
 			exit(1);
 		}
 		break;
 	}
 
-	offs += min((unsigned)rc, (unsigned)event->param2_size);
+	offs += min((unsigned int)rc, (unsigned int)event->param2_size);
 	buf[offs] = '\0';
 
 	log_debug(1, "Going to parse %s", buf);
@@ -850,11 +886,12 @@ static int handle_e_set_attr_value(int fd, const struct iscsi_kern_event *event)
 
 	p = buf;
 	pp = config_sep_string(&p);
-	if (!((idx = params_index_by_name(pp, target_keys)) < 0)) {
+	idx = params_index_by_name(pp, target_keys);
+	if (idx >= 0) {
 		struct iscsi_param params[target_key_last];
 		struct session *session;
 
-		if (target == NULL) {
+		if (!target) {
 			log_error("Target expected for attr %s", pp);
 			res = -EINVAL;
 			goto out_free;
@@ -872,14 +909,14 @@ static int handle_e_set_attr_value(int fd, const struct iscsi_kern_event *event)
 		res = params_str_to_val(target_keys, idx, pp, &val);
 		if (res < 0) {
 			log_error("Wrong value %s for parameter %s\n",
-				pp, target_keys[idx].name);
+				  pp, target_keys[idx].name);
 			goto out_free;
 		}
 
 		res = params_check_val(target_keys, idx, &val);
 		if (res < 0) {
 			log_error("Wrong value %u for parameter %s\n",
-				val, target_keys[idx].name);
+				  val, target_keys[idx].name);
 			goto out_free;
 		}
 
@@ -889,10 +926,14 @@ static int handle_e_set_attr_value(int fd, const struct iscsi_kern_event *event)
 		params[idx].val = val;
 		list_for_each_entry(session, &target->sessions_list, slist) {
 			kernel_params_set(event->tid, session->sid.id64,
-				key_target, 1 << idx, params);
+					  key_target, 1 << idx, params);
 		}
-	} else if (!((idx = params_index_by_name(pp, session_keys)) < 0)) {
-		if (target == NULL) {
+		goto done;
+	}
+
+	idx = params_index_by_name(pp, session_keys);
+	if (idx >= 0) {
+		if (!target) {
 			log_error("Target expected for attr %s", pp);
 			res = -EINVAL;
 			goto out_free;
@@ -910,23 +951,27 @@ static int handle_e_set_attr_value(int fd, const struct iscsi_kern_event *event)
 		res = params_str_to_val(session_keys, idx, pp, &val);
 		if (res < 0) {
 			log_error("Wrong value %s for parameter %s\n",
-				pp, session_keys[idx].name);
+				  pp, session_keys[idx].name);
 			goto out_free;
 		}
 
 		res = params_check_val(session_keys, idx, &val);
 		if (res < 0) {
 			log_error("Wrong value %u for parameter %s\n",
-				val, session_keys[idx].name);
+				  val, session_keys[idx].name);
 			goto out_free;
 		}
 
 		target->session_params[idx] = val;
-	} else if (!((idx = params_index_by_name_numwild(pp, user_keys)) < 0)) {
-		struct iscsi_attr *user;
+		goto done;
+	}
+
+	idx = params_index_by_name_numwild(pp, user_keys);
+	if (idx >= 0) {
+		const struct iscsi_attr *user;
 
 		user = account_lookup_by_sysfs_name(target, idx, pp);
-		if (user == NULL) {
+		if (!user) {
 			log_error("Unknown user attribute %s", pp);
 			res = -EINVAL;
 			goto out_free;
@@ -936,16 +981,16 @@ static int handle_e_set_attr_value(int fd, const struct iscsi_kern_event *event)
 		if (res != 0)
 			goto out_free;
 	} else if (strncasecmp_numwild(ISCSI_ALLOWED_PORTAL_ATTR_NAME, pp) == 0) {
-		struct iscsi_attr *portal;
+		const struct iscsi_attr *portal;
 
-		if (target == NULL) {
+		if (!target) {
 			log_error("Target expected for attr %s", pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 
 		portal = iscsi_attr_lookup_by_sysfs_name(&target->allowed_portals, pp);
-		if (portal == NULL) {
+		if (!portal) {
 			log_error("Unknown portal attribute %s", pp);
 			res = -EINVAL;
 			goto out_free;
@@ -955,40 +1000,40 @@ static int handle_e_set_attr_value(int fd, const struct iscsi_kern_event *event)
 		if (res != 0)
 			goto out_free;
 	} else if (strcasecmp(ISCSI_ENABLED_ATTR_NAME, pp) == 0) {
-		if (target != NULL) {
+		if (target) {
 			log_error("Not NULL target %s for global attribute %s",
-				target->name, pp);
+				  target->name, pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 		pp = config_sep_string(&p);
-		if (strcmp(pp, "1") == 0)
+		if (strcmp(pp, "1") == 0) {
 			iscsi_enabled = 1;
-		else if (strcmp(pp, "0") == 0)
+		} else if (strcmp(pp, "0") == 0) {
 			iscsi_enabled = 0;
-		else {
+		} else {
 			log_error("Unknown value %s", pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 	} else if (strcasecmp(ISCSI_PER_PORTAL_ACL_ATTR_NAME, pp) == 0) {
-		if (target == NULL) {
+		if (!target) {
 			log_error("Target expected for attr %s", pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 		pp = config_sep_string(&p);
-		if (strcmp(pp, "1") == 0)
+		if (strcmp(pp, "1") == 0) {
 			target->per_portal_acl = 1;
-		else if (strcmp(pp, "0") == 0)
+		} else if (strcmp(pp, "0") == 0) {
 			target->per_portal_acl = 0;
-		else {
+		} else {
 			log_error("Unknown value %s", pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 	} else if (strcasecmp(ISCSI_TARGET_REDIRECTION_ATTR_NAME, pp) == 0) {
-		if (target == NULL) {
+		if (!target) {
 			log_error("Target expected for attr %s", pp);
 			res = -EINVAL;
 			goto out_free;
@@ -999,7 +1044,7 @@ static int handle_e_set_attr_value(int fd, const struct iscsi_kern_event *event)
 	} else if (strcasecmp(ISCSI_TARGET_ALIAS_ATTR_NAME, pp) == 0) {
 		bool alias_changed = false;
 
-		if (target == NULL) {
+		if (!target) {
 			log_error("Target expected for attr %s", pp);
 			res = -EINVAL;
 			goto out_free;
@@ -1014,7 +1059,7 @@ static int handle_e_set_attr_value(int fd, const struct iscsi_kern_event *event)
 		} else {
 			char *newval = strdup(p);
 
-			if (newval == NULL) {
+			if (!newval) {
 				log_error("Unable to duplicate alias name %s", p);
 				res = -ENOMEM;
 				goto out_free;
@@ -1039,24 +1084,23 @@ static int handle_e_set_attr_value(int fd, const struct iscsi_kern_event *event)
 			}
 		}
 	} else if (strcasecmp(ISCSI_ISNS_SERVER_ATTR_NAME, pp) == 0) {
-		if (target != NULL) {
+		if (target) {
 			log_error("Not NULL target %s for global attribute %s",
-				target->name, pp);
+				  target->name, pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 
-		if (isns_server != NULL)
+		if (isns_server)
 			isns_exit();
 
 		pp = config_sep_string(&p);
-		if (*pp == '\0') {
+		if (*pp == '\0')
 			goto done;
-		}
 
 		isns_access_control = 0;
 		isns_server = strdup(pp);
-		if (isns_server == NULL) {
+		if (!isns_server) {
 			log_error("Unable to duplicate iSNS server name %s", pp);
 			res = -ENOMEM;
 			goto out_free;
@@ -1078,13 +1122,13 @@ static int handle_e_set_attr_value(int fd, const struct iscsi_kern_event *event)
 		res = isns_init();
 		if (res == 0) {
 			struct target *t;
-			int rc;
+			int register_status;
 
 			list_for_each_entry(t, &targets_list, tlist) {
 				if (!t->tgt_enabled)
 					continue;
-				rc = isns_target_register(t->name);
-				if (rc < 0) {
+				register_status = isns_target_register(t->name);
+				if (register_status < 0) {
 					/*
 					 * iSNS server can be temporary not
 					 * available.
@@ -1092,32 +1136,33 @@ static int handle_e_set_attr_value(int fd, const struct iscsi_kern_event *event)
 					goto out_free_isns_exit;
 				}
 			}
-		} else
+		} else {
 			goto out_free_server;
+		}
 	} else if (strcasecmp(ISCSI_ISNS_ENTITY_ATTR_NAME, pp) == 0) {
 		pp = config_sep_string(&p);
-		strlcpy(isns_entity_target_name, pp, sizeof(isns_entity_target_name));
+		iscsi_strscpy(isns_entity_target_name, pp, sizeof(isns_entity_target_name));
 	} else if (strcasecmp(ISCSI_LINK_LOCAL_ATTR_NAME, pp) == 0) {
-		if (target != NULL) {
+		if (target) {
 			log_error("Not NULL target %s for global attribute %s",
-				target->name, pp);
+				  target->name, pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 		pp = config_sep_string(&p);
-		if (strcmp(pp, "1") == 0)
+		if (strcmp(pp, "1") == 0) {
 			send_targets_link_local = 1;
-		else if (strcmp(pp, "0") == 0)
+		} else if (strcmp(pp, "0") == 0) {
 			send_targets_link_local = 0;
-		else {
+		} else {
 			log_error("Unknown value %s", pp);
 			res = -EINVAL;
 			goto out_free;
 		}
 	} else if (strcasecmp(ISCSI_INTERNAL_PORTAL_ATTR_NAME, pp) == 0) {
-		if (target != NULL) {
+		if (target) {
 			log_error("Not NULL target %s for global attribute %s",
-				target->name, pp);
+				  target->name, pp);
 			res = -EINVAL;
 			goto out_free;
 		}
@@ -1129,7 +1174,7 @@ static int handle_e_set_attr_value(int fd, const struct iscsi_kern_event *event)
 			/* We have been provided with a string, check the contents. */
 			if (strchr(p, ' ')) {
 				char *portals = strdup(p);
-				char *portal;
+				char *portal, *saveptr;
 
 				if (!portals) {
 					log_error("Memory error (internal_portal)");
@@ -1137,15 +1182,15 @@ static int handle_e_set_attr_value(int fd, const struct iscsi_kern_event *event)
 					goto out_free;
 				}
 
-				portal = strtok(portals, " ");
-				while (portal != NULL) {
+				portal = strtok_r(portals, " ", &saveptr);
+				while (portal) {
 					if (!is_addr(portal)) {
-						free(portals);
 						log_error("Invalid address supplied %s", portal);
+						free(portals);
 						res = -EINVAL;
 						goto out_free;
 					}
-					portal = strtok(NULL, " ");
+					portal = strtok_r(NULL, " ", &saveptr);
 				}
 				free(portals);
 			} else {
@@ -1183,7 +1228,7 @@ out_free_server:
 	goto out;
 }
 
-
+/* Return zero after handling an event, or -EAGAIN when no event is available. */
 int handle_iscsi_events(int fd, bool wait)
 {
 	struct session *session;
@@ -1200,12 +1245,13 @@ int handle_iscsi_events(int fd, bool wait)
 	STATIC_ASSERT(sizeof(event) % NLMSG_ALIGNTO == 0);
 
 retry:
-	if ((rc = nl_read(fd, &event, sizeof(event), wait)) < 0) {
-		if (errno == EAGAIN)
-			return EAGAIN;
-		if (errno == EINTR)
+	rc = nl_read(fd, &event, sizeof(event), wait);
+	if (rc < 0) {
+		if (rc == -EAGAIN)
+			return -EAGAIN;
+		if (rc == -EINTR)
 			goto retry;
-		log_error("read netlink fd (%d) failed: %s", fd, strerror(errno));
+		log_error("read netlink fd (%d) failed: %s", fd, strerror(-rc));
 		exit(1);
 	} else if (rc == 0) {
 		/*
@@ -1250,11 +1296,12 @@ retry:
 
 	case E_ENABLE_TARGET:
 		target = target_find_by_id(event.tid);
-		if (target == NULL) {
+		if (!target) {
 			log_error("Target %d not found", event.tid);
 			rc = -ENOENT;
-		} else
+		} else {
 			rc = 0;
+		}
 		rc |= send_mgmt_cmd_res(event.tid, event.cookie, E_ENABLE_TARGET, rc, NULL);
 		if (rc == 0) {
 			target->tgt_enabled = 1;
@@ -1264,11 +1311,12 @@ retry:
 
 	case E_DISABLE_TARGET:
 		target = target_find_by_id(event.tid);
-		if (target == NULL) {
+		if (!target) {
 			log_error("Target %d not found", event.tid);
 			rc = -ENOENT;
-		} else
+		} else {
 			rc = 0;
+		}
 		rc |= send_mgmt_cmd_res(event.tid, event.cookie, E_DISABLE_TARGET, rc, NULL);
 		if (rc == 0) {
 			target->tgt_enabled = 0;
@@ -1290,15 +1338,15 @@ retry:
 
 	case E_CONN_CLOSE:
 		session = session_find_id(event.tid, event.sid);
-		if (session == NULL) {
+		if (!session) {
 			log_error("Session %#" PRIx64 " not found", event.sid);
 			goto retry;
 		}
 
 		conn = conn_find(session, event.cid);
-		if (conn == NULL) {
-			log_error("Connection %x for session %#" PRIx64 " not "
-				"found", event.cid, event.sid);
+		if (!conn) {
+			log_error("Connection %x for session %#" PRIx64 " not found", event.cid,
+				  event.sid);
 			goto retry;
 		}
 
@@ -1320,10 +1368,10 @@ retry:
 
 int nl_open(void)
 {
-	int nl_fd, res;
+	int fd, res;
 
-	nl_fd = socket(PF_NETLINK, SOCK_RAW, NETLINK_ISCSI_SCST);
-	if (nl_fd == -1) {
+	fd = socket(PF_NETLINK, SOCK_RAW, NETLINK_ISCSI_SCST);
+	if (fd == -1) {
 		log_error("%s %s\n", __func__, strerror(errno));
 		return -1;
 	}
@@ -1338,12 +1386,12 @@ int nl_open(void)
 	dest_addr.nl_pid = 0; /* kernel */
 	dest_addr.nl_groups = 0; /* unicast */
 
-	res = nl_write(nl_fd, NULL, 0);
+	res = nl_write(fd, NULL, 0);
 	if (res < 0) {
 		log_error("%s %d\n", __func__, res);
-		close(nl_fd);
+		close(fd);
 		return res;
 	}
 
-	return nl_fd;
+	return fd;
 }

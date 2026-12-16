@@ -1,4 +1,11 @@
 /*
+ * The existing GPL notice does not name a version; do not invent an only/or-
+ * later version grant. Defer SPDX conversion pending provenance/maintainer
+ * resolution; this exception covers only the missing tag in this exact existing
+ * source.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
+/*
  *  Copyright (C) 2005 FUJITA Tomonori <tomof@acm.org>
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
  *  Copyright (C) 2007 - 2018 Western Digital Corporation
@@ -22,18 +29,22 @@
 
 #include "iscsid.h"
 
-/* Taken from Linux kernel sources */
-size_t strlcpy(char *dest, const char *src, size_t size)
+/* Copy a string without reading beyond size bytes; report truncation. */
+ssize_t iscsi_strscpy(char *dest, const char *src, size_t size)
 {
-	size_t ret = strlen(src);
+	size_t len;
 
-	if (size) {
-		size_t len = (ret >= size) ? size - 1 : ret;
+	if (!size)
+		return -E2BIG;
 
-		memcpy(dest, src, len);
-		dest[len] = '\0';
+	len = strnlen(src, size);
+	if (len == size) {
+		memcpy(dest, src, size - 1);
+		dest[size - 1] = '\0';
+		return -E2BIG;
 	}
-	return ret;
+	memcpy(dest, src, len + 1);
+	return len;
 }
 
 int params_index_by_name(const char *name, const struct iscsi_key *keys)
@@ -80,8 +91,6 @@ void params_set_defaults(unsigned int *params, const struct iscsi_key *keys)
 
 	for (i = 0; keys[i].name; i++)
 		params[i] = keys[i].local_def;
-
-	return;
 }
 
 static int range_val_to_str(unsigned int val, char *str, int len)
@@ -102,10 +111,10 @@ static int bool_val_to_str(unsigned int val, char *str, int len)
 
 	switch (val) {
 	case 0:
-		strlcpy(str, "No", len);
+		iscsi_strscpy(str, "No", len);
 		break;
 	case 1:
-		strlcpy(str, "Yes", len);
+		iscsi_strscpy(str, "Yes", len);
 		break;
 	default:
 		err = -EINVAL;
@@ -190,14 +199,14 @@ static int digest_val_to_str(unsigned int val, char *str, int len)
 	if (val & DIGEST_CRC32C) {
 		len -= pos;
 		pos = snprintf(&str[pos], len, "%s%s",
-			(pos != 0) ? "," : "", "CRC32C");
+			       (pos != 0) ? "," : "", "CRC32C");
 	}
 
 	if (pos >= len)
 		goto out;
 
 	if (pos == 0)
-		pos = snprintf(&str[0], len, "Unknown");
+		snprintf(&str[0], len, "Unknown");
 
 out:
 	return 0;
@@ -213,16 +222,17 @@ static int digest_str_to_val(const char *str, unsigned int *val)
 	do {
 		while ((*p != '\0') && isspace(*p))
 			p++;
-		if (!strncasecmp(p, "None", strlen("None")))
+		if (!strncasecmp(p, "None", strlen("None"))) {
 			*val |= DIGEST_NONE;
-		else if (!strncasecmp(p, "CRC32C", strlen("CRC32C")))
+		} else if (!strncasecmp(p, "CRC32C", strlen("CRC32C"))) {
 			*val |= DIGEST_CRC32C;
-		else {
+		} else {
 			err = -EINVAL;
 			break;
 		}
 
-		if ((q = strchr(p, ',')))
+		q = strchr(p, ',');
+		if (q)
 			p = q + 1;
 	} while (q);
 
@@ -247,9 +257,9 @@ static int digest_set_val(struct iscsi_param *param, int idx, unsigned int *val)
 static int marker_val_to_str(unsigned int val, char *str, int len)
 {
 	if (val == 0)
-		strlcpy(str, "Irrelevant", len);
+		iscsi_strscpy(str, "Irrelevant", len);
 	else
-		strlcpy(str, "Reject", len);
+		iscsi_strscpy(str, "Reject", len);
 
 	return 0;
 }
@@ -282,10 +292,11 @@ int params_str_to_val(const struct iscsi_key *keys, int idx, const char *str,
 	if (!strcmp(":default:", str)) {
 		*val = keys[idx].local_def;
 		return 0;
-	} else if (keys[idx].ops->str_to_val)
+	} else if (keys[idx].ops->str_to_val) {
 		return keys[idx].ops->str_to_val(str, val);
-	else
+	} else {
 		return 0;
+	}
 }
 
 int params_check_val(const struct iscsi_key *keys, int idx, unsigned int *val)
@@ -297,7 +308,7 @@ int params_check_val(const struct iscsi_key *keys, int idx, unsigned int *val)
 }
 
 int params_set_val(struct iscsi_key *keys, struct iscsi_param *param,
-		  int idx, unsigned int *val)
+		   int idx, unsigned int *val)
 {
 	if (keys[idx].ops->set_val)
 		return keys[idx].ops->set_val(param, idx, val);
@@ -342,6 +353,11 @@ static struct iscsi_key_ops marker_ops = {
 	.set_val = marker_set_val,
 };
 
+/*
+ * This macro supplies four separate structure initializer fields from constant-
+ * name tokens.
+ */
+/* checkpatch-suppress-macro COMPLEX_MACRO ; See the contract above. */
 #define	SET_KEY_VALUES(x)	DEFAULT_##x, DEFAULT_##x, MIN_##x, MAX_##x
 
 /*

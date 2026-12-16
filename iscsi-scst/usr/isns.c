@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Userspace and shared ABI headers require portable fixed-width integer types.
+ */
+/* checkpatch-suppress-file PREFER_KERNEL_TYPES ; See the contract above. */
 /*
  * iSNS functions
  *
@@ -34,7 +39,11 @@
 #include "isns_proto.h"
 #include "misc.h"
 
-#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+/*
+ * Userspace/shared protocol constants cannot depend on the kernel BIT macro;
+ * preserve the original int or unsigned-int width.
+ */
+/* checkpatch-suppress-macro BIT_MACRO ; See the contract above. */
 #define BUFSIZE (1 << 18)
 
 struct isns_io {
@@ -63,18 +72,18 @@ static uint16_t scn_listen_port;
 static int isns_fd, scn_listen_fd, scn_fd;
 static struct isns_io isns_rx, scn_rx;
 static char *rxbuf;
-static uint16_t transaction;
+static uint16_t next_transaction;
 static uint32_t current_timeout = 30; /* seconds */
 static char eid[ISCSI_NAME_LEN];
 static uint8_t ip[16]; /* SCST iSCSI supports only one portal */
 static struct sockaddr_storage ss;
 
-int isns_scn_access_allowed(uint32_t tid, char *name)
+int isns_scn_access_allowed(uint32_t tid, const char *name)
 {
 	struct isns_initiator *ini;
 	struct target *target = target_find_by_id(tid);
 
-	if ((isns_server == NULL) || !isns_access_control)
+	if (!isns_server || !isns_access_control)
 		return 1;
 
 	if (!target)
@@ -118,7 +127,8 @@ static int isns_get_ip(int fd)
 	case AF_INET:
 		addr = lss.sin.sin_addr.s_addr;
 
-		ip[10] = ip[11] = 0xff;
+		ip[11] = 0xff;
+		ip[10] = 0xff;
 		ip[15] = 0xff & (addr >> 24);
 		ip[14] = 0xff & (addr >> 16);
 		ip[13] = 0xff & (addr >> 8);
@@ -187,7 +197,7 @@ static void isns_hdr_init(struct isns_hdr *hdr, uint16_t function,
 }
 
 static int isns_tlv_set(struct isns_tlv **tlv, int max_tlv_buflen,
-	uint32_t tag, uint32_t length, void *value)
+			uint32_t tag, uint32_t length, const void *value)
 {
 	int l = length;
 	int res;
@@ -197,7 +207,7 @@ static int isns_tlv_set(struct isns_tlv **tlv, int max_tlv_buflen,
 
 	if (sizeof(struct isns_tlv) + l > max_tlv_buflen) {
 		log_error("Too big tlv len %d (max allowed %d)", l,
-			max_tlv_buflen);
+			  max_tlv_buflen);
 		res = -EOVERFLOW;
 		goto out;
 	}
@@ -217,7 +227,7 @@ out:
 	return res;
 }
 
-static int isns_scn_deregister(char *name)
+static int isns_scn_deregister(const char *name)
 {
 	int err;
 	uint16_t flags, length = 0;
@@ -237,20 +247,20 @@ static int isns_scn_deregister(char *name)
 	max_buf = sizeof(buf) - offsetof(struct isns_hdr, pdu);
 
 	err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_NAME,
-				strlen(name) + 1, name);
+			   strlen(name) + 1, name);
 	if (err < 0)
 		goto out;
 	length += err;
 
 	err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_NAME,
-				strlen(name) + 1, name);
+			   strlen(name) + 1, name);
 	if (err < 0)
 		goto out;
 	length += err;
 
 	flags = ISNS_FLAG_CLIENT | ISNS_FLAG_LAST_PDU | ISNS_FLAG_FIRST_PDU;
 	isns_hdr_init(hdr, ISNS_FUNC_SCN_DEREG, length, flags,
-		      ++transaction, 0);
+		      ++next_transaction, 0);
 
 	err = write(isns_fd, buf, length + sizeof(struct isns_hdr));
 	if (err < 0)
@@ -260,18 +270,17 @@ out:
 	return err;
 }
 
+static inline uint32_t correct_scn_flag_endianness(uint32_t flags)
+{
 #if __BYTE_ORDER == __LITTLE_ENDIAN
-#define correct_scn_flag_endiannes(x)						\
-{								\
-	x = (x & 0x55555555) << 1 | (x & 0xaaaaaaaa) >> 1;	\
-	x = (x & 0x33333333) << 2 | (x & 0xcccccccc) >> 2;	\
-	x = (x & 0x0f0f0f0f) << 4 | (x & 0xf0f0f0f0) >> 4;	\
-	x = (x & 0x00ff00ff) << 8 | (x & 0xff00ff00) >> 8;	\
-	x = (x & 0x0000ffff) << 16 | (x & 0xffff0000) >> 16;	\
-}
-#else
-#define correct_scn_flag_endiannes(x) { }
+	flags = (flags & 0x55555555) << 1 | (flags & 0xaaaaaaaa) >> 1;
+	flags = (flags & 0x33333333) << 2 | (flags & 0xcccccccc) >> 2;
+	flags = (flags & 0x0f0f0f0f) << 4 | (flags & 0xf0f0f0f0) >> 4;
+	flags = (flags & 0x00ff00ff) << 8 | (flags & 0xff00ff00) >> 8;
+	flags = (flags & 0x0000ffff) << 16 | (flags & 0xffff0000) >> 16;
 #endif
+	return flags;
+}
 
 static int isns_scn_register(void)
 {
@@ -282,7 +291,7 @@ static int isns_scn_register(void)
 	struct isns_hdr *hdr = (struct isns_hdr *)buf;
 	int max_buf;
 	struct isns_tlv *tlv;
-	struct target *target;
+	const struct target *target;
 
 	if (list_empty(&targets_list))
 		return 0;
@@ -300,10 +309,10 @@ static int isns_scn_register(void)
 	if (strlen(isns_entity_target_name) < 1) {
 		target = list_entry(targets_list.q_forw, struct target, tlist);
 		err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_NAME,
-			strlen(target->name) + 1, target->name);
+				   strlen(target->name) + 1, target->name);
 	} else {
 		err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_NAME,
-		strlen(isns_entity_target_name) + 1, isns_entity_target_name);
+				   strlen(isns_entity_target_name) + 1, isns_entity_target_name);
 	}
 
 	if (err < 0)
@@ -317,17 +326,17 @@ static int isns_scn_register(void)
 
 	scn_flags = ISNS_SCN_FLAG_INITIATOR | ISNS_SCN_FLAG_OBJECT_REMOVE |
 			ISNS_SCN_FLAG_OBJECT_ADDED | ISNS_SCN_FLAG_OBJECT_UPDATED;
-	correct_scn_flag_endiannes(scn_flags);
+	scn_flags = correct_scn_flag_endianness(scn_flags);
 	scn_flags = htonl(scn_flags);
 
 	err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_SCN_BITMAP,
-				sizeof(scn_flags), &scn_flags);
+			   sizeof(scn_flags), &scn_flags);
 	if (err < 0)
 		goto out;
 	length += err;
 
 	flags = ISNS_FLAG_CLIENT | ISNS_FLAG_LAST_PDU | ISNS_FLAG_FIRST_PDU;
-	isns_hdr_init(hdr, ISNS_FUNC_SCN_REG, length, flags, ++transaction, 0);
+	isns_hdr_init(hdr, ISNS_FUNC_SCN_REG, length, flags, ++next_transaction, 0);
 
 	err = write(isns_fd, buf, length + sizeof(struct isns_hdr));
 	if (err < 0)
@@ -337,14 +346,14 @@ out:
 	return err;
 }
 
-static int isns_attr_query(char *name)
+static int isns_attr_query(const char *name)
 {
 	int err;
 	uint16_t flags, length = 0;
 	char buf[4096];
 	struct isns_hdr *hdr = (struct isns_hdr *)buf;
 	struct isns_tlv *tlv;
-	struct target *target;
+	const struct target *target;
 	uint32_t node = htonl(ISNS_NODE_INITIATOR);
 	struct isns_qry_mgmt *mgmt;
 	int max_buf;
@@ -367,22 +376,22 @@ static int isns_attr_query(char *name)
 	tlv = (struct isns_tlv *)hdr->pdu;
 	max_buf = sizeof(buf) - offsetof(struct isns_hdr, pdu);
 
-	if (name)
+	if (name) {
 		snprintf(mgmt->name, sizeof(mgmt->name), "%s", name);
-	else {
+	} else {
 		mgmt->name[0] = '\0';
 		target = list_entry(targets_list.q_forw, struct target, tlist);
 		name = target->name;
 	}
 
 	err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_NAME,
-				strlen(name) + 1, name);
+			   strlen(name) + 1, name);
 	if (err < 0)
 		goto out;
 	length += err;
 
 	err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_NODE_TYPE,
-				sizeof(node), &node);
+			   sizeof(node), &node);
 	if (err < 0)
 		goto out;
 	length += err;
@@ -409,8 +418,8 @@ static int isns_attr_query(char *name)
 
 	flags = ISNS_FLAG_CLIENT | ISNS_FLAG_LAST_PDU | ISNS_FLAG_FIRST_PDU;
 	isns_hdr_init(hdr, ISNS_FUNC_DEV_ATTR_QRY, length, flags,
-		      ++transaction, 0);
-	mgmt->transaction = transaction;
+		      ++next_transaction, 0);
+	mgmt->transaction = next_transaction;
 
 	err = write(isns_fd, buf, length + sizeof(struct isns_hdr));
 	if (err < 0)
@@ -427,7 +436,7 @@ static int isns_deregister(void)
 	char buf[4096];
 	struct isns_hdr *hdr = (struct isns_hdr *)buf;
 	struct isns_tlv *tlv;
-	struct target *target;
+	const struct target *target;
 	int max_buf;
 
 	if (list_empty(&targets_list))
@@ -446,7 +455,7 @@ static int isns_deregister(void)
 	target = list_entry(targets_list.q_forw, struct target, tlist);
 
 	err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_NAME,
-				strlen(target->name) + 1, target->name);
+			   strlen(target->name) + 1, target->name);
 	if (err < 0)
 		goto out;
 	length += err;
@@ -457,14 +466,14 @@ static int isns_deregister(void)
 	length += err;
 
 	err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ENTITY_IDENTIFIER,
-				strlen(eid) + 1, eid);
+			   strlen(eid) + 1, eid);
 	if (err < 0)
 		goto out;
 	length += err;
 
 	flags = ISNS_FLAG_CLIENT | ISNS_FLAG_LAST_PDU | ISNS_FLAG_FIRST_PDU;
 	isns_hdr_init(hdr, ISNS_FUNC_DEV_DEREG, length, flags,
-		      ++transaction, 0);
+		      ++next_transaction, 0);
 
 	err = write(isns_fd, buf, length + sizeof(struct isns_hdr));
 	if (err < 0)
@@ -473,7 +482,7 @@ out:
 	return err;
 }
 
-int isns_target_register(char *name)
+int isns_target_register(const char *name)
 {
 	char buf[4096];
 	uint16_t flags = 0, length = 0;
@@ -482,11 +491,12 @@ int isns_target_register(char *name)
 	uint32_t port = htonl(server_port);
 	uint32_t node = htonl(ISNS_NODE_TARGET);
 	uint32_t type = htonl(2);
-	struct target *target, *alias_target;
+	const struct target *target;
+	struct target *alias_target;
 	int err, initial = list_length_is_one(&targets_list);
 	int max_buf;
 
-	if (isns_server == NULL)
+	if (!isns_server)
 		return 0;
 
 	if (!isns_fd) {
@@ -503,17 +513,17 @@ int isns_target_register(char *name)
 	if (strlen(isns_entity_target_name) < 1) {
 		target = list_entry(targets_list.q_forw, struct target, tlist);
 		err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_NAME,
-				strlen(target->name) + 1, target->name);
+				   strlen(target->name) + 1, target->name);
 	} else {
 		err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_NAME,
-				strlen(isns_entity_target_name) + 1, isns_entity_target_name);
+				   strlen(isns_entity_target_name) + 1, isns_entity_target_name);
 	}
 	if (err < 0)
 		goto out;
 	length += err;
 
 	err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ENTITY_IDENTIFIER,
-				strlen(eid) + 1, eid);
+			   strlen(eid) + 1, eid);
 	if (err < 0)
 		goto out;
 	length += err;
@@ -524,26 +534,26 @@ int isns_target_register(char *name)
 	length += err;
 
 	err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ENTITY_IDENTIFIER,
-				strlen(eid) + 1, eid);
+			   strlen(eid) + 1, eid);
 	if (err < 0)
 		goto out;
 	length += err;
 
 	if (initial) {
 		err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ENTITY_PROTOCOL,
-					sizeof(type), &type);
+				   sizeof(type), &type);
 		if (err < 0)
 			goto out;
 		length += err;
 
 		err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_PORTAL_IP_ADDRESS,
-					sizeof(ip), &ip);
+				   sizeof(ip), &ip);
 		if (err < 0)
 			goto out;
 		length += err;
 
 		err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_PORTAL_PORT,
-					sizeof(port), &port);
+				   sizeof(port), &port);
 		if (err < 0)
 			goto out;
 		length += err;
@@ -554,7 +564,7 @@ int isns_target_register(char *name)
 			uint32_t sport = htonl(scn_listen_port);
 
 			err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_SCN_PORT,
-						sizeof(sport), &sport);
+					   sizeof(sport), &sport);
 			if (err < 0)
 				goto out;
 			length += err;
@@ -562,28 +572,28 @@ int isns_target_register(char *name)
 	}
 
 	err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_NAME,
-				strlen(name) + 1, name);
+			   strlen(name) + 1, name);
 	if (err < 0)
 		goto out;
 	length += err;
 
 	if (alias_target && alias_target->alias) {
 		err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_ALIAS,
-					strlen(alias_target->alias) + 1, alias_target->alias);
+				   strlen(alias_target->alias) + 1, alias_target->alias);
 		if (err < 0)
 			goto out;
 		length += err;
 	}
 
 	err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_NODE_TYPE,
-				sizeof(node), &node);
+			   sizeof(node), &node);
 	if (err < 0)
 		goto out;
 	length += err;
 
 	flags |= ISNS_FLAG_CLIENT | ISNS_FLAG_LAST_PDU | ISNS_FLAG_FIRST_PDU;
 	isns_hdr_init(hdr, ISNS_FUNC_DEV_ATTR_REG, length, flags,
-		      ++transaction, 0);
+		      ++next_transaction, 0);
 
 	err = write(isns_fd, buf, length + sizeof(struct isns_hdr));
 	if (err < 0)
@@ -606,12 +616,16 @@ static void free_all_acl(struct target *target)
 
 	while (!list_empty(&target->isns_head)) {
 		ini = list_entry(target->isns_head.q_forw, typeof(*ini), ilist);
+		/*
+		 * list_del calls remque before free. The next iteration reads the updated head.
+		 * clang-suppress unix.Malloc: Use of memory after it is released
+		 */
 		list_del(&ini->ilist);
 		free(ini);
 	}
 }
 
-int isns_target_deregister(char *name)
+int isns_target_deregister(const char *name)
 {
 	char buf[4096];
 	uint16_t flags, length = 0;
@@ -625,7 +639,7 @@ int isns_target_deregister(char *name)
 	if (target)
 		free_all_acl(target);
 
-	if (isns_server == NULL)
+	if (!isns_server)
 		return 0;
 
 	if (!isns_fd) {
@@ -641,7 +655,7 @@ int isns_target_deregister(char *name)
 	max_buf = sizeof(buf) - offsetof(struct isns_hdr, pdu);
 
 	err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_NAME,
-				strlen(name) + 1, name);
+			   strlen(name) + 1, name);
 	if (err < 0)
 		goto out;
 	length += err;
@@ -653,13 +667,13 @@ int isns_target_deregister(char *name)
 
 	if (last) {
 		err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ENTITY_IDENTIFIER,
-					strlen(eid) + 1, eid);
+				   strlen(eid) + 1, eid);
 		if (err < 0)
 			goto out;
 		length += err;
 	} else {
 		err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_NAME,
-					strlen(name) + 1, name);
+				   strlen(name) + 1, name);
 		if (err < 0)
 			goto out;
 		length += err;
@@ -667,7 +681,7 @@ int isns_target_deregister(char *name)
 
 	flags = ISNS_FLAG_CLIENT | ISNS_FLAG_LAST_PDU | ISNS_FLAG_FIRST_PDU;
 	isns_hdr_init(hdr, ISNS_FUNC_DEV_DEREG, length, flags,
-		      ++transaction, 0);
+		      ++next_transaction, 0);
 
 	err = write(isns_fd, buf, length + sizeof(struct isns_hdr));
 	if (err < 0)
@@ -680,11 +694,11 @@ out:
 	return err;
 }
 
-static int recv_hdr(int fd, struct isns_io *rx, struct isns_hdr *hdr)
+static int recv_hdr(int fd, struct isns_io *rx, const struct isns_hdr *hdr)
 {
-	int err;
-
 	if (rx->offset < sizeof(*hdr)) {
+		int err;
+
 		err = read(fd, rx->buf + rx->offset,
 			   sizeof(*hdr) - rx->offset);
 		if (err < 0) {
@@ -693,8 +707,9 @@ static int recv_hdr(int fd, struct isns_io *rx, struct isns_hdr *hdr)
 			log_error("header read error %d %d %s %d",
 				  fd, err, strerror(errno), rx->offset);
 			return -1;
-		} else if (err == 0)
+		} else if (err == 0) {
 			return -1;
+		}
 
 		log_debug(1, "header %d %d bytes!", fd, err);
 		rx->offset += err;
@@ -708,16 +723,18 @@ static int recv_hdr(int fd, struct isns_io *rx, struct isns_hdr *hdr)
 	return 0;
 }
 
-#define get_hdr_param(hdr, function, length, flags, transaction, sequence)	\
-{										\
-	function = ntohs(hdr->function);					\
-	length = ntohs(hdr->length);						\
-	flags = ntohs(hdr->flags);						\
-	transaction = ntohs(hdr->transaction);					\
-	sequence = ntohs(hdr->sequence);					\
+static inline void get_hdr_param(const struct isns_hdr *hdr, uint16_t *function,
+				 uint16_t *length, uint16_t *flags,
+				 uint16_t *transaction, uint16_t *sequence)
+{
+	*function = ntohs(hdr->function);
+	*length = ntohs(hdr->length);
+	*flags = ntohs(hdr->flags);
+	*transaction = ntohs(hdr->transaction);
+	*sequence = ntohs(hdr->sequence);
 }
 
-static int recv_pdu(int fd, struct isns_io *rx, struct isns_hdr *hdr)
+static int recv_pdu(int fd, struct isns_io *rx, const struct isns_hdr *hdr)
 {
 	uint16_t function, length, flags, transaction, sequence;
 	int err;
@@ -727,7 +744,7 @@ static int recv_pdu(int fd, struct isns_io *rx, struct isns_hdr *hdr)
 		return err;
 
 	/* Now we got a complete header */
-	get_hdr_param(hdr, function, length, flags, transaction, sequence);
+	get_hdr_param(hdr, &function, &length, &flags, &transaction, &sequence);
 	log_debug(1, "got a header %x %u %x %u %u", function, length, flags,
 		  transaction, sequence);
 
@@ -745,8 +762,9 @@ static int recv_pdu(int fd, struct isns_io *rx, struct isns_hdr *hdr)
 			log_error("pdu read error %d %d %s %d",
 				  fd, err, strerror(errno), rx->offset);
 			return -1;
-		} else if (err == 0)
+		} else if (err == 0) {
 			return -1;
+		}
 
 		log_debug(1, "pdu %u %u", fd, err);
 		rx->offset += err;
@@ -766,37 +784,51 @@ static int recv_pdu(int fd, struct isns_io *rx, struct isns_hdr *hdr)
 #define print_unknown_pdu(hdr)						\
 {									\
 	uint16_t function, length, flags, transaction, sequence;	\
-	get_hdr_param(hdr, function, length, flags, transaction,	\
-		      sequence)						\
+	get_hdr_param(hdr, &function, &length, &flags, &transaction,	\
+		      &sequence);					\
 	log_error("%s %d: unknown function %x %u %x %u %u",		\
 		  __func__, __LINE__,				\
 		  function, length, flags, transaction, sequence);	\
 }
 
+/* Validate the complete payload before a handler changes names or ACLs. */
+static bool isns_tlvs_valid(const struct isns_tlv *tlv, size_t length)
+{
+	while (length) {
+		uint32_t vlen;
+
+		if (length < sizeof(*tlv))
+			return false;
+		vlen = ntohl(tlv->length);
+		if (vlen > length - sizeof(*tlv) || vlen % ISNS_ALIGN != 0)
+			return false;
+		length -= sizeof(*tlv) + vlen;
+		tlv = (const struct isns_tlv *)((const char *)tlv->value + vlen);
+	}
+	return true;
+}
+
 static char *print_scn_pdu(struct isns_hdr *hdr)
 {
 	struct isns_tlv *tlv = (struct isns_tlv *)hdr->pdu;
-	uint16_t function __attribute__((unused));
 	uint16_t length;
-	uint16_t flags __attribute__((unused));
-	uint16_t transaction __attribute__((unused));
-	uint16_t sequence __attribute__((unused));
 	char *name = NULL;
 
-	get_hdr_param(hdr, function, length, flags, transaction, sequence);
+	length = ntohs(hdr->length);
+	if (!isns_tlvs_valid(tlv, length)) {
+		log_error("Malformed iSNS SCN attributes");
+		return NULL;
+	}
 
 	while (length) {
 		uint32_t vlen = ntohl(tlv->length);
-
-		if (vlen + sizeof(*tlv) > length)
-			vlen = length - sizeof(*tlv);
 
 		if (vlen < 4)
 			goto next;
 
 		switch (ntohl(tlv->tag)) {
 		case ISNS_ATTR_ISCSI_NAME:
-			((char *)tlv->value)[vlen-1] = '\0';
+			((char *)tlv->value)[vlen - 1] = '\0';
 			log_debug(3, "scn name: %u, %s", vlen, (char *)tlv->value);
 			if (!name)
 				name = (char *)tlv->value;
@@ -823,17 +855,15 @@ next:
 static void qry_rsp_handle(struct isns_hdr *hdr)
 {
 	struct isns_tlv *tlv;
-	uint16_t function __attribute__((unused));
-	uint16_t flags __attribute__((unused));
-	uint16_t sequence __attribute__((unused));
 	uint16_t length, transaction;
-	uint32_t status = (uint32_t) (*hdr->pdu);
+	uint32_t status;
 	struct isns_qry_mgmt *mgmt, *n;
 	struct target *target;
 	struct isns_initiator *ini;
 	char *name = NULL;
 
-	get_hdr_param(hdr, function, length, flags, transaction, sequence);
+	length = ntohs(hdr->length);
+	transaction = ntohs(hdr->transaction);
 
 	list_for_each_entry_safe(mgmt, n, &qry_list, qlist) {
 		if (mgmt->transaction == transaction) {
@@ -848,10 +878,23 @@ static void qry_rsp_handle(struct isns_hdr *hdr)
 	return;
 
 found:
+	if (length < sizeof(status)) {
+		log_error("Short iSNS query response status");
+		goto free_qry_mgmt;
+	}
+	status = ntohl(*hdr->pdu);
 	if (status) {
 		log_error("%s %d: error response %u",
 			  __func__, __LINE__, status);
 
+		goto free_qry_mgmt;
+	}
+
+	/* Skip the status only after proving that it is present. */
+	tlv = (struct isns_tlv *)((char *)hdr->pdu + sizeof(status));
+	length -= sizeof(status);
+	if (!isns_tlvs_valid(tlv, length)) {
+		log_error("Malformed iSNS query response attributes");
 		goto free_qry_mgmt;
 	}
 
@@ -870,28 +913,19 @@ found:
 
 	free_all_acl(target);
 
-	/* skip status */
-	if (length < 4)
-		goto free_qry_mgmt;
-	tlv = (struct isns_tlv *)((char *)hdr->pdu + 4);
-	length -= 4;
-
 	while (length) {
 		uint32_t vlen = ntohl(tlv->length);
-
-		if (vlen + sizeof(*tlv) > length)
-			vlen = length - sizeof(*tlv);
 
 		if (vlen < 4)
 			goto next;
 
 		switch (ntohl(tlv->tag)) {
 		case ISNS_ATTR_ISCSI_NAME:
-			((char *)tlv->value)[vlen-1] = '\0';
+			((char *)tlv->value)[vlen - 1] = '\0';
 			name = (char *)tlv->value;
 			break;
 		case ISNS_ATTR_ISCSI_NODE_TYPE:
-			if (ntohl(*(tlv->value)) == ISNS_NODE_INITIATOR && name) {
+			if (ntohl(*tlv->value) == ISNS_NODE_INITIATOR && name) {
 				log_debug(3, "%s %d: %s", __func__, __LINE__,
 					  (char *)name);
 				ini = malloc(sizeof(*ini));
@@ -900,8 +934,9 @@ found:
 				snprintf(ini->name, sizeof(ini->name), "%s",
 					 name);
 				list_add_tail(&ini->ilist, &target->isns_head);
-			} else
+			} else {
 				name = NULL;
+			}
 			break;
 		default:
 			name = NULL;
@@ -923,13 +958,9 @@ int isns_handle(int is_timeout)
 	struct isns_io *rx = &isns_rx;
 	struct isns_hdr *hdr = (struct isns_hdr *)rx->buf;
 	uint16_t function;
-	uint16_t length __attribute__((unused));
-	uint16_t flags __attribute__((unused));
-	uint16_t transaction __attribute__((unused));
-	uint16_t sequence __attribute__((unused));
 	char *name = NULL;
 
-	if (isns_server == NULL)
+	if (!isns_server)
 		return 0;
 
 	if (is_timeout)
@@ -947,7 +978,7 @@ int isns_handle(int is_timeout)
 		return err;
 	}
 
-	get_hdr_param(hdr, function, length, flags, transaction, sequence);
+	function = ntohs(hdr->function);
 
 	switch (function) {
 	case ISNS_FUNC_DEV_ATTR_REG_RSP:
@@ -983,7 +1014,7 @@ static int scn_accept_connection(void)
 	socklen_t slen;
 	int fd, err, opt = 1;
 
-	if (isns_server == NULL) {
+	if (!isns_server) {
 		/*
 		 * Sometimes we have (leftover?) events after disable iSNS
 		 * server, so ignore them
@@ -1013,7 +1044,7 @@ out:
 	return 0;
 }
 
-static int send_scn_rsp(char *name, uint16_t transaction)
+static int send_scn_rsp(const char *name, uint16_t transaction)
 {
 	char buf[1024];
 	struct isns_hdr *hdr = (struct isns_hdr *)buf;
@@ -1028,7 +1059,7 @@ static int send_scn_rsp(char *name, uint16_t transaction)
 	length += 4;
 
 	err = isns_tlv_set(&tlv, max_buf - length, ISNS_ATTR_ISCSI_NAME,
-				strlen(name) + 1, name);
+			   strlen(name) + 1, name);
 	if (err < 0)
 		goto out;
 	length += err;
@@ -1050,10 +1081,7 @@ int isns_scn_handle(int is_accept)
 	struct isns_io *rx = &scn_rx;
 	struct isns_hdr *hdr = (struct isns_hdr *)rx->buf;
 	uint16_t function, transaction;
-	uint16_t length __attribute__((unused));
-	uint16_t flags __attribute__((unused));
-	uint16_t sequence __attribute__((unused));
-	char *name = NULL;
+	const char *name = NULL;
 
 	log_debug(3, "%s %d: %d", __func__, __LINE__, is_accept);
 
@@ -1072,7 +1100,8 @@ int isns_scn_handle(int is_accept)
 		return err;
 	}
 
-	get_hdr_param(hdr, function, length, flags, transaction, sequence);
+	function = ntohs(hdr->function);
+	transaction = ntohs(hdr->transaction);
 
 	switch (function) {
 	case ISNS_FUNC_SCN:
@@ -1131,6 +1160,12 @@ static int scn_init(void)
 	}
 
 	/* protocol independent way ? */
+	/*
+	 * getsockname succeeded on this bound Internet socket and filled the family before its
+	 * port is selected.
+	 * clang-suppress core.UndefinedBinaryOperatorResult: The left operand of '==' is a
+	 * garbage value
+	 */
 	if (lss.sa.sa_family == AF_INET6)
 		scn_listen_port = ntohs(lss.sin6.sin6_port);
 	else
@@ -1139,9 +1174,9 @@ static int scn_init(void)
 	log_info("scn listen port %u %d %d\n", scn_listen_port, fd, err);
 
 out_close:
-	if (err)
+	if (err) {
 		close(fd);
-	else {
+	} else {
 		scn_listen_fd = fd;
 		isns_set_fd(isns_fd, scn_listen_fd, scn_fd);
 	}
@@ -1162,7 +1197,7 @@ int isns_init(void)
 	err = getaddrinfo(isns_server, (char *)&port, &hints, &res);
 	if (err) {
 		log_error("getaddrinfo error: %s, %s", get_error_str(err),
-			isns_server);
+			  isns_server);
 		goto out;
 	}
 	memcpy(&ss, res->ai_addr, sizeof(*res->ai_addr));
@@ -1202,7 +1237,7 @@ void isns_exit(void)
 {
 	struct target *target;
 
-	if (isns_server == NULL)
+	if (!isns_server)
 		goto out;
 
 	if (!isns_fd)

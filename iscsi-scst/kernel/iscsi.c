@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  Copyright (C) 2002 - 2003 Ardis Technologies <roman@ardistech.com>
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
@@ -59,7 +60,7 @@ static struct page *dummy_page;
 static struct scatterlist dummy_sg[1];
 
 static void cmnd_remove_data_wait_hash(struct iscsi_cmnd *cmnd);
-static void iscsi_send_task_mgmt_resp(struct iscsi_cmnd *req, int status, bool dropped);
+static void iscsi_send_task_mgmt_resp(struct iscsi_cmnd *req, int status, bool drop);
 static void iscsi_check_send_delayed_tm_resp(struct iscsi_session *sess);
 static void req_cmnd_release(struct iscsi_cmnd *req);
 static int cmnd_insert_data_wait_hash(struct iscsi_cmnd *cmnd);
@@ -125,7 +126,7 @@ static inline int cmnd_read_size(struct iscsi_cmnd *cmnd)
 
 		ahdr = (struct iscsi_ahs_hdr *)cmnd->pdu.ahs;
 		if (ahdr) {
-			uint8_t *p = (uint8_t *)ahdr;
+			u8 *p = (u8 *)ahdr;
 			unsigned int size = 0;
 
 			do {
@@ -589,6 +590,11 @@ void req_cmnd_release_force(struct iscsi_cmnd *req)
 	}
 	spin_unlock_bh(&conn->write_list_lock);
 
+	/*
+	 * LIST_HEAD initializes both links. On the reported empty path the safe iterator reaches
+	 * its sentinel without visiting an element.
+	 * clang-suppress core.uninitialized.Assign: Assigned value is uninitialized
+	 */
 	list_for_each_entry_safe(rsp, t, &cmds_list, write_list_entry) {
 		TRACE_MGMT_DBG("Putting write rsp %p", rsp);
 		list_del(&rsp->write_list_entry);
@@ -824,7 +830,7 @@ static void iscsi_set_resid_no_scst_cmd(struct iscsi_cmnd *rsp)
 	struct iscsi_scsi_cmd_hdr *req_hdr = cmnd_hdr(req);
 	struct iscsi_scsi_rsp_hdr *rsp_hdr =
 		(struct iscsi_scsi_rsp_hdr *)&rsp->pdu.bhs;
-	int resid, out_resid;
+	int resid;
 
 	TRACE_ENTRY();
 
@@ -836,7 +842,8 @@ static void iscsi_set_resid_no_scst_cmd(struct iscsi_cmnd *rsp)
 
 	if ((req_hdr->flags & ISCSI_CMD_READ) &&
 	    (req_hdr->flags & ISCSI_CMD_WRITE)) {
-		out_resid = req->not_received_data_len;
+		int out_resid = req->not_received_data_len;
+
 		if (out_resid > 0) {
 			rsp_hdr->flags |= ISCSI_FLG_RESIDUAL_UNDERFLOW;
 			rsp_hdr->residual_count = cpu_to_be32(out_resid);
@@ -876,7 +883,7 @@ void iscsi_set_resid(struct iscsi_cmnd *rsp)
 {
 	struct iscsi_cmnd *req = rsp->parent_req;
 	struct scst_cmd *scst_cmd = req->scst_cmd;
-	struct iscsi_scsi_cmd_hdr *req_hdr;
+	const struct iscsi_scsi_cmd_hdr *req_hdr;
 	struct iscsi_scsi_rsp_hdr *rsp_hdr;
 	int resid, out_resid;
 
@@ -930,8 +937,7 @@ EXPORT_SYMBOL(iscsi_set_resid);
 static void send_data_rsp(struct iscsi_cmnd *req, u8 status, int send_status)
 {
 	struct iscsi_cmnd *rsp;
-	struct iscsi_scsi_cmd_hdr *req_hdr = cmnd_hdr(req);
-	struct iscsi_data_in_hdr *rsp_hdr;
+	const struct iscsi_scsi_cmd_hdr *req_hdr = cmnd_hdr(req);
 	u32 pdusize, size, offset, sn;
 	LIST_HEAD(send);
 
@@ -943,6 +949,8 @@ static void send_data_rsp(struct iscsi_cmnd *req, u8 status, int send_status)
 	sn = 0;
 
 	while (1) {
+		struct iscsi_data_in_hdr *rsp_hdr;
+
 		rsp = iscsi_alloc_rsp(req);
 		TRACE_DBG("rsp %p", rsp);
 		rsp->sg = req->sg;
@@ -1052,18 +1060,18 @@ struct iscsi_cmnd *create_status_rsp(struct iscsi_cmnd *req, int status, const u
 }
 EXPORT_SYMBOL(create_status_rsp);
 
-static void iscsi_tcp_send_data_rsp(struct iscsi_cmnd *req, u8 *sense, int sense_len, u8 status,
-				    int is_send_status)
+static void iscsi_tcp_send_data_rsp(struct iscsi_cmnd *req, const u8 *sense, int sense_len,
+				    u8 status, int is_send_status)
 {
 	if (status != SAM_STAT_CHECK_CONDITION &&
 	    (cmnd_hdr(req)->flags & (ISCSI_CMD_WRITE | ISCSI_CMD_READ)) !=
 			(ISCSI_CMD_WRITE | ISCSI_CMD_READ)) {
 		send_data_rsp(req, status, is_send_status);
 	} else {
-		struct iscsi_cmnd *rsp;
-
 		send_data_rsp(req, 0, 0);
 		if (is_send_status) {
+			struct iscsi_cmnd *rsp;
+
 			rsp = create_status_rsp(req, status, sense, sense_len);
 			iscsi_cmnd_init_write(rsp, 0);
 		}
@@ -1086,7 +1094,8 @@ static int iscsi_set_prelim_r2t_len_to_receive(struct iscsi_cmnd *req)
 	if (req_hdr->flags & ISCSI_CMD_FINAL) {
 		if (req_hdr->flags & ISCSI_CMD_WRITE)
 			iscsi_set_not_received_data_len(req,
-					be32_to_cpu(req_hdr->data_length) - req->pdu.datasize);
+							be32_to_cpu(req_hdr->data_length) -
+							req->pdu.datasize);
 		goto out;
 	}
 
@@ -1194,7 +1203,7 @@ static int create_reject_rsp(struct iscsi_cmnd *req, int reason, bool get_data)
 	if (cmnd_opcode(req) == ISCSI_OP_SCSI_CMD) {
 		if (!req->scst_cmd) {
 			/* BUSY status must be already set */
-			struct iscsi_scsi_rsp_hdr *rsp_hdr1;
+			const struct iscsi_scsi_rsp_hdr *rsp_hdr1;
 
 			rsp_hdr1 = (struct iscsi_scsi_rsp_hdr *)
 				&req->main_rsp->pdu.bhs;
@@ -1214,7 +1223,11 @@ static int create_reject_rsp(struct iscsi_cmnd *req, int reason, bool get_data)
 			 * RFC 3720.
 			 */
 			set_scst_preliminary_status_rsp(req, get_data,
-						SCST_LOAD_SENSE(scst_sense_invalid_message));
+							/*
+							 * checkpatch-suppress LONG_LINE ; Keep the
+							 * complete symbolic sense name.
+							 */
+							SCST_LOAD_SENSE(scst_sense_invalid_message));
 		}
 	}
 
@@ -1276,7 +1289,7 @@ EXPORT_SYMBOL(cmnd_set_sn);
 /* Called under sn_lock */
 static void update_stat_sn(struct iscsi_cmnd *cmnd)
 {
-	struct iscsi_conn *conn = cmnd->conn;
+	const struct iscsi_conn *conn = cmnd->conn;
 	u32 exp_stat_sn;
 
 	exp_stat_sn = be32_to_cpu((__force __be32)cmnd->pdu.bhs.exp_sn);
@@ -1315,7 +1328,7 @@ static struct iscsi_cmnd *cmnd_find_itt_get(struct iscsi_conn *conn, __be32 itt)
 /* Must be called under cmnd_data_wait_hash_lock */
 static struct iscsi_cmnd *__cmnd_find_data_wait_hash(struct iscsi_conn *conn, __be32 itt)
 {
-	struct list_head *head;
+	const struct list_head *head;
 	struct iscsi_cmnd *cmnd;
 
 	head = &conn->session->cmnd_data_wait_hash[cmnd_hashfn((__force u32)itt)];
@@ -1358,7 +1371,7 @@ static inline u32 get_next_ttt(struct iscsi_conn *conn)
 static int cmnd_insert_data_wait_hash(struct iscsi_cmnd *cmnd)
 {
 	struct iscsi_session *session = cmnd->conn->session;
-	struct iscsi_cmnd *tmp;
+	const struct iscsi_cmnd *tmp;
 	struct list_head *head;
 	int err = 0;
 	__be32 itt = cmnd->pdu.bhs.itt;
@@ -1433,7 +1446,7 @@ static void cmnd_remove_data_wait_hash(struct iscsi_cmnd *cmnd)
 static void cmnd_prepare_get_rejected_immed_data(struct iscsi_cmnd *cmnd)
 {
 	struct iscsi_conn *conn = cmnd->conn;
-	struct scatterlist *sg = cmnd->sg;
+	struct scatterlist *sg;
 	char *addr;
 	u32 size, s, e;
 	unsigned int i;
@@ -1492,13 +1505,13 @@ int iscsi_preliminary_complete(struct iscsi_cmnd *req, struct iscsi_cmnd *orig_r
 {
 	int res = 0;
 	bool set_r2t_len;
-	struct iscsi_hdr *orig_req_hdr = &orig_req->pdu.bhs;
+	const struct iscsi_hdr *orig_req_hdr = &orig_req->pdu.bhs;
 
 	TRACE_ENTRY();
 
 #ifdef CONFIG_SCST_DEBUG
 	{
-		struct iscsi_hdr *req_hdr = &req->pdu.bhs;
+		const struct iscsi_hdr *req_hdr = &req->pdu.bhs;
 
 		TRACE_DBG_FLAG(iscsi_get_flow_ctrl_or_mgmt_dbg_log_flag(orig_req),
 			       "Prelim completed req %p, orig_req %p (FINAL %x, outstanding_r2t %d)",
@@ -1746,7 +1759,7 @@ out:
 static int nop_out_start(struct iscsi_cmnd *cmnd)
 {
 	struct iscsi_conn *conn = cmnd->conn;
-	struct iscsi_hdr *req_hdr = &cmnd->pdu.bhs;
+	const struct iscsi_hdr *req_hdr = &cmnd->pdu.bhs;
 	u32 size, tmp;
 	int i, err = 0;
 
@@ -1775,7 +1788,8 @@ static int nop_out_start(struct iscsi_cmnd *cmnd)
 
 			sg = scst_alloc_sg(size, GFP_KERNEL, &cmnd->sg_cnt);
 			if (!sg) {
-				TRACE(TRACE_OUT_OF_MEM, "Allocation of buffer for %d Nop-Out payload failed",
+				TRACE(TRACE_OUT_OF_MEM,
+				      "Allocation of buffer for %d Nop-Out payload failed",
 				      size);
 				err = -ISCSI_REASON_OUT_OF_RESOURCES;
 				goto out;
@@ -1951,7 +1965,11 @@ int cmnd_rx_continue(struct iscsi_cmnd *req)
 			PRINT_ERROR("Unexpected unsolicited data (ITT %x CDB %x)",
 				    req->pdu.bhs.itt, req_hdr->scb[0]);
 			set_scst_preliminary_status_rsp(req, true,
-				SCST_LOAD_SENSE(iscsi_sense_unexpected_unsolicited_data));
+							/*
+							 * checkpatch-suppress LONG_LINE ; Keep the
+							 * complete symbolic sense name.
+							 */
+							SCST_LOAD_SENSE(iscsi_sense_unexpected_unsolicited_data));
 		}
 	}
 
@@ -1991,7 +2009,7 @@ static int scsi_cmnd_start(struct iscsi_cmnd *req)
 
 	EXTRACHECKS_BUG_ON(!session->scst_sess);
 
-	scst_cmd = scst_rx_cmd(session->scst_sess, (uint8_t *)&req_hdr->lun, sizeof(req_hdr->lun),
+	scst_cmd = scst_rx_cmd(session->scst_sess, (u8 *)&req_hdr->lun, sizeof(req_hdr->lun),
 			       req_hdr->scb, sizeof(req_hdr->scb), SCST_NON_ATOMIC);
 	if (!scst_cmd) {
 		res = create_preliminary_no_scst_rsp(req, SAM_STAT_BUSY, NULL, 0);
@@ -2009,7 +2027,11 @@ static int scsi_cmnd_start(struct iscsi_cmnd *req)
 		if (unlikely(sz < 0)) {
 			PRINT_ERROR("BIDI data transfer, but initiator not supplied Bidirectional Read Expected Data Transfer Length AHS");
 			set_scst_preliminary_status_rsp(req, true,
-					SCST_LOAD_SENSE(scst_sense_parameter_value_invalid));
+							/*
+							 * checkpatch-suppress LONG_LINE ; Keep the
+							 * complete symbolic sense name.
+							 */
+							SCST_LOAD_SENSE(scst_sense_parameter_value_invalid));
 		} else {
 			dir = SCST_DATA_BIDI;
 			scst_cmd_set_expected(scst_cmd, dir, sz);
@@ -2058,7 +2080,7 @@ static int scsi_cmnd_start(struct iscsi_cmnd *req)
 
 	ahdr = (struct iscsi_ahs_hdr *)req->pdu.ahs;
 	if (ahdr) {
-		uint8_t *p = (uint8_t *)ahdr;
+		u8 *p = (u8 *)ahdr;
 		unsigned int size = 0;
 
 		do {
@@ -2067,7 +2089,7 @@ static int scsi_cmnd_start(struct iscsi_cmnd *req)
 			ahdr = (struct iscsi_ahs_hdr *)p;
 
 			if (ahdr->ahstype == ISCSI_AHSTYPE_CDB) {
-				struct iscsi_cdb_ahdr *eca = (struct iscsi_cdb_ahdr *)ahdr;
+				const struct iscsi_cdb_ahdr *eca = (struct iscsi_cdb_ahdr *)ahdr;
 
 				scst_cmd_set_ext_cdb(scst_cmd, eca->cdb,
 						     be16_to_cpu(ahdr->ahslength) - 1, GFP_KERNEL);
@@ -2108,6 +2130,7 @@ static int data_out_start(struct iscsi_cmnd *cmnd)
 	struct iscsi_data_out_hdr *req_hdr =
 		(struct iscsi_data_out_hdr *)&cmnd->pdu.bhs;
 	struct iscsi_cmnd *orig_req;
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 	struct iscsi_hdr *orig_req_hdr;
 #endif
@@ -2149,11 +2172,16 @@ static int data_out_start(struct iscsi_cmnd *cmnd)
 		PRINT_ERROR("Data size (%d) > R2T length to receive (%d)",
 			    cmnd->pdu.datasize, orig_req->r2t_len_to_receive);
 		set_scst_preliminary_status_rsp(orig_req, false,
-					SCST_LOAD_SENSE(iscsi_sense_incorrect_amount_of_data));
+						/*
+						 * checkpatch-suppress LONG_LINE ; Keep the complete
+						 * sense or DIF action name.
+						 */
+						SCST_LOAD_SENSE(iscsi_sense_incorrect_amount_of_data));
 		goto go;
 	}
 
 	/* Crazy iSCSI spec requires us to make this unneeded check */
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0 /* ...but some initiators (Windows) don't care to correctly set it */
 	orig_req_hdr = &orig_req->pdu.bhs;
 	if (unlikely(orig_req_hdr->lun != req_hdr->lun)) {
@@ -2188,7 +2216,7 @@ out:
 
 static void data_out_end(struct iscsi_cmnd *cmnd)
 {
-	struct iscsi_data_out_hdr *req_hdr =
+	const struct iscsi_data_out_hdr *req_hdr =
 		(struct iscsi_data_out_hdr *)&cmnd->pdu.bhs;
 	struct iscsi_cmnd *req;
 
@@ -2598,7 +2626,7 @@ static void execute_task_management(struct iscsi_cmnd *req)
 			params.fn = SCST_ABORT_TASK;
 			params.tag = (__force u32)req_hdr->rtt;
 			params.tag_set = 1;
-			params.lun = (uint8_t *)&req_hdr->lun;
+			params.lun = (u8 *)&req_hdr->lun;
 			params.lun_len = sizeof(req_hdr->lun);
 			params.lun_set = 1;
 			params.cmd_sn = req_hdr->cmd_sn;
@@ -2609,7 +2637,7 @@ static void execute_task_management(struct iscsi_cmnd *req)
 		break;
 	case ISCSI_FUNCTION_ABORT_TASK_SET:
 		params.fn = SCST_ABORT_TASK_SET;
-		params.lun = (uint8_t *)&req_hdr->lun;
+		params.lun = (u8 *)&req_hdr->lun;
 		params.lun_len = sizeof(req_hdr->lun);
 		params.lun_set = 1;
 		params.cmd_sn = req_hdr->cmd_sn;
@@ -2619,7 +2647,7 @@ static void execute_task_management(struct iscsi_cmnd *req)
 		break;
 	case ISCSI_FUNCTION_CLEAR_TASK_SET:
 		params.fn = SCST_CLEAR_TASK_SET;
-		params.lun = (uint8_t *)&req_hdr->lun;
+		params.lun = (u8 *)&req_hdr->lun;
 		params.lun_len = sizeof(req_hdr->lun);
 		params.lun_set = 1;
 		params.cmd_sn = req_hdr->cmd_sn;
@@ -2629,7 +2657,7 @@ static void execute_task_management(struct iscsi_cmnd *req)
 		break;
 	case ISCSI_FUNCTION_CLEAR_ACA:
 		params.fn = SCST_CLEAR_ACA;
-		params.lun = (uint8_t *)&req_hdr->lun;
+		params.lun = (u8 *)&req_hdr->lun;
 		params.lun_len = sizeof(req_hdr->lun);
 		params.lun_set = 1;
 		params.cmd_sn = req_hdr->cmd_sn;
@@ -2647,7 +2675,7 @@ static void execute_task_management(struct iscsi_cmnd *req)
 		break;
 	case ISCSI_FUNCTION_LOGICAL_UNIT_RESET:
 		params.fn = SCST_LUN_RESET;
-		params.lun = (uint8_t *)&req_hdr->lun;
+		params.lun = (u8 *)&req_hdr->lun;
 		params.lun_len = sizeof(req_hdr->lun);
 		params.lun_set = 1;
 		params.cmd_sn = req_hdr->cmd_sn;
@@ -2682,13 +2710,14 @@ static void iscsi_tcp_set_req_data(struct iscsi_cmnd *req,
 static void nop_out_exec(struct iscsi_cmnd *req)
 {
 	struct iscsi_cmnd *rsp;
-	struct iscsi_nop_in_hdr *rsp_hdr;
 
 	TRACE_ENTRY();
 
 	TRACE_DBG("%p", req);
 
 	if (req->pdu.bhs.itt != ISCSI_RESERVED_TAG) {
+		struct iscsi_nop_in_hdr *rsp_hdr;
+
 		rsp = iscsi_alloc_main_rsp(req);
 
 		rsp_hdr = (struct iscsi_nop_in_hdr *)&rsp->pdu.bhs;
@@ -2728,6 +2757,11 @@ static void nop_out_exec(struct iscsi_cmnd *req)
 		spin_unlock_bh(&conn->nop_req_list_lock);
 
 		if (found)
+			/*
+			 * found selects the removed matching request; cmnd_put drops its list-
+			 * owned reference.
+			 */
+			/* coccinelle-suppress use_after_iter ; See the contract above. */
 			cmnd_put(r);
 		else
 			TRACE_MGMT_DBG("Got Nop-out response without corresponding Nop-In request");
@@ -2740,7 +2774,7 @@ static void nop_out_exec(struct iscsi_cmnd *req)
 
 static void logout_exec(struct iscsi_cmnd *req)
 {
-	struct iscsi_logout_req_hdr *req_hdr;
+	const struct iscsi_logout_req_hdr *req_hdr;
 	struct iscsi_cmnd *rsp;
 	struct iscsi_logout_rsp_hdr *rsp_hdr;
 
@@ -2841,11 +2875,7 @@ void cmnd_tx_start(struct iscsi_cmnd *cmnd)
 			cmnd_set_sn(cmnd, 1);
 		break;
 	case ISCSI_OP_SCSI_RSP:
-		cmnd_set_sn(cmnd, 1);
-		break;
 	case ISCSI_OP_SCSI_TASK_MGT_RSP:
-		cmnd_set_sn(cmnd, 1);
-		break;
 	case ISCSI_OP_TEXT_RSP:
 		cmnd_set_sn(cmnd, 1);
 		break;
@@ -2873,8 +2903,6 @@ void cmnd_tx_start(struct iscsi_cmnd *cmnd)
 		cmnd->pdu.bhs.sn = (__force u32)cmnd_set_sn(cmnd, 0);
 		break;
 	case ISCSI_OP_ASYNC_MSG:
-		cmnd_set_sn(cmnd, 1);
-		break;
 	case ISCSI_OP_REJECT:
 		cmnd_set_sn(cmnd, 1);
 		break;
@@ -3029,6 +3057,7 @@ static void iscsi_push_cmnd(struct iscsi_cmnd *cmnd)
 			drop = 1;
 		}
 
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 		if (unlikely(after(cmd_sn, session->exp_cmd_sn +
 					iscsi_get_allowed_cmds(session)))) {
@@ -3185,8 +3214,7 @@ static ssize_t iscsi_tcp_get_initiator_ip(struct iscsi_conn *conn, char *buf, in
 		break;
 #if defined(CONFIG_IPV6) || defined(CONFIG_IPV6_MODULE)
 	case AF_INET6:
-#if LINUX_VERSION_CODE < KERNEL_VERSION(3, 13, 0) && \
-	(!defined(RHEL_MAJOR) || RHEL_MAJOR -0 < 7)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(3, 13, 0) && !defined(RHEL_MAJOR)
 		pos = scnprintf(buf, size, "[%pI6]", &inet6_sk(sk)->daddr);
 #else
 		pos = scnprintf(buf, size, "[%pI6]", &sk->sk_v6_daddr);
@@ -3241,12 +3269,17 @@ static void iscsi_tcp_preprocessing_done(struct iscsi_cmnd *req)
 		iscsi_make_conn_rd_active(req->conn);
 		if (unlikely(req->conn->closing)) {
 			TRACE_DBG("Waking up closing conn %p", req->conn);
-			wake_up(&req->conn->read_state_waitQ);
+			wake_up(&req->conn->read_state_waitq);
 		}
 		cmnd_put(req);
 	}
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_cmd */
 static void iscsi_preprocessing_done(struct scst_cmd *scst_cmd)
 {
 	struct iscsi_cmnd *req = scst_cmd_get_tgt_priv(scst_cmd);
@@ -3302,7 +3335,7 @@ static void iscsi_try_local_processing(struct iscsi_cmnd *req)
 		} else if (test_write_ready(conn)) {
 			list_add_tail(&conn->wr_list_entry, &p->wr_list);
 			conn->wr_state = ISCSI_CONN_WR_STATE_IN_LIST;
-			wake_up(&p->wr_waitQ);
+			wake_up(&p->wr_waitq);
 		} else {
 			conn->wr_state = ISCSI_CONN_WR_STATE_IDLE;
 		}
@@ -3316,7 +3349,7 @@ static int iscsi_tcp_send_locally(struct iscsi_cmnd *req,
 				  unsigned int cmd_count)
 {
 	struct iscsi_conn *conn = req->conn;
-	struct iscsi_cmnd *wr_rsp, *our_rsp;
+	const struct iscsi_cmnd *wr_rsp, *our_rsp;
 	int ret = 0;
 
 	/*
@@ -3351,9 +3384,9 @@ static int iscsi_tcp_send_locally(struct iscsi_cmnd *req,
 
 static void iscsi_tcp_conn_close(struct iscsi_conn *conn, int flags)
 {
-	struct sock *sk = conn->sock->sk;
-
 	if (!flags) {
+		struct sock *sk = conn->sock->sk;
+
 		lock_sock(sk);
 		sk->sk_prot->disconnect(sk, 0);
 		release_sock(sk);
@@ -3481,6 +3514,7 @@ static bool iscsi_is_delay_tm_resp(struct iscsi_cmnd *rsp)
 
 	/* This should be checked for immediate TM commands as well */
 
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 	if (((scst_random() % 10) == 2))
 		res = 1;
@@ -3669,7 +3703,7 @@ static int iscsi_scsi_aen(struct scst_aen *aen)
 {
 	int res = SCST_AEN_RES_SUCCESS;
 	__be64 lun = scst_aen_get_lun(aen);
-	const uint8_t *sense = scst_aen_get_sense(aen);
+	const u8 *sense = scst_aen_get_sense(aen);
 	int sense_len = scst_aen_get_sense_len(aen);
 	struct iscsi_session *sess = scst_sess_get_tgt_priv(scst_aen_get_sess(aen));
 	struct iscsi_conn *conn;
@@ -3698,6 +3732,10 @@ static int iscsi_scsi_aen(struct scst_aen *aen)
 	}
 
 	/* Create a fake request */
+	/*
+	 * !found exits before use; found is set only before break, with target_mutex held.
+	 */
+	/* coccinelle-suppress use_after_iter ; See the contract above. */
 	fake_req = conn->transport->iscsit_alloc_cmd(conn, NULL);
 	if (!fake_req) {
 		PRINT_ERROR("Unable to alloc fake AEN request");
@@ -3751,7 +3789,7 @@ out_set_res:
 static int iscsi_cpu_mask_changed_aen(struct scst_aen *aen)
 {
 	int res = SCST_AEN_RES_SUCCESS;
-	struct scst_session *scst_sess = scst_aen_get_sess(aen);
+	const struct scst_session *scst_sess = scst_aen_get_sess(aen);
 	struct iscsi_session *sess = scst_sess_get_tgt_priv(scst_sess);
 
 	TRACE_ENTRY();
@@ -3793,15 +3831,21 @@ static int iscsi_report_aen(struct scst_aen *aen)
 	return res;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by
+ * its interface.
+ */
+/* cppcheck-suppress-begin constParameterCallback symbolName=scst_sess */
 static int iscsi_get_initiator_port_transport_id(struct scst_tgt *tgt,
 						 struct scst_session *scst_sess,
-						 uint8_t **transport_id)
+						 u8 **transport_id)
 {
+	/* cppcheck-suppress-end constParameterCallback symbolName=scst_sess */
 	struct iscsi_session *sess;
 	int res = 0;
 	union iscsi_sid sid;
 	int tr_id_size;
-	uint8_t *tr_id;
+	u8 *tr_id;
 
 	TRACE_ENTRY();
 
@@ -3893,6 +3937,11 @@ out_err:
 	TRACE_EXIT();
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_sess */
 static int iscsi_close_sess(struct scst_session *scst_sess)
 {
 	struct iscsi_session *sess = scst_sess_get_tgt_priv(scst_sess);
@@ -3911,14 +3960,18 @@ out:
 	return res;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_tgt */
 static int iscsi_target_release(struct scst_tgt *scst_tgt)
 {
 	/* Nothing to do */
 	return 0;
 }
 
-#if !defined(CONFIG_SCST_PROC) && \
-	(defined(CONFIG_SCST_DEBUG) || defined(CONFIG_SCST_TRACING))
+#if defined(CONFIG_SCST_DEBUG) || defined(CONFIG_SCST_TRACING)
 static struct scst_trace_log iscsi_local_trace_tbl[] = {
 	{ TRACE_D_WRITE,		"d_write" },
 	{ TRACE_CONN_OC,		"conn" },
@@ -3932,7 +3985,12 @@ static struct scst_trace_log iscsi_local_trace_tbl[] = {
 #define ISCSI_TRACE_TBL_HELP	", d_write, conn, conn_dbg, iov, pdu, net_page"
 #endif
 
-static uint16_t iscsi_get_scsi_transport_version(struct scst_tgt *scst_tgt)
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=scst_tgt */
+static u16 iscsi_get_scsi_transport_version(struct scst_tgt *scst_tgt)
 {
 	return 0x0960; /* iSCSI */
 }
@@ -3958,11 +4016,8 @@ struct scst_tgt_template iscsi_template = {
 #if defined(CONFIG_SCST_DEBUG) || defined(CONFIG_SCST_TRACING)
 	.default_trace_flags = ISCSI_DEFAULT_LOG_FLAGS,
 	.trace_flags = &trace_flag,
-#if !defined(CONFIG_SCST_PROC) && \
-	(defined(CONFIG_SCST_DEBUG) || defined(CONFIG_SCST_TRACING))
 	.trace_tbl = iscsi_local_trace_tbl,
 	.trace_tbl_help = ISCSI_TRACE_TBL_HELP,
-#endif
 #endif
 	.release = iscsi_target_release,
 	.xmit_response = iscsi_xmit_response,
@@ -4092,10 +4147,10 @@ create:
 
 	spin_lock_init(&p->rd_lock);
 	INIT_LIST_HEAD(&p->rd_list);
-	init_waitqueue_head(&p->rd_waitQ);
+	init_waitqueue_head(&p->rd_waitq);
 	spin_lock_init(&p->wr_lock);
 	INIT_LIST_HEAD(&p->wr_list);
-	init_waitqueue_head(&p->wr_waitQ);
+	init_waitqueue_head(&p->wr_waitq);
 	if (!cpu_mask)
 		cpumask_setall(&p->cpu_mask);
 	else
@@ -4181,8 +4236,8 @@ static int __init iscsi_init(void)
 	sg_init_table(&dummy_sg[0], ARRAY_SIZE(dummy_sg));
 	sg_set_page(&dummy_sg[0], dummy_page, PAGE_SIZE, 0);
 
-	iscsi_cmnd_abort_mempool = mempool_create_kmalloc_pool(2500,
-							sizeof(struct iscsi_cmnd_abort_params));
+	iscsi_cmnd_abort_mempool =
+		mempool_create_kmalloc_pool(2500, sizeof(struct iscsi_cmnd_abort_params));
 	if (!iscsi_cmnd_abort_mempool) {
 		err = -ENOMEM;
 		goto out_free_dummy;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR Linux-OpenIB
 /*
  * isert_buf.c
  *
@@ -210,7 +211,7 @@ int isert_wr_init(struct isert_wr *wr,
 		  enum isert_wr_op wr_op,
 		  struct isert_buf *isert_buf,
 		  struct isert_conn *isert_conn,
-		  struct isert_cmnd *pdu,
+		  const struct isert_cmnd *pdu,
 		  struct ib_sge *sge,
 		  int sg_offset,
 		  int sg_cnt,
@@ -315,10 +316,10 @@ void isert_wr_release(struct isert_wr *wr)
 
 	if (isert_buf && isert_buf->is_alloced) {
 		struct isert_device *isert_dev = wr->isert_dev;
-		struct ib_device *ib_dev;
 
 		if (isert_buf->sg_cnt) {
-			ib_dev = isert_dev->ib_dev;
+			struct ib_device *ib_dev = isert_dev->ib_dev;
+
 			ib_dma_unmap_sg(ib_dev, isert_buf->sg,
 					isert_buf->sg_cnt, isert_buf->dma_dir);
 		}

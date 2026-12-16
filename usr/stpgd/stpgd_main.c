@@ -1,4 +1,15 @@
 /*
+ * The file has no complete file-specific license grant; do not infer one solely
+ * from adjacent sources. Defer SPDX conversion pending provenance/maintainer
+ * resolution; this exception covers only the missing tag in this exact existing
+ * source.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
+/*
+ * Userspace and shared ABI headers require portable fixed-width integer types.
+ */
+/* checkpatch-suppress-file PREFER_KERNEL_TYPES ; See the contract above. */
+/*
  *  stpgd_main.c
  */
 
@@ -15,6 +26,7 @@
 #include <stdio.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <time.h>
 #include <syslog.h>
 #include <signal.h>
 #include <syslog.h>
@@ -50,12 +62,12 @@ char *app_name;
 unsigned long trace_flag = DEFAULT_LOG_FLAGS;
 #endif /* defined(DEBUG) || defined(TRACING) */
 
-#define ARRAY_SIZE(x) (sizeof(x)/sizeof(x[0]))
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 
 bool log_daemon = true;
 int transition_timeout = DEFAULT_TRANSITION_TIME;
 
-static struct option const long_options[] = {
+static const struct option long_options[] = {
 	{"path", required_argument, 0, 'p'},
 	{"timeout", required_argument, 0, 't'},
 	{"foreground", no_argument, 0, 'f'},
@@ -72,9 +84,9 @@ char *stpg_path;
 
 static void usage(int status)
 {
-	if (status != 0)
+	if (status != 0) {
 		fprintf(stderr, "Try '%s --help' for more information.\n", app_name);
-	else {
+	} else {
 		printf("Usage: %s [OPTIONS]\n", app_name);
 		printf("STPG target daemon\n");
 		printf("  -f, --foreground	make the program run in the foreground\n");
@@ -87,7 +99,7 @@ static void usage(int status)
 	}
 }
 
-static void stpg_handle_tm_received(struct scst_event_user *event_user)
+static void stpg_handle_tm_received(const struct scst_event_user *event_user)
 {
 	/*
 	 * Put code to abort state transition here, if this STPG cmd,
@@ -96,7 +108,7 @@ static void stpg_handle_tm_received(struct scst_event_user *event_user)
 }
 
 static int invoke_stpg(const uint8_t *device_name,
-	const struct scst_event_stpg_descr *descr, pid_t *out_pid)
+		       const struct scst_event_stpg_descr *descr, pid_t *out_pid)
 {
 	char *args[7], *env[7];
 	int res = 0, ret, i;
@@ -143,8 +155,8 @@ static int invoke_stpg(const uint8_t *device_name,
 	}
 	env[6] = NULL;
 
-	PRINT_INFO("Invoking script %s with parameters: %s %s %s %s %s and environment: "
-		"%s %s %s %s %s", stpg_path, args[1], args[2], args[3],
+	PRINT_INFO("Invoking script %s with parameters: %s %s %s %s %s and environment: %s %s %s %s %s",
+		   stpg_path, args[1], args[2], args[3],
 		args[4], args[5], env[1], env[2], env[3], env[4], env[5]);
 
 	c_pid = fork();
@@ -152,15 +164,14 @@ static int invoke_stpg(const uint8_t *device_name,
 		ret = setpgid(getpid(), getpid());
 		if (ret < 0) {
 			res = -errno;
-			PRINT_ERROR("setgid failed %d (%s)", ret, strerror(-ret));
+			PRINT_ERROR("setpgid failed: %d (%s)", res, strerror(-res));
+			_exit(EXIT_FAILURE);
 		}
 		TRACE_DBG("pgid %d (pid %d)", getpgid(getpid()), getpid());
-		ret = execve(stpg_path, args, env);
-		if (ret < 0) {
-			res = -errno;
-			PRINT_ERROR("EXEC failed %d (%s)", ret, strerror(-ret));
-		}
-		exit(0);
+		execve(stpg_path, args, env);
+		res = -errno;
+		PRINT_ERROR("execve failed: %d (%s)", res, strerror(-res));
+		_exit(EXIT_FAILURE);
 	} else if (c_pid < 0) {
 		res = -errno;
 		PRINT_ERROR("fork() failed: %d (%s)", res, strerror(-res));
@@ -168,7 +179,7 @@ static int invoke_stpg(const uint8_t *device_name,
 
 	*out_pid = c_pid;
 
-	for (i = 1; i < (signed)ARRAY_SIZE(env); i++)
+	for (i = 1; i < (signed int)ARRAY_SIZE(env); i++)
 		free(env[i]);
 
 out:
@@ -190,13 +201,13 @@ static int wait_until_finished(pid_t pid, unsigned long deadline, int *status, i
 		if (res != 0) {
 			if (res < 0) {
 				res = -errno;
-				PRINT_ERROR("Waitpid for pid %d (child %d) "
-					"failed: %d (%s)", pid, child,
+				PRINT_ERROR("Waitpid for pid %d (child %d) failed: %d (%s)",
+					    pid, child,
 					errno, strerror(errno));
 			}
 			break;
 		}
-		usleep(100*1000);
+		nanosleep(&(const struct timespec){ .tv_nsec = 100000000 }, NULL);
 		time(&end);
 		elapsed = difftime(end, start);
 	} while (elapsed < deadline);
@@ -207,13 +218,14 @@ static int wait_until_finished(pid_t pid, unsigned long deadline, int *status, i
 
 static int handle_stpg_received(struct scst_event_user *event_user)
 {
-	const struct scst_event_stpg_payload *p = (struct scst_event_stpg_payload *)event_user->out_event.payload;
+	const struct scst_event_stpg_payload *p =
+		(struct scst_event_stpg_payload *)event_user->out_event.payload;
 	int num, k;
 	int res = 0;
 	pid_t pids[p->stpg_descriptors_cnt];
 
 	TRACE_DBG("device name %s, stpg_descriptors_cnt %d", p->device_name,
-		p->stpg_descriptors_cnt);
+		  p->stpg_descriptors_cnt);
 
 	for (num = 0; num < p->stpg_descriptors_cnt; num++) {
 		res = invoke_stpg(p->device_name, &p->stpg_descriptors[num], &pids[num]);
@@ -229,10 +241,10 @@ static int handle_stpg_received(struct scst_event_user *event_user)
 		TRACE_DBG("k %d, pid %d", k, pids[k]);
 
 		rc = wait_until_finished(pids[k], transition_timeout, &status, k);
-		TRACE_DBG("rc %d, status %d", rc, WEXITSTATUS(status));
+		TRACE_DBG("rc %d, wait status %#x", rc, status);
 		if (rc > 0) {
 			if (res == 0)
-				res = WEXITSTATUS(status);
+				res = WIFEXITED(status) ? WEXITSTATUS(status) : -EIO;
 			continue;
 		} else if (rc < 0) {
 			if (res == 0)
@@ -240,33 +252,33 @@ static int handle_stpg_received(struct scst_event_user *event_user)
 			continue;
 		}
 
-		PRINT_WARNING("on_stpg %d (pid %d) did not finish on time - "
-			"sending SIGTERM", k, pids[k]);
+		PRINT_WARNING("on_stpg %d (pid %d) did not finish on time - sending SIGTERM",
+			      k, pids[k]);
 		if (res == 0)
 			res = -ETIMEDOUT;
 		rc = killpg(pids[k], SIGTERM);
 		if (rc < 0)
 			PRINT_ERROR("Failed to send SIGTERM to child %d (pid %d): %d/%s",
-				k, pids[k], errno, strerror(errno));
+				    k, pids[k], errno, strerror(errno));
 
 		rc = wait_until_finished(pids[k], 1, &status, k);
 		if (rc != 0)
 			continue;
 
 		while (1) {
-			PRINT_WARNING("on_stpg %d (pid %d) did not finish on time - "
-					"sending SIGKILL", k, pids[k]);
+			PRINT_WARNING("on_stpg %d (pid %d) did not finish on time - sending SIGKILL",
+				      k, pids[k]);
 			rc = killpg(pids[k], SIGKILL);
 			if (rc < 0) {
-				PRINT_ERROR("Failed to send SIGKILL to child %d "
-					"(pid %d): %d/%s", k, pids[k], errno,
+				PRINT_ERROR("Failed to send SIGKILL to child %d (pid %d): %d/%s",
+					    k, pids[k], errno,
 					strerror(errno));
 				break;
 			}
 			rc = wait_until_finished(pids[k], 1, &status, k);
 			if (rc != 0)
 				break;
-		};
+		}
 	}
 
 	TRACE_EXIT_RES(res);
@@ -306,11 +318,10 @@ static int stpg_event_loop(void)
 	memset(&e1, 0, sizeof(e1));
 
 	e1.event_code = SCST_EVENT_STPG_USER_INVOKE;
-	strncpy(e1.issuer_name, SCST_EVENT_SCST_CORE_ISSUER,
-		sizeof(e1.issuer_name));
-	e1.issuer_name[sizeof(e1.issuer_name)-1] = '\0';
+	memcpy(e1.issuer_name, SCST_EVENT_SCST_CORE_ISSUER,
+	       sizeof(SCST_EVENT_SCST_CORE_ISSUER));
 
-	PRINT_INFO("Setting allowed event code %d, issuer_name %s",
+	PRINT_INFO("Setting allowed event code %u, issuer_name %s",
 		   e1.event_code, e1.issuer_name);
 
 	res = ioctl(event_fd, SCST_EVENT_ALLOW_EVENT, &e1);
@@ -322,11 +333,10 @@ static int stpg_event_loop(void)
 	}
 
 	e1.event_code = SCST_EVENT_TM_FN_RECEIVED;
-	strncpy(e1.issuer_name, SCST_EVENT_SCST_CORE_ISSUER,
-		sizeof(e1.issuer_name));
-	e1.issuer_name[sizeof(e1.issuer_name) - 1] = '\0';
+	memcpy(e1.issuer_name, SCST_EVENT_SCST_CORE_ISSUER,
+	       sizeof(SCST_EVENT_SCST_CORE_ISSUER));
 
-	PRINT_INFO("Setting allowed event code %d, issuer_name %s",
+	PRINT_INFO("Setting allowed event code %u, issuer_name %s",
 		   e1.event_code, e1.issuer_name);
 
 	res = ioctl(event_fd, SCST_EVENT_ALLOW_EVENT, &e1);
@@ -349,6 +359,12 @@ static int stpg_event_loop(void)
 			case EBUSY:
 				TRACE_MGMT_DBG("SCST_EVENT_GET_NEXT_EVENT returned %d (%s)",
 					       res, strerror(res));
+	/*
+	 * This userspace switch uses the compiler-recognized fallthrough comment
+	 * without requiring the kernel-only fallthrough macro or a newer
+	 * compiler attribute.
+	 */
+	/* checkpatch-suppress PREFER_FALLTHROUGH ; See the contract above. */
 				/* fall through */
 			case EINTR:
 				continue;
@@ -379,6 +395,12 @@ again_poll:
 			case EAGAIN:
 				TRACE_MGMT_DBG("poll() returned %d (%s)",
 					       res, strerror(-res));
+	/*
+	 * This userspace switch uses the compiler-recognized fallthrough comment
+	 * without requiring the kernel-only fallthrough macro or a newer
+	 * compiler attribute.
+	 */
+	/* checkpatch-suppress PREFER_FALLTHROUGH ; See the contract above. */
 				/* fall through */
 			case EINTR:
 				goto again_poll;
@@ -390,7 +412,7 @@ again_poll:
 		}
 		first_error = true;
 #ifdef DEBUG
-		PRINT_INFO("event_code %d, issuer_name %s",
+		PRINT_INFO("event_code %u, issuer_name %s",
 			   event_user->out_event.event_code,
 			   event_user->out_event.issuer_name);
 #endif
@@ -425,7 +447,7 @@ again_poll:
 		} else if (event_user->out_event.event_code == SCST_EVENT_TM_FN_RECEIVED) {
 			stpg_handle_tm_received(event_user);
 		} else {
-			PRINT_ERROR("Unknown event %d received", event_user->out_event.event_code);
+			PRINT_ERROR("Unknown event %u received", event_user->out_event.event_code);
 		}
 	}
 out:
@@ -480,7 +502,7 @@ int main(int argc, char **argv)
 	app_name = argv[0];
 
 	while ((ch = getopt_long(argc, argv, "+d:fp:t:hv",
-			long_options, &longindex)) >= 0) {
+				 long_options, &longindex)) >= 0) {
 		switch (ch) {
 		case 'p':
 			stpg_path = optarg;
@@ -488,7 +510,7 @@ int main(int argc, char **argv)
 #if defined(DEBUG) || defined(TRACING)
 		case 'd':
 		       trace_flag = strtol(optarg, (char **)NULL, 0);
-		       break;
+		break;
 #endif
 		case 'v':
 			printf("%s version %s\n", app_name, VERSION_STR);
@@ -516,8 +538,7 @@ int main(int argc, char **argv)
 		stpg_path = "/usr/local/bin/scst/scst_on_stpg";
 
 	if (access(stpg_path, X_OK) == -1) {
-		PRINT_ERROR("Script file \" %s \"does not exist or not "
-			"executable", stpg_path);
+		PRINT_ERROR("Script file \" %s \"does not exist or not executable", stpg_path);
 		res = -1;
 		goto out_done;
 	}
@@ -540,7 +561,8 @@ int main(int argc, char **argv)
 			int res1 = -1;
 
 			close(stpg_init_report_pipe[1]);
-			if ((unsigned)read(stpg_init_report_pipe[0], &res1, sizeof(res1)) < sizeof(res1)) {
+			if ((unsigned int)read(stpg_init_report_pipe[0], &res1, sizeof(res1)) <
+			    sizeof(res1)) {
 				res = -1;
 				goto out_done;
 			} else {

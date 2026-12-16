@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  *  debug.h
  *
@@ -27,7 +28,7 @@
 #include <syslog.h>
 #include <stdbool.h>
 
-extern pid_t gettid(void);
+pid_t gettid(void);
 
 #define sBUG() assert(0)
 #define sBUG_ON(p) assert(!(p))
@@ -35,6 +36,11 @@ extern pid_t gettid(void);
 #ifdef EXTRACHECKS
 #define EXTRACHECKS_BUG_ON(a)	sBUG_ON(a)
 #else
+/*
+ * This disabled diagnostic or extra-check branch deliberately does not evaluate
+ * its arguments.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_UNUSED ; See the contract above. */
 #define EXTRACHECKS_BUG_ON(a)	do { } while (0)
 #endif
 
@@ -57,6 +63,11 @@ extern pid_t gettid(void);
 #define TRACE_ORDER          0x00008000
 #define TRACE_ALL            0xffffffff
 
+/*
+ * Only one logging branch executes, so the selected syslog or fprintf call
+ * evaluates the format once.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_REUSE ; See the contract above. */
 #define PRINT(priority, format, args...)			\
 do {								\
 	if (log_daemon)						\
@@ -65,6 +76,11 @@ do {								\
 		fprintf(stdout, format "\n", ## args);		\
 } while (0)
 
+/*
+ * Only one logging branch executes, so the selected syslog or fprintf call
+ * evaluates the format once.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_REUSE ; See the contract above. */
 #define PRINTN(priority, format, args...)			\
 do {								\
 	if (log_daemon)						\
@@ -88,17 +104,17 @@ extern bool log_daemon;
 
 extern unsigned long trace_flag;
 
-extern int debug_init(void);
-extern void debug_done(void);
+int debug_init(void);
+void debug_done(void);
 
 /*
  * We don't print prefix for debug traces to not put additional preasure
  * on the logging system in case of a lot of logging.
  */
 
-extern int debug_print_prefix(unsigned long trace_flag, const char *prefix,
-			      const char *func, int line);
-extern void debug_print_buffer(const void *data, int len);
+int debug_print_prefix(unsigned long flags, const char *prefix,
+		       const char *func, int line);
+void debug_print_buffer(const void *data, int len);
 
 #define TRACE(trace, format, args...)				\
 do {								\
@@ -117,7 +133,17 @@ do {								\
 
 #else  /* DEBUG || TRACING */
 
+/*
+ * This disabled diagnostic or extra-check branch deliberately does not evaluate
+ * its arguments.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_UNUSED ; See the contract above. */
 #define TRACE(trace, args...) do {} while (0)
+/*
+ * This disabled diagnostic or extra-check branch deliberately does not evaluate
+ * its arguments.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_UNUSED ; See the contract above. */
 #define PRINT_BUFFER(message, buff, len) do {} while (0)
 
 static inline int debug_init(void) { return 0; }
@@ -147,7 +173,7 @@ do {								\
 	}							\
 } while (0)
 
-#define TRACE_DBG_SPECIAL(args...)	TRACE(TRACE_DEBUG|TRACE_SPECIAL, args)
+#define TRACE_DBG_SPECIAL(args...)	TRACE(TRACE_DEBUG | TRACE_SPECIAL, args)
 
 #define TRACE_MGMT_DBG(format, args...)				\
 do {								\
@@ -256,15 +282,50 @@ do {								\
 #define	NDEBUG
 #include <assert.h>
 
+/*
+ * This disabled diagnostic or extra-check branch deliberately does not evaluate
+ * its arguments.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_UNUSED ; See the contract above. */
 #define TRACE_MEM(format, args...) do {} while (0)
+/*
+ * This disabled diagnostic or extra-check branch deliberately does not evaluate
+ * its arguments.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_UNUSED ; See the contract above. */
 #define TRACE_DBG(format, args...) do {} while (0)
 #define TRACE_DBG_SPECIAL(args...) do {} while (0)
+/*
+ * This disabled diagnostic or extra-check branch deliberately does not evaluate
+ * its arguments.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_UNUSED ; See the contract above. */
 #define TRACE_MGMT_DBG(format, args...) do {} while (0)
+/*
+ * This disabled diagnostic or extra-check branch deliberately does not evaluate
+ * its arguments.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_UNUSED ; See the contract above. */
 #define TRACE_BUFFER(message, buff, len) do {} while (0)
+/*
+ * This disabled diagnostic or extra-check branch deliberately does not evaluate
+ * its arguments.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_UNUSED ; See the contract above. */
 #define TRACE_BUFF_FLAG(flag, message, buff, len) do {} while (0)
 #define TRACE_ENTRY() do {} while (0)
 #define TRACE_EXIT() do {} while (0)
+/*
+ * This disabled diagnostic or extra-check branch deliberately does not evaluate
+ * its arguments.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_UNUSED ; See the contract above. */
 #define TRACE_EXIT_RES(res) do {} while (0)
+/*
+ * This disabled diagnostic or extra-check branch deliberately does not evaluate
+ * its arguments.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_UNUSED ; See the contract above. */
 #define TRACE_EXIT_HRES(res) do {} while (0)
 
 #ifdef LOG_PREFIX

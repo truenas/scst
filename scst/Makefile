@@ -19,21 +19,26 @@
 
 SHELL=/bin/bash
 # Decide to use which kernel src. If not specified, is current running kernel.
-#export KDIR=/usr/src/linux-2.6
 
 SCST_DIR=src
 
 # Set variable $(2) to value $(3) in file $(1) if $(2)=$(3) does not yet occur
 # in file $(1).
-set_var = $(shell if grep -q '^$(2)=' '$(1)' 2>/dev/null; then	\
-		    grep -q '^$(2)=$(3)$$' '$(1)' ||		\
-		      sed -i 's/^$(2)=.*/$(2)=$(3)/' '$(1)';	\
-		  else						\
-		    echo '$(2)=$(3)' >> '$(1)';			\
-		  fi)
+define set_var
+if grep -q '^$(2)=' '$(1)' 2>/dev/null; then			\
+	grep -q '^$(2)=$(3)$$' '$(1)' ||				\
+		sed -i 's/^$(2)=.*/$(2)=$(3)/' '$(1)';		\
+else								\
+	echo '$(2)=$(3)' >> '$(1)';				\
+fi
+endef
 
 all: include/build_mode.h
 	cd $(SCST_DIR) && $(MAKE) $@
+
+.PHONY: kunit-build
+kunit-build: include/build_mode.h
+	$(MAKE) -C $(SCST_DIR) $@
 
 install: include/build_mode.h
 	cd $(SCST_DIR) && $(MAKE) $@
@@ -41,31 +46,25 @@ install: include/build_mode.h
 uninstall:
 	cd $(SCST_DIR) && $(MAKE) $@
 
-clean:
-	rm -f include/build_mode.h
-	cd $(SCST_DIR) && $(MAKE) $@
-
-extraclean:
+clean extraclean:
+	rm -f include/build_mode.h include/build_mode.h.tmp
 	cd $(SCST_DIR) && $(MAKE) $@
 
 2debug:
-	$(call set_var,build_mode,BUILD_MODE,)
-	@true
+	@$(call set_var,build_mode,BUILD_MODE,)
 
 2release:
-	$(call set_var,build_mode,BUILD_MODE,RELEASE)
-	@true
+	@$(call set_var,build_mode,BUILD_MODE,RELEASE)
 
 2perf:
-	$(call set_var,build_mode,BUILD_MODE,PERF)
-	@true
+	@$(call set_var,build_mode,BUILD_MODE,PERF)
 
 release-archive:
-	../scripts/generate-release-archive scst \
+	../scripts/release/generate-release-archive scst \
 	  "$$(sed -n 's/^#define[[:blank:]]SCST_VERSION_NAME[[:blank:]]*\"\([^\"]*\)\".*/\1/p' include/scst_const.h)"
 
 build_mode:
-	$(call set_var,build_mode,BUILD_MODE,)
+	@$(call set_var,build_mode,BUILD_MODE,)
 
 include/build_mode.h: build_mode
 	@rm -f $@.tmp;							\
@@ -100,3 +99,5 @@ help:
 	@echo "           driver. Read its README for details."
 
 .PHONY: all install uninstall clean extraclean help 2release 2debug 2perf
+
+include src/kunit/select.mk

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  scst_changer.c
  *
@@ -34,9 +35,9 @@
 
 #define CHANGER_RETRIES       2
 
-static int changer_attach(struct scst_device *);
+static int changer_attach(struct scst_device *dev);
 /* static void changer_detach(struct scst_device *); */
-static int changer_parse(struct scst_cmd *);
+static int changer_parse(struct scst_cmd *cmd);
 /* static int changer_done(struct scst_cmd *); */
 
 static struct scst_dev_type changer_devtype = {
@@ -103,6 +104,7 @@ out:
 	return res;
 }
 
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 void changer_detach(struct scst_device *dev)
 {
@@ -127,6 +129,7 @@ out:
 	return res;
 }
 
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 int changer_done(struct scst_cmd *cmd)
 {
@@ -140,6 +143,7 @@ int changer_done(struct scst_cmd *cmd)
 	 * therefore change them only if necessary
 	 */
 
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 	switch (cmd->cdb[0]) {
 	default:

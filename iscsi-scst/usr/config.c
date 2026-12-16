@@ -1,4 +1,12 @@
 /*
+ * Retain the original licensing text; SPDX conversion requires a separate license audit.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
+/*
+ * Userspace and shared ABI headers require portable fixed-width integer types.
+ */
+/* checkpatch-suppress-file PREFER_KERNEL_TYPES ; See the contract above. */
+/*
  *  Copyright (C) 2005 FUJITA Tomonori <tomof@acm.org>
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
  *  Copyright (C) 2007 - 2018 Western Digital Corporation
@@ -49,8 +57,8 @@ struct iscsi_key user_keys[] = {
 static struct __qelem discovery_users_in = LIST_HEAD_INIT(discovery_users_in);
 static struct __qelem discovery_users_out = LIST_HEAD_INIT(discovery_users_out);
 
-struct iscsi_attr *iscsi_attr_lookup_by_sysfs_name(
-	struct __qelem *attrs_list, const char *sysfs_name)
+struct iscsi_attr *iscsi_attr_lookup_by_sysfs_name(const struct __qelem *attrs_list,
+						   const char *sysfs_name)
 {
 	struct iscsi_attr *attr;
 
@@ -62,8 +70,7 @@ struct iscsi_attr *iscsi_attr_lookup_by_sysfs_name(
 	return NULL;
 }
 
-struct iscsi_attr *iscsi_attr_lookup_by_key(
-	struct __qelem *attrs_list, const char *key)
+struct iscsi_attr *iscsi_attr_lookup_by_key(const struct __qelem *attrs_list, const char *key)
 {
 	struct iscsi_attr *attr;
 
@@ -86,7 +93,6 @@ static void __iscsi_attr_destroy(struct iscsi_attr *attr, int del)
 	free((void *)attr->attr_key);
 	free((void *)attr->attr_value);
 	free(attr);
-	return;
 }
 
 void iscsi_attr_destroy(struct iscsi_attr *attr)
@@ -94,6 +100,10 @@ void iscsi_attr_destroy(struct iscsi_attr *attr)
 	__iscsi_attr_destroy(attr, 1);
 }
 
+/*
+ * Removing boundary attributes through remque also modifies the list head.
+ */
+/* cppcheck-suppress constParameterPointer symbolName=attrs_list */
 void iscsi_attrs_free(struct __qelem *attrs_list)
 {
 	struct iscsi_attr *attr, *t;
@@ -101,40 +111,38 @@ void iscsi_attrs_free(struct __qelem *attrs_list)
 	list_for_each_entry_safe(attr, t, attrs_list, ulist) {
 		iscsi_attr_destroy(attr);
 	}
-
-	return;
 }
 
 int iscsi_attr_create(int attr_size, struct __qelem *attrs_list,
-	const char *sysfs_name_tmpl, const char *key, const char *val,
+		      const char *sysfs_name_tmpl, const char *key, const char *val,
 	u32 mode, struct iscsi_attr **res_attr)
 {
 	int res = 0;
 	struct iscsi_attr *attr;
 	int num = 0;
 
-	if (iscsi_attr_lookup_by_key(attrs_list, key) != NULL) {
+	if (iscsi_attr_lookup_by_key(attrs_list, key)) {
 		log_error("Attribute %s already exists", key);
 		res = -EINVAL;
 		goto out;
 	}
 
 	attr = malloc(attr_size);
-	if (attr == NULL)
-		goto out;
+	if (!attr)
+		return -ENOMEM;
 
 	memset(attr, 0, attr_size);
 
 	attr->attr_key = strdup(key);
-	if (attr->attr_key == NULL) {
+	if (!attr->attr_key) {
 		log_error("Unable to duplicate attr_key %s", key);
 		res = -ENOMEM;
 		goto out_free;
 	}
 
-	if ((val != NULL) && (*val != '\0')) {
+	if ((val) && (*val != '\0')) {
 		attr->attr_value = strdup(val);
-		if (attr->attr_value == NULL) {
+		if (!attr->attr_value) {
 			log_error("Unable to duplicate attr_value %s", val);
 			res = -ENOMEM;
 			goto out_free;
@@ -143,12 +151,12 @@ int iscsi_attr_create(int attr_size, struct __qelem *attrs_list,
 
 	attr->sysfs_mode = mode;
 
-	if (sysfs_name_tmpl == NULL)
+	if (!sysfs_name_tmpl)
 		goto add;
 
-	if (sysfs_name_tmpl != NULL) {
-		strlcpy(attr->sysfs_name, sysfs_name_tmpl, sizeof(attr->sysfs_name));
-		if (iscsi_attr_lookup_by_sysfs_name(attrs_list, attr->sysfs_name) == NULL)
+	if (sysfs_name_tmpl) {
+		iscsi_strscpy(attr->sysfs_name, sysfs_name_tmpl, sizeof(attr->sysfs_name));
+		if (!iscsi_attr_lookup_by_sysfs_name(attrs_list, attr->sysfs_name))
 			goto add;
 	}
 
@@ -156,8 +164,8 @@ int iscsi_attr_create(int attr_size, struct __qelem *attrs_list,
 		if (num == 0)
 			num++;
 		snprintf(attr->sysfs_name, sizeof(attr->sysfs_name),
-			"%s%d", sysfs_name_tmpl, num);
-		if (iscsi_attr_lookup_by_sysfs_name(attrs_list, attr->sysfs_name) == NULL)
+			 "%s%d", sysfs_name_tmpl, num);
+		if (!iscsi_attr_lookup_by_sysfs_name(attrs_list, attr->sysfs_name))
 			break;
 		num++;
 	}
@@ -175,18 +183,19 @@ out_free:
 	goto out;
 }
 
-int iscsi_attr_replace(struct __qelem *attrs_list, const char *sysfs_name,
-	char *raw_value)
+int iscsi_attr_replace(const struct __qelem *attrs_list, const char *sysfs_name,
+		       char *raw_value)
 {
 	int res = 0;
 	struct iscsi_attr *attr, *a;
-	char *key, *val, *new_key, *new_val;
+	char *key, *val, *new_key;
+	const char *new_val;
 
 	key = config_sep_string(&raw_value);
 	val = config_sep_string(&raw_value);
 
 	attr = iscsi_attr_lookup_by_sysfs_name(attrs_list, sysfs_name);
-	if (attr == NULL) {
+	if (!attr) {
 		log_error("Unknown parameter %s\n", sysfs_name);
 		res = -EINVAL;
 		goto out;
@@ -194,30 +203,31 @@ int iscsi_attr_replace(struct __qelem *attrs_list, const char *sysfs_name,
 
 	a = iscsi_attr_lookup_by_key(attrs_list, key);
 
-	if ((a != NULL) && (a != attr)) {
+	if (a && a != attr) {
 		log_error("Attr %s (sysfs_name %s) already exists\n", key,
-			a->sysfs_name);
+			  a->sysfs_name);
 		res = -EEXIST;
 		goto out;
 	}
 
 	new_key = strdup(key);
-	if (new_key == NULL) {
+	if (!new_key) {
 		log_error("Unable to duplicate attr_key %s", key);
 		res = -ENOMEM;
 		goto out;
 	}
 
-	if ((val != NULL) && (*val != '\0')) {
+	if ((val) && (*val != '\0')) {
 		new_val = strdup(val);
-		if (new_val == NULL) {
+		if (!new_val) {
 			log_error("Unable to duplicate attr_value %s", val);
 			res = -ENOMEM;
 			free(new_key);
 			goto out;
 		}
-	} else
+	} else {
 		new_val = NULL;
+	}
 
 	free((void *)attr->attr_key);
 	attr->attr_key = new_key;
@@ -233,12 +243,13 @@ static struct __qelem *account_list_get(struct target *target, int dir)
 {
 	struct __qelem *list = NULL;
 
-	if (target != NULL) {
+	if (target) {
 		list = (dir == ISCSI_USER_DIR_INCOMING) ?
 			&target->target_in_accounts : &target->target_out_accounts;
-	} else
+	} else {
 		list = (dir == ISCSI_USER_DIR_INCOMING) ?
 			&discovery_users_in : &discovery_users_out;
+	}
 
 	return list;
 }
@@ -249,13 +260,13 @@ char *config_sep_string(char **pp)
 	char *q;
 	static char blank = '\0';
 
-	if ((pp == NULL) || (*pp == NULL))
+	if (!pp || (!*pp))
 		return &blank;
 
-	for (p = *pp; isspace(*p) || (*p == '='); p++)
+	for (p = *pp; (*p != '\0') && (isspace((unsigned char)*p) || *p == '='); p++)
 		;
 
-	for (q = p; (*q != '\0') && !isspace(*q) && (*q != '='); q++)
+	for (q = p; (*q != '\0') && !isspace((unsigned char)*q) && (*q != '='); q++)
 		;
 
 	if (*q != '\0')
@@ -295,10 +306,11 @@ static char *config_gets(char *buf, int size, const char *data, int *offset)
 {
 	int offs = *offset, i = 0;
 
-	while ((i < size-1) && (data[offs] != '\n') && (data[offs] != ';') && (data[offs] != '\0'))
+	while ((i < size - 1) && (data[offs] != '\n') &&
+	       (data[offs] != ';') && (data[offs] != '\0'))
 		buf[i++] = data[offs++];
 
-	if ((i == 0) && (data[offs] == '\0'))
+	if (i == 0 && (data[offs] == '\0'))
 		return NULL;
 
 	if (data[offs] != '\0')
@@ -313,14 +325,15 @@ static char *config_gets(char *buf, int size, const char *data, int *offset)
 int accounts_empty(u32 tid, int dir)
 {
 	struct target *target;
-	struct __qelem *list;
+	const struct __qelem *list;
 
 	if (tid) {
 		target = target_find_by_id(tid);
-		if (target == NULL)
+		if (!target)
 			return 0;
-	} else
+	} else {
 		target = NULL;
+	}
 
 	list = account_list_get(target, dir);
 
@@ -328,9 +341,9 @@ int accounts_empty(u32 tid, int dir)
 }
 
 static struct iscsi_attr *__account_lookup_by_name(struct target *target,
-	int dir, const char *name)
+						   int dir, const char *name)
 {
-	struct __qelem *list;
+	const struct __qelem *list;
 
 	list = account_list_get(target, dir);
 
@@ -343,10 +356,11 @@ static struct iscsi_attr *account_lookup_by_name(u32 tid, int dir, const char *n
 
 	if (tid) {
 		target = target_find_by_id(tid);
-		if (target == NULL)
+		if (!target)
 			return NULL;
-	} else
+	} else {
 		target = NULL;
+	}
 
 	return __account_lookup_by_name(target, dir, name);
 }
@@ -354,15 +368,16 @@ static struct iscsi_attr *account_lookup_by_name(u32 tid, int dir, const char *n
 struct iscsi_attr *account_get_first(u32 tid, int dir)
 {
 	struct target *target;
-	struct __qelem *list;
+	const struct __qelem *list;
 	struct iscsi_attr *user;
 
 	if (tid) {
 		target = target_find_by_id(tid);
-		if (target == NULL)
+		if (!target)
 			return NULL;
-	} else
+	} else {
 		target = NULL;
+	}
 
 	list = account_list_get(target, dir);
 
@@ -374,9 +389,9 @@ struct iscsi_attr *account_get_first(u32 tid, int dir)
 }
 
 struct iscsi_attr *account_lookup_by_sysfs_name(struct target *target,
-	int dir, const char *sysfs_name)
+						int dir, const char *sysfs_name)
 {
-	struct __qelem *list;
+	const struct __qelem *list;
 
 	list = account_list_get(target, dir);
 
@@ -385,31 +400,33 @@ struct iscsi_attr *account_lookup_by_sysfs_name(struct target *target,
 
 int config_account_query(u32 tid, int dir, const char *name, char *pass)
 {
-	struct iscsi_attr *user;
+	const struct iscsi_attr *user;
 
-	if (!(user = account_lookup_by_name(tid, dir, name)))
+	user = account_lookup_by_name(tid, dir, name);
+	if (!user)
 		return -ENOENT;
 
-	strlcpy(pass, ISCSI_USER_PASS(user), ISCSI_NAME_LEN);
+	iscsi_strscpy(pass, ISCSI_USER_PASS(user), ISCSI_NAME_LEN);
 
 	return 0;
 }
 
 int config_account_list(u32 tid, int dir, u32 *cnt, u32 *overflow,
-	char *buf, size_t buf_sz)
+			char *buf, size_t buf_sz)
 {
 	struct target *target;
-	struct __qelem *list;
+	const struct __qelem *list;
 	struct iscsi_attr *user;
 
 	*cnt = *overflow = 0;
 
 	if (tid) {
 		target = target_find_by_id(tid);
-		if (target == NULL)
+		if (!target)
 			return -ENOENT;
-	} else
+	} else {
 		target = NULL;
+	}
 
 	list = account_list_get(target, dir);
 
@@ -418,12 +435,13 @@ int config_account_list(u32 tid, int dir, u32 *cnt, u32 *overflow,
 
 	list_for_each_entry(user, list, ulist) {
 		if (buf_sz >= ISCSI_NAME_LEN) {
-			strlcpy(buf, ISCSI_USER_NAME(user), ISCSI_NAME_LEN);
+			iscsi_strscpy(buf, ISCSI_USER_NAME(user), ISCSI_NAME_LEN);
 			buf_sz -= ISCSI_NAME_LEN;
 			buf += ISCSI_NAME_LEN;
 			*cnt += 1;
-		} else
+		} else {
 			*overflow += 1;
+		}
 	}
 
 	return 0;
@@ -432,13 +450,11 @@ int config_account_list(u32 tid, int dir, u32 *cnt, u32 *overflow,
 static void account_destroy(struct iscsi_attr *user)
 {
 	iscsi_attr_destroy(user);
-	return;
 }
 
 void accounts_free(struct __qelem *accounts_list)
 {
 	iscsi_attrs_free(accounts_list);
-	return;
 }
 
 int config_account_del(u32 tid, int dir, char *name, u32 cookie)
@@ -455,23 +471,24 @@ int config_account_del(u32 tid, int dir, char *name, u32 cookie)
 
 	if (tid) {
 		target = target_find_by_id(tid);
-		if (target == NULL) {
+		if (!target) {
 			log_error("Target %d not found", tid);
 			res = -ESRCH;
 			goto out;
 		}
-	} else
+	} else {
 		target = NULL;
+	}
 
 	user = __account_lookup_by_name(target, dir, name);
-	if (user == NULL) {
+	if (!user) {
 		log_error("User %s not found", name);
 		res = -ENOENT;
 		goto out;
 	}
 
 	log_debug(1, "Deleting %s user %s (%p, target %s, sysfs name %s)",
-		(dir == ISCSI_USER_DIR_OUTGOING) ? "outgoing" : "incoming",
+		  (dir == ISCSI_USER_DIR_OUTGOING) ? "outgoing" : "incoming",
 		ISCSI_USER_NAME(user), user, target ? target->name : "discovery",
 		user->sysfs_name);
 
@@ -486,23 +503,23 @@ out:
 }
 
 static int account_create(struct __qelem *list, const char *sysfs_name,
-	const char *name, const char *pass, struct iscsi_attr **res_user)
+			  const char *name, const char *pass, struct iscsi_attr **res_user)
 {
 	return iscsi_attr_create(sizeof(struct iscsi_attr), list, sysfs_name,
 			name, pass, 0600, res_user);
 }
 
 int account_replace(struct target *target, int direction,
-	const char *sysfs_name, char *value)
+		    const char *sysfs_name, char *value)
 {
-	struct __qelem *list;
+	const struct __qelem *list;
 
 	list = account_list_get(target, direction);
 
 	return iscsi_attr_replace(list, sysfs_name, value);
 }
 
-int __config_account_add(struct target *target, int dir, char *name, char *pass,
+int __config_account_add(struct target *target, int dir, char *name, const char *pass,
 			 const char *sysfs_name, int send_to_kern, u32 cookie)
 {
 	int err = 0;
@@ -517,8 +534,8 @@ int __config_account_add(struct target *target, int dir, char *name, char *pass,
 
 	/* Check for minimum RFC defined value */
 	if (strlen(pass) < 12) {
-		log_error("Secret for user %s is too short. At least 12 bytes "
-			"are required\n", name);
+		log_error("Secret for user %s is too short. At least 12 bytes are required\n",
+			  name);
 		err = -EINVAL;
 		goto out;
 	}
@@ -529,7 +546,7 @@ int __config_account_add(struct target *target, int dir, char *name, char *pass,
 		goto out;
 	}
 
-	if (sysfs_name == NULL)
+	if (!sysfs_name)
 		sysfs_name = (dir == ISCSI_USER_DIR_OUTGOING) ?
 				user_keys[ISCSI_USER_DIR_OUTGOING].name :
 				user_keys[ISCSI_USER_DIR_INCOMING].name;
@@ -540,9 +557,8 @@ int __config_account_add(struct target *target, int dir, char *name, char *pass,
 		struct iscsi_attr *old;
 
 		list_for_each_entry(old, list, ulist) {
-			log_warning("Only one outgoing %s account is "
-				"supported. Replacing the old one.\n",
-				target ? "target" : "discovery");
+			log_warning("Only one outgoing %s account is supported. Replacing the old one.\n",
+				    target ? "target" : "discovery");
 			account_destroy(old);
 			break;
 		}
@@ -552,14 +568,14 @@ int __config_account_add(struct target *target, int dir, char *name, char *pass,
 	if (err != 0)
 		goto out;
 
-	if (send_to_kern && (sysfs_name != NULL)) {
+	if (send_to_kern && (sysfs_name)) {
 		err = kernel_user_add(target, user, cookie);
 		if (err != 0)
 			goto out_destroy;
 	}
 
-	log_debug(1, "User %s (%p, sysfs name %s) added to target %s "
-		"(direction %s)", ISCSI_USER_NAME(user), user, user->sysfs_name,
+	log_debug(1, "User %s (%p, sysfs name %s) added to target %s (direction %s)",
+		  ISCSI_USER_NAME(user), user, user->sysfs_name,
 		target ? target->name : "discovery",
 		(dir == ISCSI_USER_DIR_OUTGOING) ? "outgoing" : "incoming");
 
@@ -571,7 +587,7 @@ out_destroy:
 	goto out;
 }
 
-int config_account_add(u32 tid, int dir, char *name, char *pass,
+int config_account_add(u32 tid, int dir, char *name, const char *pass,
 		       const char *sysfs_name, u32 cookie)
 {
 	int err = 0;
@@ -579,12 +595,13 @@ int config_account_add(u32 tid, int dir, char *name, char *pass,
 
 	if (tid) {
 		target = target_find_by_id(tid);
-		if (target == NULL) {
+		if (!target) {
 			err = -ENOENT;
 			goto out;
 		}
-	} else
+	} else {
 		target = NULL;
+	}
 
 	err = __config_account_add(target, dir, name, pass, sysfs_name, 1, cookie);
 
@@ -596,16 +613,16 @@ out:
  * Access control code
  */
 
-typedef union {
+union sockaddress {
 	struct sockaddr		sa;
 	struct sockaddr_in	sa_in;
 	struct sockaddr_in6	sa_in6;
-} sockaddress;
+};
 
 static int netmask_match_v6(const struct sockaddr_in6 *sa1,
 			    const struct sockaddr_in6 *sa2, uint32_t mbit)
 {
-	uint16_t mask, a1[8], a2[8];
+	uint16_t a1[8], a2[8];
 	int i;
 
 	for (i = 0; i < 8; i++) {
@@ -618,6 +635,8 @@ static int netmask_match_v6(const struct sockaddr_in6 *sa1,
 			return 0;
 
 	if (mbit % 16) {
+		uint16_t mask;
+
 		mask = ~((1 << (16 - (mbit % 16))) - 1);
 		if ((mask & a1[mbit / 16]) ^ (mask & a2[mbit / 16]))
 			return 0;
@@ -630,7 +649,7 @@ static int netmask_match_v4(const struct sockaddr_in *sa1,
 			    const struct sockaddr_in *sa2,
 			    uint32_t mbit)
 {
-	uint32_t s1, s2, mask = ~((1 << (32 - mbit)) - 1);
+	uint32_t s1, s2, mask = mbit ? UINT32_MAX << (32 - mbit) : 0;
 
 	s1 = htonl(sa1->sin_addr.s_addr);
 	s2 = htonl(sa2->sin_addr.s_addr);
@@ -644,16 +663,21 @@ static int netmask_match_v4(const struct sockaddr_in *sa1,
 	return 0;
 }
 
-static int netmask_match(const sockaddress *sa1, const sockaddress *sa2,
-			 char *buf)
+static int netmask_match(const union sockaddress *sa1, const union sockaddress *sa2,
+			 const char *buf)
 {
 	unsigned long mbit;
-	uint8_t family = sa1->sa.sa_family;
+	sa_family_t family = sa1->sa.sa_family;
+	char *end;
 
-	mbit = strtoul(buf, NULL, 0);
-	if (mbit == ULONG_MAX ||
-	    (family == AF_INET && mbit > 31) ||
-	    (family == AF_INET6 && mbit > 127))
+	mbit = strtoul(buf, &end, 0);
+	if (end == buf)
+		return 0;
+	while (isspace((unsigned char)*end))
+		end++;
+	if (*end ||
+	    (family == AF_INET && mbit > 32) ||
+	    (family == AF_INET6 && mbit > 128))
 		return 0;
 
 	if (family == AF_INET)
@@ -662,12 +686,12 @@ static int netmask_match(const sockaddress *sa1, const sockaddress *sa2,
 	return netmask_match_v6(&sa1->sa_in6, &sa2->sa_in6, mbit);
 }
 
-static int address_match(const sockaddress *sa1, const sockaddress *sa2)
+static int address_match(const union sockaddress *sa1, const union sockaddress *sa2)
 {
-	if (sa1->sa.sa_family == AF_INET)
+	if (sa1->sa.sa_family == AF_INET) {
 		return sa1->sa_in.sin_addr.s_addr ==
 		       sa2->sa_in.sin_addr.s_addr;
-	else {
+	} else {
 		const struct in6_addr *a1, *a2;
 
 		a1 = &sa1->sa_in6.sin6_addr;
@@ -682,16 +706,10 @@ static int address_match(const sockaddress *sa1, const sockaddress *sa2)
 	return 0;
 }
 
-static int __initiator_match(int fd, char *str)
+static int initiator_address_match(const union sockaddress *from, char *str)
 {
-	sockaddress from;
-	socklen_t len;
 	char *p, *q;
 	int err = 0;
-
-	len = sizeof(from);
-	if (getpeername(fd, (struct sockaddr *) &from, &len) < 0)
-		return 0;
 
 	while ((p = strsep(&str, ","))) {
 		struct addrinfo hints, *res;
@@ -704,26 +722,34 @@ static int __initiator_match(int fd, char *str)
 
 		if (*p == '[') {
 			p++;
-			if (!(q = strchr(p, ']')))
+			q = strchr(p, ']');
+			if (!q)
 				return 0;
 			*(q++) = '\0';
-		} else
+		} else {
 			q = p;
+		}
 
-		if ((q = strchr(q, '/')))
+		q = strchr(q, '/');
+		if (q)
 			*(q++) = '\0';
 
 		memset(&hints, 0, sizeof(hints));
 		hints.ai_socktype = SOCK_STREAM;
 		hints.ai_flags = AI_NUMERICHOST;
 
-		if (getaddrinfo(p, NULL, &hints, &res) < 0)
+		if (getaddrinfo(p, NULL, &hints, &res) != 0)
 			return 0;
 
+		if (res->ai_family != from->sa.sa_family) {
+			freeaddrinfo(res);
+			continue;
+		}
+
 		if (q)
-			err = netmask_match((sockaddress *)res->ai_addr, &from, q);
+			err = netmask_match((union sockaddress *)res->ai_addr, from, q);
 		else
-			err = address_match((sockaddress *)res->ai_addr, &from);
+			err = address_match((union sockaddress *)res->ai_addr, from);
 
 		freeaddrinfo(res);
 
@@ -736,11 +762,14 @@ static int __initiator_match(int fd, char *str)
 
 static int initiator_match(u32 tid, int fd, const char *filename)
 {
+	union sockaddress from = { };
+	socklen_t len = sizeof(from);
 	int err = 0;
 	FILE *fp;
 	char buf[BUFSIZE], *p;
 
-	if (!(fp = fopen(filename, "r")))
+	fp = fopen(filename, "r");
+	if (!fp)
 		return err;
 
 	/*
@@ -748,7 +777,7 @@ static int initiator_match(u32 tid, int fd, const char *filename)
 	 * implement the 'reload feature'. It's slow, but that doesn't matter.
 	 */
 	while ((p = fgets(buf, sizeof(buf), fp))) {
-		if (!p || *p == '#')
+		if (*p == '#')
 			continue;
 
 		p = &buf[strlen(buf) - 1];
@@ -768,7 +797,8 @@ static int initiator_match(u32 tid, int fd, const char *filename)
 		if (target_find_id_by_name(buf) != tid && strcmp(buf, "ALL"))
 			continue;
 
-		err = __initiator_match(fd, p);
+		if (getpeername(fd, &from.sa, &len) == 0)
+			err = initiator_address_match(&from, p);
 		break;
 	}
 
@@ -789,7 +819,7 @@ int config_initiator_access_allowed(u32 tid, int fd)
  * Main configuration code
  */
 
-int config_target_create(u32 *tid, char *name)
+int config_target_create(u32 *tid, const char *name)
 {
 	int err;
 	struct target *target;
@@ -814,7 +844,8 @@ int config_target_destroy(u32 tid)
 {
 	int err;
 
-	if ((err = target_del(tid, 0)) < 0)
+	err = target_del(tid, 0);
+	if (err < 0)
 		return err;
 
 	return err;
@@ -833,7 +864,7 @@ int config_params_get(u32 tid, u64 sid, int type, struct iscsi_param *params)
 	err = 0;
 
 	target = target_find_by_id(tid);
-	if (target == NULL) {
+	if (!target) {
 		log_error("target %d not found", tid);
 		err = -EINVAL;
 		goto out;
@@ -852,7 +883,7 @@ out:
 }
 
 int config_params_set(u32 tid, u64 sid, int type, u32 partial,
-	struct iscsi_param *params)
+		      struct iscsi_param *params)
 {
 	int err, i;
 	struct target *target;
@@ -865,7 +896,7 @@ int config_params_set(u32 tid, u64 sid, int type, u32 partial,
 	err = 0;
 
 	target = target_find_by_id(tid);
-	if (target == 0) {
+	if (!target) {
 		log_error("target %d not found", tid);
 		err = -EINVAL;
 		goto out;
@@ -877,11 +908,13 @@ int config_params_set(u32 tid, u64 sid, int type, u32 partial,
 	if (type == key_session) {
 		for (i = 0; i < session_key_last; i++) {
 			uint32_t in_val = params[i].val;
+
 			if (partial & (1 << i)) {
 				err = params_check_val(session_keys, i, &params[i].val);
 				if (err < 0) {
 					log_error("%s: Wrong value %u->%u for session parameter %s\n",
-						__func__, in_val, params[i].val, session_keys[i].name);
+						  __func__, in_val, params[i].val,
+						  session_keys[i].name);
 					goto out;
 				}
 			}
@@ -893,11 +926,13 @@ int config_params_set(u32 tid, u64 sid, int type, u32 partial,
 	} else {
 		for (i = 0; i < target_key_last; i++) {
 			uint32_t in_val = params[i].val;
+
 			if (partial & (1 << i)) {
 				err = params_check_val(target_keys, i, &params[i].val);
 				if (err < 0) {
 					log_error("%s: Wrong value %u->%u for target parameter %s\n",
-						__func__, in_val, params[i].val, target_keys[i].name);
+						  __func__, in_val, params[i].val,
+						  target_keys[i].name);
 					goto out;
 				}
 			}
@@ -930,7 +965,7 @@ int config_parse_main(const char *data, u32 cookie)
 		 * If stop_on_errors is false, let's always continue parsing
 		 * and only report errors.
 		 */
-		if (stop_on_errors && (res != 0))
+		if (stop_on_errors && res != 0)
 			goto out_target_free;
 
 		q = buf;
@@ -941,7 +976,7 @@ int config_parse_main(const char *data, u32 cookie)
 		if (!strcasecmp(p, "Target")) {
 			global_section = 0;
 
-			if (target != NULL) {
+			if (target) {
 				res = target_add(target, NULL, cookie);
 				if (res != 0)
 					target_free(target);
@@ -965,9 +1000,13 @@ int config_parse_main(const char *data, u32 cookie)
 			res = target_create(p, &target);
 			if (res != 0)
 				goto out;
-		} else if (!strcasecmp(p, "Alias") && target) {
-			;
-		} else if (!((idx = params_index_by_name(p, target_keys)) < 0) && (target != NULL)) {
+			continue;
+		}
+		if (!strcasecmp(p, "Alias") && target)
+			continue;
+
+		idx = params_index_by_name(p, target_keys);
+		if (idx >= 0 && target) {
 			char *str = config_sep_string(&q);
 
 			n = config_sep_string(&q);
@@ -980,11 +1019,12 @@ int config_parse_main(const char *data, u32 cookie)
 			res = params_str_to_val(target_keys, idx, str, &val);
 			if (res < 0) {
 				log_error("Wrong value %s for parameter %s\n",
-					str, target_keys[idx].name);
+					  str, target_keys[idx].name);
 				continue;
 			}
 
 			uint32_t in_val = val;
+
 			res = params_check_val(target_keys, idx, &val);
 			if (res < 0) {
 				log_error("%s: Wrong value %u->%u for target parameter %s\n",
@@ -992,7 +1032,11 @@ int config_parse_main(const char *data, u32 cookie)
 				continue;
 			}
 			target->target_params[idx] = val;
-		} else if (!((idx = params_index_by_name(p, session_keys)) < 0) && (target != NULL)) {
+			continue;
+		}
+
+		idx = params_index_by_name(p, session_keys);
+		if (idx >= 0 && target) {
 			char *str = config_sep_string(&q);
 
 			n = config_sep_string(&q);
@@ -1005,11 +1049,12 @@ int config_parse_main(const char *data, u32 cookie)
 			res = params_str_to_val(session_keys, idx, str, &val);
 			if (res < 0) {
 				log_error("Wrong value %s for parameter %s\n",
-					str, session_keys[idx].name);
+					  str, session_keys[idx].name);
 				continue;
 			}
 
 			uint32_t in_val = val;
+
 			res = params_check_val(session_keys, idx, &val);
 			if (res < 0) {
 				log_error("%s: Wrong value %u->%u for session parameter %s\n",
@@ -1017,9 +1062,13 @@ int config_parse_main(const char *data, u32 cookie)
 				continue;
 			}
 			target->session_params[idx] = val;
-		} else if (!((idx = params_index_by_name_numwild(p, user_keys)) < 0) &&
-			   ((target != NULL) || global_section)) {
-			char *name, *pass;
+			continue;
+		}
+
+		idx = params_index_by_name_numwild(p, user_keys);
+		if (idx >= 0 && (target || global_section)) {
+			char *name;
+			const char *pass;
 
 			name = config_sep_string(&q);
 			pass = config_sep_string(&q);
@@ -1032,24 +1081,25 @@ int config_parse_main(const char *data, u32 cookie)
 			}
 
 			res = __config_account_add(target, idx, name, pass, p,
-					(target == 0), 0);
-			if (res < 0)
-				continue;
-		} else if (global_section &&
-			   (!strcasecmp(p, ISCSI_ISNS_SERVER_ATTR_NAME) ||
-			    !strcasecmp(p, ISCSI_ISNS_ACCESS_CONTROL_ATTR_NAME)))
+						   !target, 0);
 			continue;
-		else {
+		}
+
+		if (global_section &&
+		    (!strcasecmp(p, ISCSI_ISNS_SERVER_ATTR_NAME) ||
+		     !strcasecmp(p, ISCSI_ISNS_ACCESS_CONTROL_ATTR_NAME))) {
+			continue;
+		} else {
 			log_error("Unknown or unexpected param: %s\n", p);
 			res = -EINVAL;
 			continue;
 		}
 	}
 
-	if (stop_on_errors && (res != 0))
+	if (stop_on_errors && res != 0)
 		goto out_target_free;
 
-	if (target != NULL) {
+	if (target) {
 		res = target_add(target, NULL, cookie);
 		if (res != 0)
 			goto out_target_free;
@@ -1057,15 +1107,16 @@ int config_parse_main(const char *data, u32 cookie)
 
 out:
 	if (stop_on_errors) {
-		if ((res == 0) && !parsed_something)
+		if (res == 0 && !parsed_something)
 			res = -ENOENT;
-	} else
+	} else {
 		res = 0;
+	}
 
 	return res;
 
 out_target_free:
-	if (target != NULL)
+	if (target)
 		target_free(target);
 	goto out;
 }
@@ -1074,18 +1125,25 @@ static int config_isns_load(const char *config)
 {
 	char buf[BUFSIZE];
 	int offset = 0;
-	char *p, *q;
 
 	while (config_gets(buf, sizeof(buf), config, &offset)) {
-		q = buf;
-		p = config_sep_string(&q);
+		char *q = buf;
+		const char *p = config_sep_string(&q);
+
 		if ((*p == '\0') || (*p == '#'))
 			continue;
 		if (!strcasecmp(p, ISCSI_ISNS_SERVER_ATTR_NAME)) {
+			const char *name = config_sep_string(&q);
+			char *server = strdup(name);
+
+			if (!server) {
+				log_error("Unable to duplicate iSNS server name %s", name);
+				return -ENOMEM;
+			}
 			free(isns_server);
-			isns_server = strdup(config_sep_string(&q));
+			isns_server = server;
 		} else if (!strcasecmp(p, ISCSI_ISNS_ACCESS_CONTROL_ATTR_NAME)) {
-			char *str = config_sep_string(&q);
+			const char *str = config_sep_string(&q);
 
 			if (!strcasecmp(str, "No"))
 				isns_access_control = 0;
@@ -1105,19 +1163,19 @@ int config_load(const char *config_name)
 	int size;
 	char *buf;
 
-	if (config_name != NULL)
+	if (config_name)
 		cname = config_name;
 	else
 		cname = CONFIG_FILE;
 
 	config = open(cname, O_RDONLY);
 	if (config == -1) {
-		if ((errno == ENOENT) && (config_name == NULL)) {
+		if (errno == ENOENT && !config_name) {
 			goto out;
 		} else {
 			err = -errno;
 			log_error("Open config file %s failed: %s", cname,
-				strerror(errno));
+				  strerror(errno));
 			goto out;
 		}
 	}
@@ -1129,8 +1187,8 @@ int config_load(const char *config_name)
 		goto out_close;
 	}
 
-	buf = malloc(size+1);
-	if (buf == NULL) {
+	buf = malloc(size + 1);
+	if (!buf) {
 		err = -ENOMEM;
 		log_error("malloc() failed: %s", strerror(-err));
 		goto out_close;
@@ -1150,8 +1208,9 @@ int config_load(const char *config_name)
 			err = -errno;
 			log_error("read() failed: %s", strerror(errno));
 			goto out_free;
-		} else if (rc == 0)
+		} else if (rc == 0) {
 			break;
+		}
 		i += rc;
 	} while (i < size);
 
@@ -1159,7 +1218,9 @@ int config_load(const char *config_name)
 	buf[size] = '\0';
 
 	err = config_isns_load(buf);
-	if ((err == 0) && (isns_server != NULL)) {
+	if (err != 0)
+		goto out_free;
+	if (isns_server) {
 		rc = isns_init();
 
 		if (rc != 0) {

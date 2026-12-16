@@ -1,0 +1,59 @@
+name: KUnit
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  kunit:
+    name: Build and run in VM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check VM supervisor
+        run: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+      - name: Install VM tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils e2fsprogs fakeroot
+      - name: Build kernel-matched image and KUnit modules
+        run: bash scripts/ci/build-image kunit "$RUNNER_TEMP/kunit-image"
+      - name: Exercise VM success, panic and timeout handling
+        run: |
+          python3 scripts/ci/vm.py self-test "$RUNNER_TEMP/kunit-image" \
+            "$RUNNER_TEMP/kunit-supervisor" --timeout 180 --accel tcg
+      - name: Run KUnit
+        run: |
+          python3 scripts/ci/vm.py kunit "$RUNNER_TEMP/kunit-image" \
+            "$RUNNER_TEMP/kunit-results" --timeout 1200
+      - name: Save build and runtime evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kunit-results
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/kunit-image/*.log
+            ${{ runner.temp }}/kunit-image/*.json
+            ${{ runner.temp }}/kunit-image/*.txt
+            ${{ runner.temp }}/kunit-image/kernel.config
+            ${{ runner.temp }}/kunit-image/modules.tar.gz
+            ${{ runner.temp }}/kunit-supervisor/
+            ${{ runner.temp }}/kunit-results/

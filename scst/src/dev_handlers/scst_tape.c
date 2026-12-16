@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  scst_tape.c
  *
@@ -45,11 +46,11 @@
 /* The fixed bit in READ/WRITE/VERIFY */
 #define SILI_BIT		2
 
-static int tape_attach(struct scst_device *);
-static void tape_detach(struct scst_device *);
-static int tape_parse(struct scst_cmd *);
-static int tape_done(struct scst_cmd *);
-static enum scst_exec_res tape_perf_exec(struct scst_cmd *);
+static int tape_attach(struct scst_device *dev);
+static void tape_detach(struct scst_device *dev);
+static int tape_parse(struct scst_cmd *cmd);
+static int tape_done(struct scst_cmd *cmd);
+static enum scst_exec_res tape_perf_exec(struct scst_cmd *cmd);
 
 static struct scst_dev_type tape_devtype = {
 	.name =			TAPE_NAME,
@@ -129,7 +130,7 @@ static int tape_attach(struct scst_device *dev)
 	int retries;
 	struct scsi_mode_data data;
 	const int buffer_size = 512;
-	uint8_t *buffer = NULL;
+	u8 *buffer = NULL;
 
 	TRACE_ENTRY();
 
@@ -140,7 +141,7 @@ static int tape_attach(struct scst_device *dev)
 	}
 
 	dev->block_size = TAPE_DEF_BLOCK_SIZE;
-	dev->block_shift = scst_calc_block_shift(dev->block_size);
+	dev->block_shift = -1; /* Tape transfers use block_size directly. */
 
 	buffer = kmalloc(buffer_size, GFP_KERNEL);
 	if (!buffer) {
@@ -171,7 +172,7 @@ static int tape_attach(struct scst_device *dev)
 			     0 /* Mode Page 0 */,
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0) ||		\
 	(defined(RHEL_RELEASE_CODE) &&				\
-	 RHEL_RELEASE_CODE -0 >= RHEL_RELEASE_VERSION(9, 5))
+	 RHEL_RELEASE_CODE - 0 >= RHEL_RELEASE_VERSION(9, 5))
 			     0 /* Sub Page */,
 #endif
 			     buffer, buffer_size,
@@ -198,7 +199,6 @@ static int tape_attach(struct scst_device *dev)
 		res = -ENODEV;
 		goto out_free_buf;
 	}
-	dev->block_shift = scst_calc_block_shift(dev->block_size);
 
 obtain:
 	res = scst_obtain_device_parameters(dev, NULL);
@@ -216,6 +216,11 @@ out:
 	return res;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=dev */
 static void tape_detach(struct scst_device *dev)
 {
 	/* Nothing to do */
@@ -244,7 +249,6 @@ static void tape_set_block_size(struct scst_cmd *cmd, int block_size)
 	 * there are existing commands.
 	 */
 	dev->block_size = block_size;
-	dev->block_shift = scst_calc_block_shift(dev->block_size);
 }
 
 static int tape_done(struct scst_cmd *cmd)
@@ -269,20 +273,20 @@ static int tape_done(struct scst_cmd *cmd)
 
 		if (opcode == READ_6 && !(cmd->cdb[1] & SILI_BIT) && (cmd->sense[2] & 0xe0)) {
 			/* EOF, EOM, or ILI */
-			unsigned int TransferLength, Residue = 0;
+			unsigned int transfer_length, residue = 0;
 
 			if ((cmd->sense[2] & 0x0f) == BLANK_CHECK)
 				/* No need for EOM in this case */
 				cmd->sense[2] &= 0xcf;
-			TransferLength = get_unaligned_be24(&cmd->cdb[2]);
+			transfer_length = get_unaligned_be24(&cmd->cdb[2]);
 			/* Compute the residual count */
 			if ((cmd->sense[0] & 0x80) != 0)
-				Residue = get_unaligned_be32(&cmd->sense[3]);
+				residue = get_unaligned_be32(&cmd->sense[3]);
 			TRACE_DBG("Checking the sense key sn[2]=%x cmd->cdb[0,1]=%x,%x TransLen/Resid %d/%d",
-				  (int)cmd->sense[2], cmd->cdb[0], cmd->cdb[1], TransferLength,
-				  Residue);
-			if (TransferLength > Residue) {
-				int resp_data_len = TransferLength - Residue;
+				  (int)cmd->sense[2], cmd->cdb[0], cmd->cdb[1], transfer_length,
+				  residue);
+			if (transfer_length > residue) {
+				int resp_data_len = transfer_length - residue;
 
 				if (cmd->cdb[1] & 1) {
 					/*

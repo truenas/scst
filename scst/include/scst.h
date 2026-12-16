@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  *  include/scst.h
  *
@@ -30,7 +31,9 @@
 #define CONFIG_SCST_DIF_INJECT_CORRUPTED_TAGS
 #define CONFIG_SCST_NO_TOTAL_MEM_CHECKS
 
+#include <linux/bitops.h>
 #include <linux/types.h>
+#include <linux/kref.h>
 #ifndef INSIDE_KERNEL_TREE
 #include <linux/version.h>
 #endif
@@ -48,14 +51,9 @@
 #include <linux/cpumask.h>
 #include <linux/dlm.h>
 
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0 /* Let's disable it for now to see if users will complain about it */
 #define CONFIG_SCST_PER_DEVICE_CMD_COUNT_LIMIT
-#endif
-
-#if defined(RHEL_MAJOR) && RHEL_MAJOR -0 <= 6
-#error RHEL 6 is no longer supported. Please upgrade to RHEL 7 or later.
-#elif LINUX_VERSION_CODE < KERNEL_VERSION(3, 10, 0)
-#error The SCST has dropped support for kernels older than 3.10.0 since SCST v3.6. Please upgrade to a newer kernel version.
 #endif
 
 #include <scsi/scsi_cmnd.h>
@@ -78,6 +76,11 @@
 #include "scst_sgv.h"
 #endif
 
+/*
+ * Adjacent string fragments form the interface version literal; parentheses
+ * would prevent concatenation.
+ */
+/* checkpatch-suppress-macro COMPLEX_MACRO ; See the contract above. */
 #define SCST_INTERFACE_VERSION	    \
 		SCST_VERSION_STRING SCST_INTF_VER SCST_CONST_VERSION
 
@@ -598,6 +601,10 @@ static inline enum scst_dif_actions scst_get_dif_checks(enum scst_dif_actions a)
 }
 
 /* Sets the DIF checks part in a */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_set_dif_checks */
 static inline void scst_set_dif_checks(enum scst_dif_actions *a, enum scst_dif_actions checks)
 {
 	checks &= ~SCST_DIF_CHECKS_MASK;
@@ -611,6 +618,10 @@ static inline enum scst_dif_actions scst_get_dif_action(enum scst_dif_actions a)
 }
 
 /* Sets the DIF action part in a */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_set_dif_action */
 static inline void scst_set_dif_action(enum scst_dif_actions *a, enum scst_dif_actions action)
 {
 	action &= ~SCST_DIF_ACTION_MASK;
@@ -684,7 +695,7 @@ struct scst_opcode_descriptor;
  * SCST uses 64-bit numbers to represent LUN's internally. The value
  * NO_SUCH_LUN is guaranteed to be different of every valid LUN.
  */
-#define NO_SUCH_LUN ((uint64_t)-1)
+#define NO_SUCH_LUN ((u64)-1)
 
 /*
  * SCST target template: defines target driver's parameters and callback
@@ -1043,7 +1054,7 @@ struct scst_tgt_template {
 	 * SHOULD HAVE, because it's required for Persistent Reservations.
 	 */
 	int (*get_initiator_port_transport_id)(struct scst_tgt *tgt, struct scst_session *sess,
-					       uint8_t **transport_id);
+					       u8 **transport_id);
 
 	/*
 	 * This function allows to enable or disable particular target.
@@ -1122,7 +1133,7 @@ struct scst_tgt_template {
 	 *
 	 * OPTIONAL
 	 */
-	uint16_t (*get_phys_transport_version)(struct scst_tgt *tgt);
+	u16 (*get_phys_transport_version)(struct scst_tgt *tgt);
 
 	/*
 	 * Should return SCSI transport version. Used in the corresponding
@@ -1130,7 +1141,7 @@ struct scst_tgt_template {
 	 *
 	 * OPTIONAL
 	 */
-	uint16_t (*get_scsi_transport_version)(struct scst_tgt *tgt);
+	u16 (*get_scsi_transport_version)(struct scst_tgt *tgt);
 
 	/*
 	 * Name of the template. Must be unique to identify
@@ -1651,6 +1662,14 @@ struct scst_dev_type {
 
 	/* To wait until devt_kobj released */
 	struct completion *devt_kobj_release_compl;
+
+	/*
+	 * Number of devices whose dev->handler points to this dev type.
+	 * Changed under scst_mutex by scst_assign_dev_handler(). Lets
+	 * scst_unregister_dev_driver() wait for devices that are being
+	 * unregistered and are no longer on scst_dev_list.
+	 */
+	atomic_t devt_dev_cnt;
 };
 
 /*
@@ -1709,6 +1728,15 @@ struct scst_tgt {
 	unsigned tgt_hw_dif_same_sg_layout_required:1;
 
 	/*
+	 * Set under scst_mutex when unregistration (or registration failure
+	 * cleanup) has started for this target. Makes queued sysfs works that
+	 * would call into the target driver (enable/disable, rel_tgt_id,
+	 * cpu_mask AENs) no-ops and excludes the target from
+	 * __scst_is_relative_target_port_id_unique() driver callbacks.
+	 */
+	unsigned int tgt_unregistering:1;
+
+	/*
 	 * Maximum SG table size. Needed here, since different cards on the
 	 * same target template can have different SG table limitations.
 	 */
@@ -1729,6 +1757,7 @@ struct scst_tgt {
 	int retry_cmds;
 	struct timer_list retry_timer;
 	struct list_head retry_cmd_list;
+	/* Protects the target retry queue and timer state above. */
 	spinlock_t tgt_lock;
 
 	/* Used to wait until session finished to unregister */
@@ -1740,12 +1769,19 @@ struct scst_tgt {
 	/* User comment to it to let easier distinguish targets */
 	char *tgt_comment;
 
-	uint16_t rel_tgt_id;
+	u16 rel_tgt_id;
 
 	/* How many DIF failures detected on this target on the corresponding stage */
 	atomic_t tgt_dif_app_failed_tgt, tgt_dif_ref_failed_tgt, tgt_dif_guard_failed_tgt;
 	atomic_t tgt_dif_app_failed_scst, tgt_dif_ref_failed_scst, tgt_dif_guard_failed_scst;
 	atomic_t tgt_dif_app_failed_dev, tgt_dif_ref_failed_dev, tgt_dif_guard_failed_dev;
+
+	/*
+	 * Number of currently executing sysfs works that may call into the
+	 * target driver for this target (enable_target(),
+	 * is_target_enabled()). Protected by scst_mutex.
+	 */
+	int tgt_active_sysfs_works_count;
 
 	/* sysfs release completion */
 	struct completion *tgt_kobj_release_cmpl;
@@ -1771,17 +1807,17 @@ struct scst_tgt {
  * Size: 96 bytes.
  */
 struct scst_lat_stat_entry {
-	uint32_t count;
-	uint32_t padding;
-	uint64_t min;
-	uint64_t max;
-	uint64_t sum;
-	uint64_t sumsq;
+	u32 count;
+	u32 padding;
+	u64 min;
+	u64 max;
+	u64 sum;
+	u64 sumsq;
 #ifdef SCST_MEASURE_CLOCK_CYCLES
-	uint64_t minc;
-	uint64_t maxc;
-	uint64_t sumc;
-	uint64_t sumsqc;
+	u64 minc;
+	u64 maxc;
+	u64 sumc;
+	u64 sumsqc;
 #endif
 };
 
@@ -1801,9 +1837,9 @@ struct scst_lat_stats {
 };
 
 struct scst_io_stat_entry {
-	uint64_t cmd_count;
-	uint64_t io_byte_count;
-	uint64_t unaligned_cmd_count;
+	u64 cmd_count;
+	u64 io_byte_count;
+	u64 unaligned_cmd_count;
 };
 
 /*
@@ -1833,7 +1869,7 @@ struct scst_session {
 	 * tgt_dev_list_mutex. Modifying is only allowed when holding
 	 * tgt_dev_list_mutex.
 	 */
-#define	SESS_TGT_DEV_LIST_HASH_SIZE (1 << 5)
+#define	SESS_TGT_DEV_LIST_HASH_SIZE BIT(5)
 #define	SESS_TGT_DEV_LIST_HASH_FN(val) ((val) & (SESS_TGT_DEV_LIST_HASH_SIZE - 1))
 	struct list_head sess_tgt_dev_list[SESS_TGT_DEV_LIST_HASH_SIZE];
 
@@ -1862,8 +1898,14 @@ struct scst_session {
 	/* Access control for this session and list entry there */
 	struct scst_acg *acg;
 
+	/*
+	 * Cached ACG black-hole mode for TM, which can run during reassignment.
+	 * Writers hold scst_mutex; the TM reader uses READ_ONCE().
+	 */
+	int black_hole_type;
+
 	/* Initiator port transport id */
-	uint8_t *transport_id;
+	u8 *transport_id;
 
 	/* List entry for the sessions list inside ACG */
 	struct list_head acg_sess_list_entry;
@@ -1966,6 +2008,7 @@ struct scst_pr_abort_all_pending_mgmt_cmds_counter {
  * Structure to control commands' queuing and threads pool processing the queue
  */
 struct scst_cmd_threads {
+	/* Protects the active command queue shared by the pool threads. */
 	spinlock_t cmd_list_lock;
 	struct list_head active_cmd_list; /* commands queue */
 	wait_queue_head_t cmd_list_waitQ;
@@ -1997,7 +2040,7 @@ struct scst_pr_dlm_data;
  */
 struct scst_lksb {
 	struct dlm_lksb  lksb;
-	struct completion compl;
+	struct completion completion;
 	struct scst_pr_dlm_data *pr_dlm;
 };
 
@@ -2065,7 +2108,7 @@ struct scst_cmd {
 
 	bool counted;
 
-	atomic_t cmd_ref;
+	struct kref cmd_ref;
 
 	/* Cmd state, one of SCST_CMD_STATE_* constants */
 	enum scst_cmd_state state;
@@ -2074,7 +2117,7 @@ struct scst_cmd {
 	ktime_t last_state_update;
 #ifdef SCST_MEASURE_CLOCK_CYCLES
 	/* Time of the last state update in 100 clock cycles.*/
-	uint64_t last_state_update_tsc;
+	u64 last_state_update_tsc;
 #endif
 
 	/*************************************************************
@@ -2280,12 +2323,12 @@ struct scst_cmd {
 
 	struct scst_order_data *cur_order_data; /* to save extra dereferences */
 
-	uint64_t lun;			/* LUN for this cmd */
+	u64 lun;			/* LUN for this cmd */
 
 	unsigned long start_time;
 
 	ktime_t init_wait_time;
-	uint64_t init_wait_tsc;
+	u64 init_wait_tsc;
 
 	/* List entry for tgt_dev's deferred (SN, ACA, etc.) lists */
 	struct list_head deferred_cmd_list_entry;
@@ -2300,18 +2343,18 @@ struct scst_cmd {
 	 * Used to found the cmd by scst_find_cmd_by_tag(). Set by the
 	 * target driver on the cmd's initialization time
 	 */
-	uint64_t tag;
+	u64 tag;
 
 	/* Cmd's serial number, used to execute cmd's in order of arrival */
 	unsigned int sn;
 
-	uint32_t tgt_sn; /* SN set by target driver (for TM purposes) */
+	u32 tgt_sn; /* SN set by target driver (for TM purposes) */
 
-	uint16_t tg_id; /* Only used during TYPE_DISK INQUIRY EVPD=0x83 */
+	u16 tg_id; /* Only used during TYPE_DISK INQUIRY EVPD=0x83 */
 
-	uint8_t *cdb; /* Pointer on CDB. Points on cdb_buf for small CDBs. */
+	u8 *cdb; /* Pointer on CDB. Points on cdb_buf for small CDBs. */
 	unsigned short cdb_len;
-	uint8_t cdb_buf[SCST_MAX_CDB_SIZE];
+	u8 cdb_buf[SCST_MAX_CDB_SIZE];
 
 	/* List entry for dev's dev_exec_cmd_list */
 	struct list_head dev_exec_cmd_list_entry;
@@ -2322,13 +2365,13 @@ struct scst_cmd {
 	 */
 	struct scst_cmd **scsi_atomic_blocked_cmds;
 
-	uint8_t lba_off;	/* LBA offset in cdb */
-	uint8_t lba_len;	/* LBA length in cdb */
-	uint8_t len_off;	/* length offset in cdb */
-	uint8_t len_len;	/* length of length in cdb */
+	u8 lba_off;	/* LBA offset in cdb */
+	u8 lba_len;	/* LBA length in cdb */
+	u8 len_off;	/* length offset in cdb */
+	u8 len_len;	/* length of length in cdb */
 	/* If not zero, logarithm base 2 of the maximum data buffer length. */
-	uint8_t log2_max_buf_len;
-	uint32_t op_flags;	/* various flags of this opcode */
+	u8 log2_max_buf_len;
+	u32 op_flags;	/* various flags of this opcode */
 	const char *op_name;	/* op code SCSI full name */
 
 	enum scst_cmd_queue_type queue_type;
@@ -2347,14 +2390,14 @@ struct scst_cmd {
 	int expected_transfer_len_full; /* both data and DIF tags, if any */
 	int expected_out_transfer_len; /* for bidi writes */
 
-	int64_t lba; /* LBA of this cmd */
+	s64 lba; /* LBA of this cmd */
 
 	/*
 	 * Cmd data length. Could be different from bufflen for commands like
 	 * VERIFY, which transfer different amount of data (if any), than
 	 * processed.
 	 */
-	int64_t data_len;
+	s64 data_len;
 
 	/* Completion routine */
 	void (*scst_cmd_done)(struct scst_cmd *cmd, int next_state,
@@ -2431,18 +2474,18 @@ struct scst_cmd {
 	 * The status fields in case of errors must be set using
 	 * scst_set_cmd_error_status()!
 	 */
-	uint8_t status;		/* status byte from target device */
-	uint8_t msg_status;	/* return status from host adapter itself */
-	uint8_t host_status;	/* set by low-level driver to indicate status */
-	uint8_t driver_status;	/* set by mid-level */
+	u8 status;		/* status byte from target device */
+	u8 msg_status;	/* return status from host adapter itself */
+	u8 host_status;	/* set by low-level driver to indicate status */
+	u8 driver_status;	/* set by mid-level */
 
 	/* DIF actions on this cmd */
 	enum scst_dif_actions cmd_dif_actions;
 #ifdef CONFIG_SCST_DIF_INJECT_CORRUPTED_TAGS
-	uint32_t cmd_corrupt_dif_tag;
+	u32 cmd_corrupt_dif_tag;
 #endif
 
-	uint8_t *sense;		/* pointer to sense buffer */
+	u8 *sense;		/* pointer to sense buffer */
 	unsigned short sense_valid_len; /* length of valid sense data */
 	unsigned short sense_buflen; /* length of the sense buffer, if any */
 
@@ -2521,10 +2564,10 @@ struct scst_cmd {
  */
 struct scst_rx_mgmt_params {
 	int fn;
-	uint64_t tag;
-	const uint8_t *lun;
+	u64 tag;
+	const u8 *lun;
 	int lun_len;
-	uint32_t cmd_sn;
+	u32 cmd_sn;
 	int atomic;
 	void *tgt_priv;
 	unsigned char tag_set;
@@ -2587,11 +2630,11 @@ struct scst_mgmt_cmd {
 	/* Number of completed commands, protected by scst_mcmd_lock */
 	int completed_cmd_count;
 
-	uint64_t lun;	/* LUN for this mgmt cmd */
+	u64 lun;	/* LUN for this mgmt cmd */
 	/* or (and for iSCSI) */
-	uint64_t tag;	/* for ABORT TASK, tag of the cmd to abort */
+	u64 tag;	/* for ABORT TASK, tag of the cmd to abort */
 
-	uint32_t cmd_sn; /* affected command's highest SN */
+	u32 cmd_sn; /* affected command's highest SN */
 
 	/* corresponding cmd (to be aborted, found by tag) */
 	struct scst_cmd *cmd_to_abort;
@@ -2613,8 +2656,8 @@ struct scst_mgmt_cmd {
  * Persistent reservations registrant
  */
 struct scst_dev_registrant {
-	uint8_t *transport_id;
-	uint16_t rel_tgt_id;
+	u8 *transport_id;
+	u16 rel_tgt_id;
 	__be64 key;
 
 	/* tgt_dev (I_T nexus) for this registrant, if any */
@@ -2631,7 +2674,7 @@ struct scst_dev_registrant {
 	int dlm_idx;
 	struct scst_lksb lksb;
 	char lvb[PR_DLM_LVB_LEN];
-	uint32_t registered_by_nodeid;
+	u32 registered_by_nodeid;
 
 	/* List of UNIT ATTENTIONs to be sent by this node to this registrant on a remote node */
 	struct list_head pending_rem_ua_list;
@@ -2650,7 +2693,7 @@ struct scst_dev_registrant {
 	 * It will be incremented by the sender of each UA, and cleared by the recipiant node when
 	 * it reads all the UNIT ATTENTIONs directed to it.
 	 */
-	uint16_t next_rem_ua_idx;
+	u16 next_rem_ua_idx;
 };
 
 /**
@@ -2703,7 +2746,7 @@ struct scst_cl_ops {
  * Extended, e.g. via sysfs, blockers
  */
 typedef void (*ext_blocker_done_fn_t) (struct scst_device *dev,
-	uint8_t *data, int len);
+	u8 *data, int len);
 
 struct scst_ext_blocker {
 	struct list_head ext_blockers_list_entry;
@@ -2711,7 +2754,7 @@ struct scst_ext_blocker {
 
 	ext_blocker_done_fn_t ext_blocker_done_fn;
 	int ext_blocker_data_len;
-	uint8_t ext_blocker_data[];
+	u8 ext_blocker_data[];
 };
 
 /*
@@ -2973,10 +3016,10 @@ struct scst_device {
 	unsigned int cluster_mode:1;
 
 	/* Persistent reservation type */
-	uint8_t pr_type;
+	u8 pr_type;
 
 	/* Persistent reservation scope */
-	uint8_t pr_scope;
+	u8 pr_scope;
 
 	/* Data structures for managing PR data via the DLM */
 	struct scst_pr_dlm_data *pr_dlm;
@@ -2985,7 +3028,7 @@ struct scst_device {
 	struct mutex dev_pr_mutex;
 
 	/* Persistent reservation generation value */
-	uint32_t pr_generation;
+	u32 pr_generation;
 
 	/* Reference to registrant - persistent reservation holder */
 	struct scst_dev_registrant *pr_holder;
@@ -3029,7 +3072,7 @@ struct scst_device {
 	struct work_struct ext_blockers_work;
 
 	/* MAXIMUM WRITE SAME LENGTH in bytes */
-	uint64_t max_write_same_len;
+	u64 max_write_same_len;
 
 	/* A list entry used during TM */
 	struct list_head tm_dev_list_entry;
@@ -3087,7 +3130,7 @@ struct scst_tgt_dev {
 
 	struct scst_tgt_template *tgtt; /* to avoid use-after-free issues */
 	struct scst_device *dev; /* to save extra dereferences */
-	uint64_t lun;		 /* to save extra dereferences */
+	u64 lun;		 /* to save extra dereferences */
 
 	/*
 	 * Extra flags in GFP mask for data buffers allocations of this
@@ -3205,7 +3248,7 @@ struct scst_tgt_dev {
 	 * subsequent REQUEST SENSE. Both protected by tgt_dev_lock.
 	 */
 	unsigned short tgt_dev_valid_sense_len;
-	uint8_t tgt_dev_sense[SCST_SENSE_BUFFERSIZE];
+	u8 tgt_dev_sense[SCST_SENSE_BUFFERSIZE];
 
 	/*
 	 * LUN thread index assigned by scst_add_threads(). Exported via
@@ -3229,7 +3272,7 @@ struct scst_tgt_dev {
 struct scst_acg_dev {
 	struct scst_device *dev; /* corresponding device */
 
-	uint64_t lun; /* device's LUN in this acg */
+	u64 lun; /* device's LUN in this acg */
 
 	/* If set, the corresponding LU is read only */
 	unsigned int acg_dev_rd_only:1;
@@ -3313,7 +3356,7 @@ struct scst_acg {
  * leaks, so don't abuse this option!
  */
 #define SCST_ACG_BLACK_HOLE_DATA_MCMD	4
-	volatile int acg_black_hole_type;
+	int acg_black_hole_type;
 
 	/* sysfs release completion */
 	struct completion *acg_kobj_release_cmpl;
@@ -3369,8 +3412,8 @@ struct scst_dev_group {
 	struct kobject		kobj;
 	struct kobject		*dev_kobj;
 	struct kobject		*tg_kobj;
-	uint8_t			*stpg_transport_id;
-	uint16_t		stpg_rel_tgt_id;
+	u8			*stpg_transport_id;
+	u16		stpg_rel_tgt_id;
 };
 
 /**
@@ -3398,7 +3441,7 @@ struct scst_dg_dev {
 struct scst_target_group {
 	struct scst_dev_group	*dg;
 	char			*name;
-	uint16_t		group_id;
+	u16		group_id;
 	enum scst_tg_state	state;
 	bool			preferred;
 	struct list_head	entry;
@@ -3420,7 +3463,7 @@ struct scst_tg_tgt {
 	struct kobject          kobj;
 	struct scst_tgt		*tgt;
 	char			*name;
-	uint16_t		rel_tgt_id;
+	u16		rel_tgt_id;
 };
 
 /*
@@ -3436,7 +3479,7 @@ struct scst_tgt_dev_UA {
 	/* Unit Attention valid sense len */
 	unsigned short UA_valid_sense_len;
 	/* Unit Attention sense buf */
-	uint8_t UA_sense_buffer[SCST_SENSE_BUFFERSIZE];
+	u8 UA_sense_buffer[SCST_SENSE_BUFFERSIZE];
 };
 
 /* Used to deliver AENs */
@@ -3450,7 +3493,7 @@ struct scst_aen {
 		/* SCSI AEN data */
 		struct {
 			int aen_sense_len;
-			uint8_t aen_sense[SCST_STANDARD_SENSE_LEN];
+			u8 aen_sense[SCST_STANDARD_SENSE_LEN];
 		};
 	};
 
@@ -3461,15 +3504,15 @@ struct scst_aen {
 #define SCST_OD_DEFAULT_CONTROL_BYTE	4 /* NACA */
 
 struct scst_opcode_descriptor {
-	uint16_t od_serv_action;
-	uint8_t od_opcode;
-	uint8_t od_serv_action_valid:1;
-	uint8_t od_support:3; /* SUPPORT bits */
-	uint16_t od_cdb_size;
-	uint8_t od_comm_specific_timeout;
-	uint32_t od_nominal_timeout;
-	uint32_t od_recommended_timeout;
-	uint8_t od_cdb_usage_bits[];
+	u16 od_serv_action;
+	u8 od_opcode;
+	u8 od_serv_action_valid:1;
+	u8 od_support:3; /* SUPPORT bits */
+	u16 od_cdb_size;
+	u8 od_comm_specific_timeout;
+	u32 od_nominal_timeout;
+	u32 od_recommended_timeout;
+	u8 od_cdb_usage_bits[];
 } __packed;
 
 extern const struct scst_opcode_descriptor scst_op_descr_log_select;
@@ -3496,6 +3539,11 @@ extern const struct scst_opcode_descriptor scst_op_descr_request_sense;
 extern const struct scst_opcode_descriptor scst_op_descr_report_supp_tm_fns;
 extern const struct scst_opcode_descriptor scst_op_descr_report_supp_opcodes;
 
+/*
+ * This macro supplies separate opcode-descriptor array elements, not a comma
+ * expression.
+ */
+/* checkpatch-suppress-macro COMPLEX_MACRO ; See the contract above. */
 #define SCST_OPCODE_DESCRIPTORS			\
 	&scst_op_descr_inquiry,			\
 	&scst_op_descr_tur,			\
@@ -3532,6 +3580,10 @@ static inline int scst_register_target_template(struct scst_tgt_template *vtt)
  * Note: *vtt must be static!
  */
 int __scst_register_target_template_non_gpl(struct scst_tgt_template *vtt, const char *version);
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_register_target_template_non_gpl */
 static inline int scst_register_target_template_non_gpl(struct scst_tgt_template *vtt)
 {
 	return __scst_register_target_template_non_gpl(vtt, SCST_INTERFACE_VERSION);
@@ -3579,10 +3631,10 @@ void scst_unregister_virtual_dev_driver(struct scst_dev_type *dev_type);
 
 bool scst_initiator_has_luns(struct scst_tgt *tgt, const char *initiator_name);
 
-struct scst_cmd *scst_rx_cmd(struct scst_session *sess, const uint8_t *lun, int lun_len,
-			     const uint8_t *cdb, unsigned int cdb_len, bool atomic);
-int scst_rx_cmd_prealloced(struct scst_cmd *cmd, struct scst_session *sess, const uint8_t *lun,
-			   int lun_len, const uint8_t *cdb, unsigned int cdb_len, bool atomic);
+struct scst_cmd *scst_rx_cmd(struct scst_session *sess, const u8 *lun, int lun_len,
+			     const u8 *cdb, unsigned int cdb_len, bool atomic);
+int scst_rx_cmd_prealloced(struct scst_cmd *cmd, struct scst_session *sess, const u8 *lun,
+			   int lun_len, const u8 *cdb, unsigned int cdb_len, bool atomic);
 void scst_cmd_init_done(struct scst_cmd *cmd, enum scst_exec_context pref_context);
 
 /*
@@ -3618,7 +3670,7 @@ static inline void scst_rx_mgmt_params_init(struct scst_rx_mgmt_params *params)
  *
  * Obsolete in favor of scst_rx_mgmt_fn()
  */
-static inline int scst_rx_mgmt_fn_tag(struct scst_session *sess, int fn, uint64_t tag, int atomic,
+static inline int scst_rx_mgmt_fn_tag(struct scst_session *sess, int fn, u64 tag, int atomic,
 				      void *tgt_priv)
 {
 	struct scst_rx_mgmt_params params;
@@ -3666,7 +3718,7 @@ int scst_get_cdb_info(struct scst_cmd *cmd);
 int scst_set_cmd_error_status(struct scst_cmd *cmd, int status);
 int scst_set_cmd_error(struct scst_cmd *cmd, int key, int asc, int ascq);
 int scst_set_cmd_error_and_inf(struct scst_cmd *cmd, int key, int asc, int ascq,
-			       uint64_t information);
+			       u64 information);
 void scst_set_busy(struct scst_cmd *cmd);
 
 void scst_check_convert_sense(struct scst_cmd *cmd);
@@ -3675,7 +3727,7 @@ void scst_set_initial_UA(struct scst_session *sess, int key, int asc, int ascq);
 
 void scst_capacity_data_changed(struct scst_device *dev);
 
-struct scst_cmd *scst_find_cmd_by_tag(struct scst_session *sess, uint64_t tag);
+struct scst_cmd *scst_find_cmd_by_tag(struct scst_session *sess, u64 tag);
 struct scst_cmd *scst_find_cmd(struct scst_session *sess, void *data,
 			       int (*cmp_fn)(struct scst_cmd *cmd,
 					     void *data));
@@ -3697,6 +3749,10 @@ void scst_unregister_virtual_device(int id, void (*on_free)(struct scst_device *
 /*
  * Get/Set functions for tgt's sg_tablesize
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_tgt_get_sg_tablesize */
 static inline int scst_tgt_get_sg_tablesize(const struct scst_tgt *tgt)
 {
 	return tgt->sg_tablesize;
@@ -3723,11 +3779,19 @@ static inline void scst_tgt_set_tgt_priv(struct scst_tgt *tgt, void *val)
 /*
  * Get/Set functions for tgt's tgt_dif_supported
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_tgt_get_dif_supported */
 static inline bool scst_tgt_get_dif_supported(const struct scst_tgt *tgt)
 {
 	return tgt->tgt_dif_supported;
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_tgt_set_dif_supported */
 static inline void scst_tgt_set_dif_supported(struct scst_tgt *tgt, bool val)
 {
 	tgt->tgt_dif_supported = !!val;
@@ -3736,11 +3800,19 @@ static inline void scst_tgt_set_dif_supported(struct scst_tgt *tgt, bool val)
 /*
  * Get/Set functions for tgt's tgt_hw_dif_type1_supported
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_tgt_get_hw_dif_type1_supported */
 static inline bool scst_tgt_get_hw_dif_type1_supported(const struct scst_tgt *tgt)
 {
 	return tgt->tgt_hw_dif_type1_supported;
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_tgt_set_hw_dif_type1_supported */
 static inline void scst_tgt_set_hw_dif_type1_supported(struct scst_tgt *tgt, bool val)
 {
 	tgt->tgt_hw_dif_type1_supported = !!val;
@@ -3749,11 +3821,19 @@ static inline void scst_tgt_set_hw_dif_type1_supported(struct scst_tgt *tgt, boo
 /*
  * Get/Set functions for tgt's tgt_hw_dif_type2_supported
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_tgt_get_hw_dif_type2_supported */
 static inline bool scst_tgt_get_hw_dif_type2_supported(const struct scst_tgt *tgt)
 {
 	return tgt->tgt_hw_dif_type2_supported;
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_tgt_set_hw_dif_type2_supported */
 static inline void scst_tgt_set_hw_dif_type2_supported(struct scst_tgt *tgt, bool val)
 {
 	tgt->tgt_hw_dif_type2_supported = !!val;
@@ -3762,11 +3842,19 @@ static inline void scst_tgt_set_hw_dif_type2_supported(struct scst_tgt *tgt, boo
 /*
  * Get/Set functions for tgt's tgt_hw_dif_type3_supported
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_tgt_get_hw_dif_type3_supported */
 static inline bool scst_tgt_get_hw_dif_type3_supported(const struct scst_tgt *tgt)
 {
 	return tgt->tgt_hw_dif_type3_supported;
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_tgt_set_hw_dif_type3_supported */
 static inline void scst_tgt_set_hw_dif_type3_supported(struct scst_tgt *tgt, bool val)
 {
 	tgt->tgt_hw_dif_type3_supported = !!val;
@@ -3775,11 +3863,19 @@ static inline void scst_tgt_set_hw_dif_type3_supported(struct scst_tgt *tgt, boo
 /*
  * Get/Set functions for tgt's tgt_hw_dif_ip_supported
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_tgt_get_hw_dif_ip_supported */
 static inline bool scst_tgt_get_hw_dif_ip_supported(const struct scst_tgt *tgt)
 {
 	return tgt->tgt_hw_dif_ip_supported;
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_tgt_set_hw_dif_ip_supported */
 static inline void scst_tgt_set_hw_dif_ip_supported(struct scst_tgt *tgt, bool val)
 {
 	tgt->tgt_hw_dif_ip_supported = !!val;
@@ -3788,11 +3884,19 @@ static inline void scst_tgt_set_hw_dif_ip_supported(struct scst_tgt *tgt, bool v
 /*
  * Get/Set functions for tgt's tgt_hw_dif_same_sg_layout_required
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_tgt_get_hw_dif_same_sg_layout_required */
 static inline bool scst_tgt_get_hw_dif_same_sg_layout_required(const struct scst_tgt *tgt)
 {
 	return tgt->tgt_hw_dif_same_sg_layout_required;
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_tgt_set_hw_dif_same_sg_layout_required */
 static inline void scst_tgt_set_hw_dif_same_sg_layout_required(struct scst_tgt *tgt, bool val)
 {
 	tgt->tgt_hw_dif_same_sg_layout_required = !!val;
@@ -3801,11 +3905,19 @@ static inline void scst_tgt_set_hw_dif_same_sg_layout_required(struct scst_tgt *
 /*
  * Get/Set functions for tgt's tgt_supported_dif_block_sizes
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_tgt_get_supported_dif_block_sizes */
 static inline const int *scst_tgt_get_supported_dif_block_sizes(const struct scst_tgt *tgt)
 {
 	return tgt->tgt_supported_dif_block_sizes;
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_tgt_set_supported_dif_block_sizes */
 static inline void scst_tgt_set_supported_dif_block_sizes(struct scst_tgt *tgt,
 							  const int *const val)
 {
@@ -3827,11 +3939,11 @@ static inline void scst_sess_set_tgt_priv(struct scst_session *sess, void *val)
 	sess->sess_tgt_priv = val;
 }
 
-uint16_t scst_lookup_tg_id(struct scst_device *dev, struct scst_tgt *tgt);
-enum scst_tg_state scst_get_alua_state(struct scst_device *dev, struct scst_tgt *tgt);
-bool scst_alua_configured(struct scst_device *dev);
-int scst_tg_get_group_info(void **buf, uint32_t *response_length,
-			   struct scst_device *dev, uint8_t data_format);
+u16 scst_lookup_tg_id(const struct scst_device *dev, const struct scst_tgt *tgt);
+enum scst_tg_state scst_get_alua_state(const struct scst_device *dev, const struct scst_tgt *tgt);
+bool scst_alua_configured(const struct scst_device *dev);
+int scst_tg_get_group_info(void **buf, u32 *length,
+			   const struct scst_device *dev, u8 data_format);
 int scst_tg_set_group_info(struct scst_cmd *cmd);
 const char *scst_alua_state_name(enum scst_tg_state s);
 void scst_stpg_del_unblock_next(struct scst_cmd *cmd);
@@ -3844,6 +3956,10 @@ static inline __be16 scst_dev_get_dif_static_app_tag(const struct scst_device *d
 	return dev->dev_dif_static_app_tag;
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_dev_get_dif_static_app_ref_tag */
 static inline __be32 scst_dev_get_dif_static_app_ref_tag(const struct scst_device *dev)
 {
 	return dev->dev_dif_static_app_ref_tag;
@@ -3851,7 +3967,7 @@ static inline __be32 scst_dev_get_dif_static_app_ref_tag(const struct scst_devic
 
 static inline __be64 scst_dev_get_dif_static_app_tag_combined(struct scst_device *dev)
 {
-	uint64_t a = (((uint64_t)be32_to_cpu(dev->dev_dif_static_app_ref_tag)) << 16) |
+	u64 a = (((u64)be32_to_cpu(dev->dev_dif_static_app_ref_tag)) << 16) |
 			be16_to_cpu(dev->dev_dif_static_app_tag);
 	return cpu_to_be64(a);
 }
@@ -3861,6 +3977,10 @@ void scst_dev_set_dif_static_app_tag_combined(struct scst_device *dev, __be64 ap
 /*
  * Get/set functions for dev's DIF APP TAG checking
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_dev_get_dif_app_tag_check */
 static inline bool scst_dev_get_dif_app_tag_check(const struct scst_device *dev)
 {
 	return dev->dif_app_chk == SCST_DIF_CHECK_APP_TAG;
@@ -3907,18 +4027,30 @@ static inline void scst_dif_acc_guard_check_failed_scst(struct scst_cmd *cmd)
 	atomic_inc(&cmd->tgt_dev->tgt_dev_dif_guard_failed_scst);
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_dif_acc_app_check_failed_dev */
 static inline void scst_dif_acc_app_check_failed_dev(struct scst_cmd *cmd)
 {
 	atomic_inc(&cmd->tgt->tgt_dif_app_failed_dev);
 	atomic_inc(&cmd->tgt_dev->tgt_dev_dif_app_failed_dev);
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_dif_acc_ref_check_failed_dev */
 static inline void scst_dif_acc_ref_check_failed_dev(struct scst_cmd *cmd)
 {
 	atomic_inc(&cmd->tgt->tgt_dif_ref_failed_dev);
 	atomic_inc(&cmd->tgt_dev->tgt_dev_dif_ref_failed_dev);
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_dif_acc_guard_check_failed_ */
 static inline void scst_dif_acc_guard_check_failed_(struct scst_cmd *cmd)
 {
 	atomic_inc(&cmd->tgt->tgt_dif_guard_failed_dev);
@@ -3949,6 +4081,8 @@ static inline int scst_dif_process_write(struct scst_cmd *cmd)
  * This function must be used outside of spinlocks and preempt/BH/IRQ
  * disabled sections, because of the EXTRACHECK in it.
  */
+/* CONFIG_SCST_EXTRACHECKS may set cmd->atomic after detecting atomic context. */
+/* cppcheck-suppress constParameterPointer symbolName=cmd */
 static inline bool scst_cmd_atomic(struct scst_cmd *cmd)
 {
 	int res = cmd->atomic;
@@ -3958,6 +4092,12 @@ static inline bool scst_cmd_atomic(struct scst_cmd *cmd)
 	 * can safely ignore this warning since in_atomic() is used here
 	 * only for debugging purposes.
 	 */
+	/*
+	 * This CONFIG_SCST_EXTRACHECKS consistency check can only upgrade the
+	 * explicit command-context flag to atomic handling. It never treats a
+	 * false in_atomic result as proof that sleeping is safe.
+	 */
+	/* checkpatch-suppress IN_ATOMIC ; See the contract above. */
 	if (unlikely((in_atomic() || in_interrupt() || irqs_disabled()) &&
 		     !res)) {
 		pr_err("ERROR: atomic context and non-atomic cmd!\n");
@@ -3994,9 +4134,15 @@ static inline enum scst_exec_context __scst_estimate_context(bool atomic)
  * (in_atomic() isn't reliable), so let's be safe and disable this section
  * for now to unconditionally return thread context.
  */
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0
 	else if (irqs_disabled())
 		return SCST_CONTEXT_THREAD;
+	/*
+	 * This optional consistency check only upgrades the explicit command-context flag; false
+	 * does not prove sleeping is safe.
+	 */
+	/* checkpatch-suppress IN_ATOMIC ; See the contract above. */
 	else if (in_atomic())
 		return SCST_CONTEXT_DIRECT_ATOMIC;
 	else
@@ -4012,25 +4158,33 @@ static inline enum scst_exec_context scst_estimate_context(void)
 	return __scst_estimate_context(false);
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_estimate_context_atomic */
 static inline enum scst_exec_context scst_estimate_context_atomic(void)
 {
 	return __scst_estimate_context(true);
 }
 
 /* Returns cmd's CDB */
-static inline const uint8_t *scst_cmd_get_cdb(const struct scst_cmd *cmd)
+static inline const u8 *scst_cmd_get_cdb(const struct scst_cmd *cmd)
 {
 	return cmd->cdb;
 }
 
 /* Returns cmd's CDB length */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_cdb_len */
 static inline unsigned int scst_cmd_get_cdb_len(const struct scst_cmd *cmd)
 {
 	return cmd->cdb_len;
 }
 
 void scst_cmd_set_ext_cdb(struct scst_cmd *cmd,
-	uint8_t *ext_cdb, unsigned int ext_cdb_len, gfp_t gfp_mask);
+			  const u8 *ext_cdb, unsigned int ext_cdb_len, gfp_t gfp_mask);
 
 /* Returns cmd's session */
 static inline struct scst_session *scst_cmd_get_session(const struct scst_cmd *cmd)
@@ -4084,6 +4238,10 @@ static inline int scst_cmd_get_sg_cnt(const struct scst_cmd *cmd)
  * Usage of this function is not recommended, use scst_get_dif_buf()
  * function instead.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_dif_sg */
 static inline struct scatterlist *scst_cmd_get_dif_sg(const struct scst_cmd *cmd)
 {
 	return cmd->dif_sg;
@@ -4095,13 +4253,17 @@ static inline struct scatterlist *scst_cmd_get_dif_sg(const struct scst_cmd *cmd
  * Usage of this function is not recommended, use scst_get_dif_buf()
  * function instead.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_dif_sg_cnt */
 static inline int scst_cmd_get_dif_sg_cnt(const struct scst_cmd *cmd)
 {
 	return cmd->dif_sg_cnt;
 }
 
 /* Returns cmd's LBA */
-static inline int64_t scst_cmd_get_lba(const struct scst_cmd *cmd)
+static inline s64 scst_cmd_get_lba(const struct scst_cmd *cmd)
 {
 	return cmd->lba;
 }
@@ -4122,7 +4284,7 @@ static inline int scst_cmd_get_bufflen(const struct scst_cmd *cmd)
  * Returns cmd's data_len. See the corresponding field's description in
  * struct scst_cmd above.
  */
-static inline int64_t scst_cmd_get_data_len(const struct scst_cmd *cmd)
+static inline s64 scst_cmd_get_data_len(const struct scst_cmd *cmd)
 {
 	return cmd->data_len;
 }
@@ -4130,8 +4292,10 @@ static inline int64_t scst_cmd_get_data_len(const struct scst_cmd *cmd)
 /* Returns true, if cmd needs DIF buffer */
 static inline bool scst_cmd_needs_dif_buf(const struct scst_cmd *cmd)
 {
-	return (scst_get_dif_action(scst_get_scst_dif_actions(cmd->cmd_dif_actions)) != SCST_DIF_ACTION_NONE) ||
-	       (scst_get_dif_action(scst_get_dev_dif_actions(cmd->cmd_dif_actions)) != SCST_DIF_ACTION_NONE);
+	return (scst_get_dif_action(scst_get_scst_dif_actions(cmd->cmd_dif_actions)) !=
+		SCST_DIF_ACTION_NONE) ||
+	       (scst_get_dif_action(scst_get_dev_dif_actions(cmd->cmd_dif_actions)) !=
+		SCST_DIF_ACTION_NONE);
 }
 
 /* Returns length of DIF buffer of this cmd */
@@ -4154,6 +4318,10 @@ static inline int scst_cmd_get_bufflen_dif(struct scst_cmd *cmd)
  * Usage of this function is not recommended, use scst_get_out_buf_*()
  * family of functions instead.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_out_sg */
 static inline struct scatterlist *scst_cmd_get_out_sg(const struct scst_cmd *cmd)
 {
 	return cmd->out_sg;
@@ -4165,6 +4333,10 @@ static inline struct scatterlist *scst_cmd_get_out_sg(const struct scst_cmd *cmd
  * Usage of this function is not recommended, use scst_get_out_buf_*()
  * family of functions instead.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_out_sg_cnt */
 static inline int scst_cmd_get_out_sg_cnt(const struct scst_cmd *cmd)
 {
 	return cmd->out_sg_cnt;
@@ -4204,6 +4376,10 @@ static inline struct scatterlist *scst_cmd_get_tgt_sg(const struct scst_cmd *cmd
  * Returns cmd's target's sg_cnt. Since it's for target
  * drivers, the "_i_" part is omitted.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_tgt_sg_cnt */
 static inline int scst_cmd_get_tgt_sg_cnt(const struct scst_cmd *cmd)
 {
 	return cmd->tgt_i_sg_cnt;
@@ -4224,6 +4400,10 @@ static inline void scst_cmd_set_tgt_sg(struct scst_cmd *cmd, struct scatterlist 
  * Returns pointer to cmd's target's DIF tags SG data buffer. Since it's
  * for target drivers, the "_i_" part is omitted.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_tgt_dif_sg */
 static inline struct scatterlist *scst_cmd_get_tgt_dif_sg(const struct scst_cmd *cmd)
 {
 	return cmd->tgt_i_dif_sg;
@@ -4233,6 +4413,10 @@ static inline struct scatterlist *scst_cmd_get_tgt_dif_sg(const struct scst_cmd 
  * Returns cmd's target's DIF tags SG data buffer elements count. Since it's
  * for target drivers, the "_i_" part is omitted.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_tgt_dif_sg_cnt */
 static inline int scst_cmd_get_tgt_dif_sg_cnt(const struct scst_cmd *cmd)
 {
 	return cmd->tgt_i_dif_sg_cnt;
@@ -4242,6 +4426,10 @@ static inline int scst_cmd_get_tgt_dif_sg_cnt(const struct scst_cmd *cmd)
  * Sets cmd's target's DIF tags SG data buffer. Since it's for target
  * drivers, the "_i_" part is omitted.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_set_tgt_dif_sg */
 static inline void scst_cmd_set_tgt_dif_sg(struct scst_cmd *cmd, struct scatterlist *dif_sg,
 					   int cnt)
 {
@@ -4250,18 +4438,30 @@ static inline void scst_cmd_set_tgt_dif_sg(struct scst_cmd *cmd, struct scatterl
 }
 
 /* Returns pointer to cmd's target's OUT SG data buffer */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_out_tgt_sg */
 static inline struct scatterlist *scst_cmd_get_out_tgt_sg(const struct scst_cmd *cmd)
 {
 	return cmd->tgt_out_sg;
 }
 
 /* Returns cmd's target's OUT sg_cnt */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_tgt_out_sg_cnt */
 static inline int scst_cmd_get_tgt_out_sg_cnt(const struct scst_cmd *cmd)
 {
 	return cmd->tgt_out_sg_cnt;
 }
 
 /* Sets cmd's target's OUT SG data buffer */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_set_tgt_out_sg */
 static inline void scst_cmd_set_tgt_out_sg(struct scst_cmd *cmd, struct scatterlist *sg,
 					   int sg_cnt)
 {
@@ -4302,31 +4502,43 @@ static inline bool scst_get_resid(struct scst_cmd *cmd, int *resid, int *bidi_ou
 }
 
 /* Returns cmd's status byte from host device */
-static inline uint8_t scst_cmd_get_status(const struct scst_cmd *cmd)
+static inline u8 scst_cmd_get_status(const struct scst_cmd *cmd)
 {
 	return cmd->status;
 }
 
 /* Returns cmd's status from host adapter itself */
-static inline uint8_t scst_cmd_get_msg_status(const struct scst_cmd *cmd)
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_msg_status */
+static inline u8 scst_cmd_get_msg_status(const struct scst_cmd *cmd)
 {
 	return cmd->msg_status;
 }
 
 /* Returns cmd's status set by low-level driver to indicate its status */
-static inline uint8_t scst_cmd_get_host_status(const struct scst_cmd *cmd)
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_host_status */
+static inline u8 scst_cmd_get_host_status(const struct scst_cmd *cmd)
 {
 	return cmd->host_status;
 }
 
 /* Returns cmd's status set by SCSI mid-level */
-static inline uint8_t scst_cmd_get_driver_status(const struct scst_cmd *cmd)
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_driver_status */
+static inline u8 scst_cmd_get_driver_status(const struct scst_cmd *cmd)
 {
 	return cmd->driver_status;
 }
 
 /* Returns pointer to cmd's sense buffer */
-static inline uint8_t *scst_cmd_get_sense_buffer(const struct scst_cmd *cmd)
+static inline u8 *scst_cmd_get_sense_buffer(const struct scst_cmd *cmd)
 {
 	return cmd->sense;
 }
@@ -4354,12 +4566,12 @@ static inline void scst_cmd_set_queue_type(struct scst_cmd *cmd,
 /*
  * Get/Set functions for cmd's target SN
  */
-static inline uint64_t scst_cmd_get_tag(const struct scst_cmd *cmd)
+static inline u64 scst_cmd_get_tag(const struct scst_cmd *cmd)
 {
 	return cmd->tag;
 }
 
-static inline void scst_cmd_set_tag(struct scst_cmd *cmd, uint64_t tag)
+static inline void scst_cmd_set_tag(struct scst_cmd *cmd, u64 tag)
 {
 	cmd->tag = tag;
 }
@@ -4383,6 +4595,10 @@ static inline void scst_cmd_set_tgt_priv(struct scst_cmd *cmd, void *val)
 /*
  * Get/Set functions for tgt_need_alloc_data_buf flag
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_tgt_need_alloc_data_buf */
 static inline int scst_cmd_get_tgt_need_alloc_data_buf(const struct scst_cmd *cmd)
 {
 	return cmd->tgt_need_alloc_data_buf;
@@ -4402,6 +4618,10 @@ static inline int scst_cmd_get_tgt_data_buff_alloced(const struct scst_cmd *cmd)
 	return cmd->tgt_i_data_buf_alloced;
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_set_tgt_data_buff_alloced */
 static inline void scst_cmd_set_tgt_data_buff_alloced(struct scst_cmd *cmd)
 {
 	cmd->tgt_i_data_buf_alloced = 1;
@@ -4423,6 +4643,10 @@ static inline void scst_cmd_set_dh_data_buff_alloced(struct scst_cmd *cmd)
 /*
  * Get/Set functions for no_sgv flag
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_no_sgv */
 static inline int scst_cmd_get_no_sgv(const struct scst_cmd *cmd)
 {
 	return cmd->no_sgv;
@@ -4436,13 +4660,17 @@ static inline void scst_cmd_set_no_sgv(struct scst_cmd *cmd)
 /*
  * Get/Set functions for tgt_sn
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_tgt_sn */
 static inline int scst_cmd_get_tgt_sn(const struct scst_cmd *cmd)
 {
 	BUG_ON(!cmd->tgt_sn_set);
 	return cmd->tgt_sn;
 }
 
-static inline void scst_cmd_set_tgt_sn(struct scst_cmd *cmd, uint32_t tgt_sn)
+static inline void scst_cmd_set_tgt_sn(struct scst_cmd *cmd, u32 tgt_sn)
 {
 	cmd->tgt_sn_set = 1;
 	cmd->tgt_sn = tgt_sn;
@@ -4487,13 +4715,13 @@ static inline bool scst_cmd_aborted_on_xmit(struct scst_cmd *cmd)
 }
 
 /* Returns sense data format for cmd's dev */
-static inline bool scst_get_cmd_dev_d_sense(struct scst_cmd *cmd)
+static inline bool scst_get_cmd_dev_d_sense(const struct scst_cmd *cmd)
 {
 	return cmd->dev ? cmd->dev->d_sense : 0;
 }
 
 /* Returns if command is INQUIRY EVPD=0x83 (device identification) */
-static inline bool scst_cmd_inquired_dev_ident(struct scst_cmd *cmd)
+static inline bool scst_cmd_inquired_dev_ident(const struct scst_cmd *cmd)
 {
 	return (cmd->cdb[0] == INQUIRY) && ((cmd->cdb[1] & 0x01/*EVPD*/) == 0x01) &&
 		(cmd->cdb[2] == 0x83/*device identification*/);
@@ -4508,6 +4736,10 @@ static inline int scst_cmd_is_expected_set(const struct scst_cmd *cmd)
 	return cmd->expected_values_set;
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_expected_data_direction */
 static inline scst_data_direction scst_cmd_get_expected_data_direction(const struct scst_cmd *cmd)
 {
 	return cmd->expected_data_direction;
@@ -4517,6 +4749,10 @@ static inline scst_data_direction scst_cmd_get_expected_data_direction(const str
  * Returns full expected transfer length, i.e. including both data and
  * DIF tags, if any.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_expected_transfer_len_full */
 static inline int scst_cmd_get_expected_transfer_len_full(const struct scst_cmd *cmd)
 {
 	return cmd->expected_transfer_len_full;
@@ -4525,6 +4761,10 @@ static inline int scst_cmd_get_expected_transfer_len_full(const struct scst_cmd 
 int scst_cmd_get_expected_transfer_len_data(struct scst_cmd *cmd);
 int scst_cmd_get_expected_transfer_len_dif(struct scst_cmd *cmd);
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_expected_out_transfer_len */
 static inline int scst_cmd_get_expected_out_transfer_len(const struct scst_cmd *cmd)
 {
 	return cmd->expected_out_transfer_len;
@@ -4549,11 +4789,19 @@ static inline void scst_cmd_set_expected_out_transfer_len(struct scst_cmd *cmd,
 /*
  * Get/clear functions for cmd's may_need_dma_sync
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_get_may_need_dma_sync */
 static inline int scst_get_may_need_dma_sync(const struct scst_cmd *cmd)
 {
 	return cmd->may_need_dma_sync;
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_clear_may_need_dma_sync */
 static inline void scst_clear_may_need_dma_sync(struct scst_cmd *cmd)
 {
 	cmd->may_need_dma_sync = 0;
@@ -4564,6 +4812,10 @@ static inline void scst_clear_may_need_dma_sync(struct scst_cmd *cmd)
  * SCST_CMD_DELIVERY_* constants. It specifies the status of the
  * command's delivery to initiator.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_get_delivery_status */
 static inline int scst_get_delivery_status(const struct scst_cmd *cmd)
 {
 	return cmd->delivery_status;
@@ -4589,6 +4841,10 @@ static inline enum scst_dif_actions scst_get_read_dif_tgt_actions(const struct s
  * with this command on WRITE direction transfers (rdy_to_xfer()). Might
  * be different from READ direction for BIDI commands.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_get_write_dif_tgt_actions */
 static inline enum scst_dif_actions scst_get_write_dif_tgt_actions(const struct scst_cmd *cmd)
 {
 	return scst_get_tgt_dif_actions(cmd->cmd_dif_actions);
@@ -4599,6 +4855,10 @@ static inline enum scst_dif_actions scst_get_write_dif_tgt_actions(const struct 
  * with this command on READ direction transfers. Might be different
  * from WRITE direction for BIDI commands.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_get_read_dif_dev_actions */
 static inline enum scst_dif_actions scst_get_read_dif_dev_actions(const struct scst_cmd *cmd)
 {
 	return scst_get_dev_dif_actions(cmd->cmd_dif_actions);
@@ -4609,6 +4869,10 @@ static inline enum scst_dif_actions scst_get_read_dif_dev_actions(const struct s
  * with this command on WRITE direction transfers. Might be different
  * from READ direction for BIDI commands.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_get_write_dif_dev_actions */
 static inline enum scst_dif_actions scst_get_write_dif_dev_actions(const struct scst_cmd *cmd)
 {
 	return scst_get_dev_dif_actions(cmd->cmd_dif_actions);
@@ -4618,6 +4882,10 @@ static inline enum scst_dif_actions scst_get_write_dif_dev_actions(const struct 
  * Returns T10-PI protection type for this cmd's device. Supposed to be used
  * by target drivers.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_dif_prot_type */
 static inline int scst_cmd_get_dif_prot_type(struct scst_cmd *cmd)
 {
 	return cmd->dev->dev_dif_type;
@@ -4634,8 +4902,12 @@ static inline int scst_cmd_get_dif_prot_type(struct scst_cmd *cmd)
  * this function again for the next app tag area. This is intended to
  * support Application Tag mode page. ToDo, not implemented yet.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_dif_app_tag */
 static inline __be16 scst_cmd_get_dif_app_tag(struct scst_cmd *cmd,
-					      uint64_t lba_start/*, uint64_t *out_lba_end*/)
+					      u64 lba_start/*, uint64_t *out_lba_end*/)
 {
 #ifdef CONFIG_SCST_EXTRACHECKS
 	WARN_ON(!(scst_get_dif_checks(cmd->cmd_dif_actions) & SCST_DIF_CHECK_APP_TAG));
@@ -4647,7 +4919,7 @@ static inline __be16 scst_cmd_get_dif_app_tag(struct scst_cmd *cmd,
  * Returns T10-PI type 2 expected initial reference tag as LBA, i.e. converted
  * into CPU endianness. Valid only with protection type 2.
  */
-static inline uint32_t scst_cmd_get_dif_exp_ref_tag(struct scst_cmd *cmd)
+static inline u32 scst_cmd_get_dif_exp_ref_tag(struct scst_cmd *cmd)
 {
 #ifdef CONFIG_SCST_EXTRACHECKS
 	BUG_ON(cmd->dev->dev_dif_type != 2);
@@ -4663,7 +4935,7 @@ static inline uint32_t scst_cmd_get_dif_exp_ref_tag(struct scst_cmd *cmd)
  * Returns T10-PI type 2 expected logical block application tag converted
  * into CPU endianness. Valid only with protection type 2.
  */
-static inline uint16_t scst_cmd_get_dif_exp_app_tag(struct scst_cmd *cmd)
+static inline u16 scst_cmd_get_dif_exp_app_tag(struct scst_cmd *cmd)
 {
 #ifdef CONFIG_SCST_EXTRACHECKS
 	BUG_ON(cmd->dev->dev_dif_type != 2);
@@ -4680,7 +4952,7 @@ static inline uint16_t scst_cmd_get_dif_exp_app_tag(struct scst_cmd *cmd)
  * Returns T10-PI type 2 logical block application tag mask converted
  * into CPU endianness. Valid only with protection type 2.
  */
-static inline uint16_t scst_cmd_get_dif_app_tag_mask(struct scst_cmd *cmd)
+static inline u16 scst_cmd_get_dif_app_tag_mask(struct scst_cmd *cmd)
 {
 #ifdef CONFIG_SCST_EXTRACHECKS
 	BUG_ON(cmd->dev->dev_dif_type != 2);
@@ -4703,6 +4975,10 @@ static inline uint16_t scst_cmd_get_dif_app_tag_mask(struct scst_cmd *cmd)
  * If SCST_DIF_NO_CHECK_ALL_REF_TAG returned, the target driver should not
  * check the tag for this lba (SCSI requirement).
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_dif_app_ref_tag */
 static inline __be32 scst_cmd_get_dif_app_ref_tag(struct scst_cmd *cmd)
 {
 #ifdef CONFIG_SCST_EXTRACHECKS
@@ -4716,6 +4992,10 @@ static inline __be32 scst_cmd_get_dif_app_ref_tag(struct scst_cmd *cmd)
  * Returns format of T10-PI GUARD TAGs as one of SCST_DIF_GUARD_FORMAT_*
  * constants
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_dif_guard_format */
 static inline int scst_cmd_get_dif_guard_format(struct scst_cmd *cmd)
 {
 	return cmd->tgt_dev->tgt_dev_dif_guard_format;
@@ -4725,6 +5005,10 @@ static inline int scst_cmd_get_dif_guard_format(struct scst_cmd *cmd)
  * Returns block size of this cmd's device. Supposed to be used
  * by target drivers during T10-PI processing.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_block_size */
 static inline int scst_cmd_get_block_size(struct scst_cmd *cmd)
 {
 	return cmd->dev->block_size;
@@ -4738,7 +5022,7 @@ static inline unsigned int scst_get_active_cmd_count(struct scst_cmd *cmd)
 		return (unsigned int)-1;
 }
 
-int scst_set_cdb_lba(struct scst_cmd *cmd, int64_t len);
+int scst_set_cdb_lba(struct scst_cmd *cmd, s64 lba);
 int scst_set_cdb_transf_len(struct scst_cmd *cmd, int len);
 
 /*
@@ -4811,7 +5095,7 @@ static inline __be64 scst_aen_get_lun(const struct scst_aen *aen)
 }
 
 /* Returns SCSI AEN's sense */
-static inline const uint8_t *scst_aen_get_sense(const struct scst_aen *aen)
+static inline const u8 *scst_aen_get_sense(const struct scst_aen *aen)
 {
 	return aen->aen_sense;
 }
@@ -4827,6 +5111,10 @@ static inline int scst_aen_get_sense_len(const struct scst_aen *aen)
  * SCST_AEN_RES_* constants. It specifies the status of the
  * command's delivery to initiator.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_get_aen_delivery_status */
 static inline int scst_get_aen_delivery_status(const struct scst_aen *aen)
 {
 	return aen->delivery_status;
@@ -4879,7 +5167,7 @@ static inline void sg_clear(struct scatterlist *sg)
 	memset(sg, 0, sizeof(*sg));
 #if defined(CONFIG_DEBUG_SG) &&					\
 	LINUX_VERSION_CODE < KERNEL_VERSION(4, 18, 0) &&	\
-	(!defined(RHEL_MAJOR) && RHEL_MAJOR -0 < 8)
+	(!defined(RHEL_MAJOR) && RHEL_MAJOR - 0 < 8)
 	sg->sg_magic = SG_MAGIC;
 #endif
 }
@@ -4904,7 +5192,7 @@ void scst_copy_sg(struct scst_cmd *cmd, enum scst_sg_copy_dir copy_dir);
  *
  * The "put" function unmaps the buffer.
  */
-static inline int __scst_get_buf(struct scst_cmd *cmd, int sg_cnt, uint8_t **buf)
+static inline int __scst_get_buf(struct scst_cmd *cmd, int sg_cnt, u8 **buf)
 {
 	int res = 0;
 	struct scatterlist *sg = cmd->get_sg_buf_cur_sg_entry;
@@ -4924,7 +5212,7 @@ out:
 	return res;
 }
 
-static inline int scst_get_buf_first(struct scst_cmd *cmd, uint8_t **buf)
+static inline int scst_get_buf_first(struct scst_cmd *cmd, u8 **buf)
 {
 	if (unlikely(!cmd->sg)) {
 		*buf = NULL;
@@ -4936,11 +5224,16 @@ static inline int scst_get_buf_first(struct scst_cmd *cmd, uint8_t **buf)
 	return __scst_get_buf(cmd, cmd->sg_cnt, buf);
 }
 
-static inline int scst_get_buf_next(struct scst_cmd *cmd, uint8_t **buf)
+static inline int scst_get_buf_next(struct scst_cmd *cmd, u8 **buf)
 {
 	return __scst_get_buf(cmd, cmd->sg_cnt, buf);
 }
 
+/*
+ * Retain the mutable buffer/command signature paired with acquisition; this
+ * implementation currently needs no unmapping or uses the saved SG cursor.
+ */
+/* cppcheck-suppress constParameterPointer */
 static inline void scst_put_buf(struct scst_cmd *cmd, void *buf)
 {
 	/* Nothing to do */
@@ -4960,10 +5253,10 @@ static inline void scst_put_buf(struct scst_cmd *cmd, void *buf)
  * !!! NOTE: this function does not check DIF SG cnt, hence must be used !!!
  * !!! only inside code bound to the corresponding data SG cnt!		 !!!
  */
-static inline uint8_t *scst_get_dif_buf(struct scst_cmd *cmd, struct scatterlist **psg,
-					int *length)
+static inline u8 *scst_get_dif_buf(struct scst_cmd *cmd, struct scatterlist **psg,
+				   int *length)
 {
-	uint8_t *buf;
+	u8 *buf;
 	struct scatterlist *sg;
 
 	if (!*psg)
@@ -4980,12 +5273,17 @@ static inline uint8_t *scst_get_dif_buf(struct scst_cmd *cmd, struct scatterlist
 	return buf;
 }
 
+/*
+ * Retain the mutable buffer/command signature paired with acquisition; this
+ * implementation currently needs no unmapping or uses the saved SG cursor.
+ */
+/* cppcheck-suppress constParameterPointer */
 static inline void scst_put_dif_buf(struct scst_cmd *cmd, void *buf)
 {
 	/* Nothing to do */
 }
 
-static inline int scst_get_out_buf_first(struct scst_cmd *cmd, uint8_t **buf)
+static inline int scst_get_out_buf_first(struct scst_cmd *cmd, u8 **buf)
 {
 	if (unlikely(!cmd->out_sg)) {
 		*buf = NULL;
@@ -4997,17 +5295,26 @@ static inline int scst_get_out_buf_first(struct scst_cmd *cmd, uint8_t **buf)
 	return __scst_get_buf(cmd, cmd->out_sg_cnt, buf);
 }
 
-static inline int scst_get_out_buf_next(struct scst_cmd *cmd, uint8_t **buf)
+static inline int scst_get_out_buf_next(struct scst_cmd *cmd, u8 **buf)
 {
 	return __scst_get_buf(cmd, cmd->out_sg_cnt, buf);
 }
 
+/*
+ * Retain the mutable buffer/command signature paired with acquisition; this
+ * implementation currently needs no unmapping or uses the saved SG cursor.
+ */
+/* cppcheck-suppress constParameterPointer */
 static inline void scst_put_out_buf(struct scst_cmd *cmd, void *buf)
 {
 	/* Nothing to do */
 }
 
-static inline int scst_get_sg_buf_first(struct scst_cmd *cmd, uint8_t **buf,
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_get_sg_buf_first */
+static inline int scst_get_sg_buf_first(struct scst_cmd *cmd, u8 **buf,
 					struct scatterlist *sg, int sg_cnt)
 {
 	if (unlikely(!sg)) {
@@ -5015,17 +5322,30 @@ static inline int scst_get_sg_buf_first(struct scst_cmd *cmd, uint8_t **buf,
 		return 0;
 	}
 	cmd->get_sg_buf_entry_num = 0;
-	cmd->get_sg_buf_cur_sg_entry = cmd->sg;
+	cmd->get_sg_buf_cur_sg_entry = sg;
 	cmd->may_need_dma_sync = 1;
 	return __scst_get_buf(cmd, sg_cnt, buf);
 }
 
-static inline int scst_get_sg_buf_next(struct scst_cmd *cmd, uint8_t **buf,
-	struct scatterlist *sg, int sg_cnt)
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_get_sg_buf_next */
+static inline int scst_get_sg_buf_next(struct scst_cmd *cmd, u8 **buf,
+				       struct scatterlist *sg, int sg_cnt)
 {
 	return __scst_get_buf(cmd, sg_cnt, buf);
 }
 
+/*
+ * Retain the mutable buffer/command signature paired with acquisition; this
+ * implementation currently needs no unmapping or uses the saved SG cursor.
+ */
+/* cppcheck-suppress constParameterPointer */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_put_sg_buf */
 static inline void scst_put_sg_buf(struct scst_cmd *cmd, void *buf, struct scatterlist *sg,
 				   int sg_cnt)
 {
@@ -5079,6 +5399,10 @@ static inline int scst_get_sg_page_next(struct scst_cmd *cmd, struct page **page
 	return __scst_get_sg_page(cmd, cmd->sg_cnt, page, offset);
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_get_out_sg_page_first */
 static inline int scst_get_out_sg_page_first(struct scst_cmd *cmd, struct page **page, int *offset)
 {
 	if (unlikely(!cmd->out_sg)) {
@@ -5091,11 +5415,24 @@ static inline int scst_get_out_sg_page_first(struct scst_cmd *cmd, struct page *
 	return __scst_get_sg_page(cmd, cmd->out_sg_cnt, page, offset);
 }
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_get_out_sg_page_next */
 static inline int scst_get_out_sg_page_next(struct scst_cmd *cmd, struct page **page, int *offset)
 {
 	return __scst_get_sg_page(cmd, cmd->out_sg_cnt, page, offset);
 }
 
+/*
+ * Retain the mutable buffer/command signature paired with acquisition; this
+ * implementation currently needs no unmapping or uses the saved SG cursor.
+ */
+/* cppcheck-suppress constParameterPointer */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_put_out_sg_page */
 static inline void scst_put_out_sg_page(struct scst_cmd *cmd, struct page *page, int offset)
 {
 	/* Nothing to do */
@@ -5105,7 +5442,7 @@ static inline void scst_put_out_sg_page(struct scst_cmd *cmd, struct page *page,
  * Returns approximate higher rounded buffers count that
  * scst_get_buf_[first|next]() return.
  */
-static inline int scst_get_buf_count(struct scst_cmd *cmd)
+static inline int scst_get_buf_count(const struct scst_cmd *cmd)
 {
 	return (cmd->sg_cnt == 0) ? 1 : cmd->sg_cnt;
 }
@@ -5113,7 +5450,11 @@ static inline int scst_get_buf_count(struct scst_cmd *cmd)
 /*
  * Returns approximate higher rounded buffers count in pages
  */
-static inline int scst_get_buf_page_count(struct scst_cmd *cmd)
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_get_buf_page_count */
+static inline int scst_get_buf_page_count(const struct scst_cmd *cmd)
 {
 	struct scatterlist *sg;
 	int page_cnt = 0, i;
@@ -5131,15 +5472,23 @@ static inline int scst_get_buf_page_count(struct scst_cmd *cmd)
  * Returns approximate higher rounded buffers count that
  * scst_get_out_buf_[first|next]() return.
  */
-static inline int scst_get_out_buf_count(struct scst_cmd *cmd)
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_get_out_buf_count */
+static inline int scst_get_out_buf_count(const struct scst_cmd *cmd)
 {
 	return (cmd->out_sg_cnt == 0) ? 1 : cmd->out_sg_cnt;
 }
 
-int scst_get_buf_full(struct scst_cmd *cmd, uint8_t **buf, bool always_copy);
-int scst_get_buf_full_sense(struct scst_cmd *cmd, uint8_t **buf);
-void scst_put_buf_full(struct scst_cmd *cmd, uint8_t *buf);
+int scst_get_buf_full(struct scst_cmd *cmd, u8 **buf, bool always_copy);
+int scst_get_buf_full_sense(struct scst_cmd *cmd, u8 **buf);
+void scst_put_buf_full(struct scst_cmd *cmd, u8 *buf);
 
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_cmd_get_gfp_mask */
 static inline gfp_t scst_cmd_get_gfp_mask(const struct scst_cmd *cmd)
 {
 	return cmd->cmd_gfp_mask;
@@ -5207,7 +5556,17 @@ void scst_kobject_put_and_wait(struct kobject *kobj, const char *category,
 			       struct completion *c,
 			       struct lockdep_map *dep_map);
 #else
+/*
+ * Without CONFIG_LOCKDEP, dependency-map fields and parameters do not exist; the
+ * public wrapper keeps the same call syntax.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_UNUSED ; See the contract above. */
 #define SCST_SET_DEP_MAP(work, dm) do { } while (0)
+/*
+ * Without CONFIG_LOCKDEP, dependency-map fields and parameters do not exist; the
+ * public wrapper keeps the same call syntax.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_UNUSED ; See the contract above. */
 #define SCST_KOBJECT_PUT_AND_WAIT(kobj, category, c, dep_map) \
 	scst_kobject_put_and_wait(kobj, category, c)
 void scst_kobject_put_and_wait(struct kobject *kobj, const char *category, struct completion *c);
@@ -5239,6 +5598,10 @@ int scst_create_tgt_attr(struct scst_tgt *tgt, struct kobj_attribute *attribute)
  * Returns device handler's root sysfs kobject.
  * The driver can create own files/directories/links here.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_sysfs_get_devt_kobj */
 static inline struct kobject *scst_sysfs_get_devt_kobj(struct scst_dev_type *devt)
 {
 	return &devt->devt_kobj;
@@ -5250,6 +5613,10 @@ int scst_create_devt_attr(struct scst_dev_type *devt, struct kobj_attribute *att
  * Returns device's root sysfs kobject.
  * The driver can create own files/directories/links here.
  */
+/*
+ * Retain this public inline helper for the installed external module interface.
+ */
+/* cppcheck-suppress unusedFunction symbolName=scst_sysfs_get_dev_kobj */
 static inline struct kobject *scst_sysfs_get_dev_kobj(struct scst_device *dev)
 {
 	return &dev->dev_kobj;
@@ -5273,17 +5640,17 @@ static inline const char *scst_get_tgt_name(const struct scst_tgt *tgt)
 }
 
 int scst_alloc_sense(struct scst_cmd *cmd, int atomic);
-int scst_alloc_set_sense(struct scst_cmd *cmd, int atomic, const uint8_t *sense, unsigned int len);
+int scst_alloc_set_sense(struct scst_cmd *cmd, int atomic, const u8 *sense, unsigned int len);
 
-int scst_set_sense(uint8_t *buffer, int len, bool d_sense, int key, int asc, int ascq);
+int scst_set_sense(u8 *buffer, int len, bool d_sense, int key, int asc, int ascq);
 
 #define SCST_INVAL_FIELD_BIT_OFFS_VALID		0x8000
 int scst_set_invalid_field_in_cdb(struct scst_cmd *cmd, int field_offs, int bit_offs);
 int scst_set_invalid_field_in_parm_list(struct scst_cmd *cmd, int field_offs, int bit_offs);
 
-bool scst_is_ua_sense(const uint8_t *sense, int len);
+bool scst_is_ua_sense(const u8 *sense, int len);
 
-bool scst_analyze_sense(const uint8_t *sense, int len, unsigned int valid_mask, int key, int asc,
+bool scst_analyze_sense(const u8 *sense, int len, unsigned int valid_mask, int key, int asc,
 			int ascq);
 
 unsigned long scst_random(void);
@@ -5310,12 +5677,12 @@ int scst_block_generic_dev_done(struct scst_cmd *cmd,
 int scst_tape_generic_dev_done(struct scst_cmd *cmd,
 			       void (*set_block_size)(struct scst_cmd *cmd, int block_size));
 
-int scst_obtain_device_parameters(struct scst_device *dev, const uint8_t *mode_select_cdb);
+int scst_obtain_device_parameters(struct scst_device *dev, const u8 *mode_select_cdb);
 
 void scst_reassign_retained_sess_states(struct scst_session *new_sess,
 					struct scst_session *old_sess);
 
-int scst_get_max_lun_commands(struct scst_session *sess, uint64_t lun);
+int scst_get_max_lun_commands(struct scst_session *sess, u64 lun);
 
 void scst_dev_inquiry_data_changed(struct scst_device *dev);
 
@@ -5401,6 +5768,20 @@ prepare_to_wait_exclusive_head(struct wait_queue_head *wq_head,
 	(!__builtin_constant_p(state) ||					\
 	 ((state) & (TASK_INTERRUPTIBLE | TASK_WAKEKILL)))
 
+/*
+ * The wait loop intentionally revisits its queue and state; its local __out
+ * label exits only this statement expression.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_REUSE ; See the contract above. */
+/*
+ * The wait loop intentionally revisits its queue and state; its local __out
+ * label exits only this statement expression.
+ */
+/* checkpatch-suppress-macro MACRO_WITH_FLOW_CONTROL ; See the contract above. */
+/*
+ * __out is a GNU local goto label, not a variable.
+ */
+/* cppcheck-suppress-macro unassignedVariable symbolName=__out */
 #define ___scst_wait_event(wq_head, condition, state, ret, cmd)			\
 ({										\
 	__label__ __out;							\
@@ -5425,12 +5806,22 @@ prepare_to_wait_exclusive_head(struct wait_queue_head *wq_head,
 __out:	__ret;									\
 })
 
+/*
+ * The same lock lvalue must be unlocked before sleeping and locked again after
+ * waking.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_REUSE ; See the contract above. */
 #define __scst_wait_event_interruptible_lock(wq_head, condition, lock)		\
 	___scst_wait_event(wq_head, condition, TASK_INTERRUPTIBLE, 0,		\
 			   spin_unlock(&(lock));				\
 			   schedule();						\
 			   spin_lock(&(lock)))
 
+/*
+ * The wait condition must be checked before enqueueing and again after wakeup;
+ * evaluating it only once would break waiting.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_REUSE ; See the contract above. */
 #define scst_wait_event_interruptible_lock(wq_head, condition, lock)		\
 ({										\
 	int __ret = 0;								\
@@ -5440,12 +5831,22 @@ __out:	__ret;									\
 	__ret;									\
 })
 
+/*
+ * The same BH lock lvalue must be unlocked before sleeping and locked again
+ * after waking.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_REUSE ; See the contract above. */
 #define __scst_wait_event_interruptible_lock_bh(wq_head, condition, lock)	\
 	___scst_wait_event(wq_head, condition, TASK_INTERRUPTIBLE, 0,		\
 			   spin_unlock_bh(&(lock));				\
 			   schedule();						\
 			   spin_lock_bh(&(lock)))
 
+/*
+ * The wait condition must be checked before enqueueing and again after wakeup;
+ * evaluating it only once would break waiting.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_REUSE ; See the contract above. */
 #define scst_wait_event_interruptible_lock_bh(wq_head, condition, lock)		\
 ({										\
 	int __ret = 0;								\
@@ -5455,12 +5856,22 @@ __out:	__ret;									\
 	__ret;									\
 })
 
+/*
+ * The same IRQ lock lvalue must be unlocked before sleeping and locked again
+ * after waking.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_REUSE ; See the contract above. */
 #define __scst_wait_event_interruptible_lock_irq(wq_head, condition, lock)	\
 	___scst_wait_event(wq_head, condition, TASK_INTERRUPTIBLE, 0,		\
 			   spin_unlock_irq(&(lock));				\
 			   schedule();						\
 			   spin_lock_irq(&(lock)))
 
+/*
+ * The wait condition must be checked before enqueueing and again after wakeup;
+ * evaluating it only once would break waiting.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_REUSE ; See the contract above. */
 #define scst_wait_event_interruptible_lock_irq(wq_head, condition, lock)	\
 ({										\
 	int __ret = 0;								\
@@ -5484,7 +5895,7 @@ static inline const char *scst_get_opcode_name(struct scst_cmd *cmd)
  */
 struct scst_sysfs_user_info {
 	/* Unique cookie to identify request */
-	uint32_t info_cookie;
+	u32 info_cookie;
 
 	/* Entry in the global list */
 	struct list_head info_list_entry;
@@ -5505,7 +5916,7 @@ struct scst_sysfs_user_info {
 
 int scst_sysfs_user_add_info(struct scst_sysfs_user_info **out_info);
 void scst_sysfs_user_del_info(struct scst_sysfs_user_info *info);
-struct scst_sysfs_user_info *scst_sysfs_user_get_info(uint32_t cookie);
+struct scst_sysfs_user_info *scst_sysfs_user_get_info(u32 cookie);
 int scst_wait_info_completion(struct scst_sysfs_user_info *info, unsigned long timeout);
 
 unsigned int scst_get_setup_id(void);
@@ -5588,7 +5999,7 @@ extern struct lockdep_map scst_dev_dep_map;
 #endif
 
 char *scst_get_next_lexem(char **token_str);
-void scst_restore_token_str(char *prev_lexem, char *token_str);
+void scst_restore_token_str(char *prev_lexem, const char *token_str);
 char *scst_get_next_token_str(char **input_str);
 
 void scst_init_threads(struct scst_cmd_threads *cmd_threads);
@@ -5602,6 +6013,10 @@ int scst_scsi_exec_async(struct scst_cmd *cmd, void *data,
 int scst_get_file_mode(const char *path);
 bool scst_parent_dir_exists(const char *path);
 
+/* Path lookups use userspace init's FS context when called from a kthread. */
+struct file *scst_filp_open(const char *filename, int flags, umode_t mode);
+int scst_kern_path(const char *name, unsigned int flags, struct path *path);
+
 struct scst_bdev_descriptor {
 	struct block_device *bdev;
 	void *priv;
@@ -5613,8 +6028,8 @@ int scst_open_bdev_by_path(const char *path, blk_mode_t mode, void *holder,
 void scst_release_bdev(struct scst_bdev_descriptor *bdev_desc);
 
 struct scst_data_descriptor {
-	uint64_t sdd_lba;
-	uint64_t sdd_blocks;
+	u64 sdd_lba;
+	u64 sdd_blocks;
 };
 
 loff_t scst_file_size(const char *path, umode_t *mode);
@@ -5650,7 +6065,7 @@ __scst_scsi_execute_cmd(struct scsi_device *sdev, const unsigned char *cmd,
 {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 3, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 3))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 3))
 	if (WARN_ON_ONCE(sense && sense_len != SCSI_SENSE_BUFFERSIZE))
 		return -EINVAL;
 
@@ -5658,7 +6073,7 @@ __scst_scsi_execute_cmd(struct scsi_device *sdev, const unsigned char *cmd,
 	return scsi_execute(sdev, cmd, data_direction, buffer, bufflen, sense,
 			    timeout, retries, opf, /*resid=*/NULL);
 #elif LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0) &&	\
-	(!defined(RHEL_MAJOR) || RHEL_MAJOR -0 < 8)
+	(!defined(RHEL_MAJOR) || RHEL_MAJOR - 0 < 8)
 	return scsi_execute(sdev, cmd, data_direction, buffer, bufflen, sense,
 			    /*sshdr=*/NULL, timeout, retries, opf,
 			    /*rq_flags=*/0, /*resid=*/NULL);
@@ -5683,16 +6098,16 @@ __scst_scsi_execute_cmd(struct scsi_device *sdev, const unsigned char *cmd,
 	__scst_scsi_execute_cmd(sdev, cmd, data_direction, buffer, bufflen, sense,	\
 				sizeof(sense), timeout, retries, opf)
 
-__be64 scst_pack_lun(const uint64_t lun, enum scst_lun_addr_method addr_method);
-uint64_t scst_unpack_lun(const uint8_t *lun, int len);
+__be64 scst_pack_lun(const u64 lun, enum scst_lun_addr_method addr_method);
+u64 scst_unpack_lun(const u8 *lun, int len);
 
-int scst_save_global_mode_pages(const struct scst_device *dev, uint8_t *buf, int size);
+int scst_save_global_mode_pages(const struct scst_device *dev, u8 *buf, int size);
 int scst_restore_global_mode_pages(struct scst_device *dev, char *params, char **last_param);
 
 int scst_read_file_transactional(const char *name, const char *name1, const char *signature,
-				 int signature_len, uint8_t *buf, int size);
+				 int signature_len, u8 *buf, int size);
 int scst_write_file_transactional(const char *name, const char *name1, const char *signature,
-				  int signature_len, const uint8_t *buf, int size);
+				  int signature_len, const u8 *buf, int size);
 
 int scst_remove_file(const char *name);
 
@@ -5709,13 +6124,14 @@ void scst_alua_unlock(void);
 void lockdep_assert_alua_lock_held(void);
 
 struct scst_ext_copy_data_descr {
-	uint64_t src_lba;
-	uint64_t dst_lba;
+	u64 src_lba;
+	u64 dst_lba;
 	int data_len; /* in bytes */
 };
 
 struct scst_ext_copy_seg_descr {
 #define SCST_EXT_COPY_SEG_DATA		0
+/* checkpatch-suppress IF_0 ; Retain the existing debug or alternative implementation. */
 #if 0 /* not implemented yet */
 #define SCST_EXT_COPY_SEG_PR_REG	1
 #define SCST_EXT_COPY_SEG_PR_MOVE	2
@@ -5732,7 +6148,7 @@ struct scst_ext_copy_seg_descr {
 	int tgt_descr_offs;
 };
 
-void scst_ext_copy_remap_done(struct scst_cmd *ec_cmd, struct scst_ext_copy_data_descr *dds,
+void scst_ext_copy_remap_done(struct scst_cmd *ec_cmd, const struct scst_ext_copy_data_descr *dds,
 			      int dds_cnt);
 int scst_ext_copy_get_cur_seg_data_len(struct scst_cmd *ec_cmd);
 

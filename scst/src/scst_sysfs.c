@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  scst_sysfs.c
  *
@@ -33,6 +34,8 @@
 #include "scst_priv.h"
 #include "scst_pres.h"
 #include "scst_mem.h"
+#include "scst_test.h"
+#include "scst_sysfs_test.h"
 
 #undef DEFAULT_SYMBOL_NAMESPACE
 #define DEFAULT_SYMBOL_NAMESPACE	SCST_NAMESPACE
@@ -336,6 +339,8 @@ int scst_alloc_sysfs_work(int (*sysfs_work_fn)(struct scst_sysfs_work_item *),
 	int res = 0;
 	struct scst_sysfs_work_item *work;
 
+	SCST_KUNIT_REDIRECT(scst_alloc_sysfs_work, sysfs_work_fn, read_only_action, res_work);
+
 	TRACE_ENTRY();
 
 	if (!sysfs_work_fn) {
@@ -451,6 +456,11 @@ static inline int test_sysfs_work_list(void)
 	return res;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=arg */
 static int sysfs_work_thread_fn(void *arg)
 {
 	bool one_time_only = (bool)arg;
@@ -501,6 +511,8 @@ int scst_sysfs_queue_wait_work(struct scst_sysfs_work_item *work)
 	unsigned long timeout = 15 * HZ;
 	struct task_struct *t;
 	static atomic_t uid_thread_name = ATOMIC_INIT(0);
+
+	SCST_KUNIT_REDIRECT(scst_sysfs_queue_wait_work, work);
 
 	TRACE_ENTRY();
 
@@ -616,13 +628,62 @@ static void scst_ungrab_tgtt_ptr(struct scst_tgt_template *tgtt)
 	TRACE_ENTRY();
 
 	mutex_lock(&scst_mutex);
-	tgtt->tgtt_active_sysfs_works_count--;
+	scst_dec_sysfs_works_count(&tgtt->tgtt_active_sysfs_works_count);
 	mutex_unlock(&scst_mutex);
 
 	TRACE_EXIT();
 }
 
-/* scst_mutex supposed to be locked */
+/*
+ * No locks. Start a sysfs work that may call into the target driver: fails
+ * once unregistration has started, otherwise counts the work as active, so
+ * that unregistration waits for scst_tgt_sysfs_work_end() before
+ * tgtt->release(). This does not keep tgt alive; the caller must already hold
+ * a tgt_kobj reference for that.
+ */
+static int scst_tgt_sysfs_work_begin(struct scst_tgt *tgt)
+{
+	int res = 0;
+
+	TRACE_ENTRY();
+
+	mutex_lock(&scst_mutex);
+
+	if (tgt->tgt_unregistering) {
+		TRACE_DBG("Tgt %p is being unregistered", tgt);
+		res = -ENOENT;
+	} else {
+		tgt->tgt_active_sysfs_works_count++;
+	}
+
+	mutex_unlock(&scst_mutex);
+
+	TRACE_EXIT_RES(res);
+	return res;
+}
+
+/* No locks. Ends a work started by scst_tgt_sysfs_work_begin(). */
+static void scst_tgt_sysfs_work_end(struct scst_tgt *tgt)
+{
+	TRACE_ENTRY();
+
+	mutex_lock(&scst_mutex);
+	scst_dec_sysfs_works_count(&tgt->tgt_active_sysfs_works_count);
+	mutex_unlock(&scst_mutex);
+
+	TRACE_EXIT();
+}
+
+/*
+ * scst_mutex supposed to be locked. Reports an unregistering target as absent:
+ * such a target stays on tgt_list until late in scst_unregister_target(), after
+ * tgtt->release() has freed the driver's per-target data, while the mgmt works
+ * calling this helper can reach driver callbacks (report_aen(),
+ * close_session()) that must not run anymore. The flag is set under scst_mutex
+ * before release() is invoked, so the check is race-free here. The callers
+ * hold no reference on tgt, which may already have been freed, so the flag
+ * may only be read once tgt has been found on a tgt_list.
+ */
 static int scst_check_tgt_acg_ptrs(struct scst_tgt *tgt, struct scst_acg *acg)
 {
 	int res = 0;
@@ -635,6 +696,11 @@ static int scst_check_tgt_acg_ptrs(struct scst_tgt *tgt, struct scst_acg *acg)
 			if (t == tgt) {
 				struct scst_acg *a;
 
+				if (tgt->tgt_unregistering) {
+					TRACE_DBG("Tgt %p is being unregistered", tgt);
+					res = -ENOENT;
+					goto out;
+				}
 				if (!acg)
 					goto out;
 				if (acg == tgt->default_acg)
@@ -656,7 +722,7 @@ out:
 }
 
 /* scst_mutex supposed to be locked */
-static int scst_check_devt_ptr(struct scst_dev_type *devt, struct list_head *list)
+static int scst_check_devt_ptr(struct scst_dev_type *devt, const struct list_head *list)
 {
 	int res = 0;
 	struct scst_dev_type *dt;
@@ -698,7 +764,7 @@ out:
 }
 
 /* No locks */
-static int scst_check_grab_devt_ptr(struct scst_dev_type *devt, struct list_head *list)
+static int scst_check_grab_devt_ptr(struct scst_dev_type *devt, const struct list_head *list)
 {
 	int res = 0;
 	struct scst_dev_type *dt;
@@ -730,7 +796,7 @@ static void scst_ungrab_devt_ptr(struct scst_dev_type *devt)
 	TRACE_ENTRY();
 
 	mutex_lock(&scst_mutex);
-	devt->devt_active_sysfs_works_count--;
+	scst_dec_sysfs_works_count(&devt->devt_active_sysfs_works_count);
 	mutex_unlock(&scst_mutex);
 
 	TRACE_EXIT();
@@ -788,6 +854,7 @@ static void scst_tgtt_release(struct kobject *kobj)
 	TRACE_EXIT();
 }
 
+/* checkpatch-suppress CONST_STRUCT ; Older kernels require mutable registration objects. */
 static struct kobj_type tgtt_ktype = {
 	.sysfs_ops = &scst_sysfs_ops,
 	.release = scst_tgtt_release,
@@ -840,9 +907,7 @@ static ssize_t scst_tgtt_mgmt_show(struct kobject *kobj, struct kobj_attribute *
 	static const char help[] =
 		"Usage: echo \"add_target target_name [parameters]\" >mgmt\n"
 		"       echo \"del_target target_name\" >mgmt\n"
-		"%s%s"
-		"%s"
-		"\n"
+		"%s%s%s\n"
 		"where parameters are one or more param_name=value pairs separated by ';'\n\n"
 		"%s%s%s%s%s%s%s%s%s%s\n";
 	struct scst_tgt_template *tgtt;
@@ -855,7 +920,8 @@ static ssize_t scst_tgtt_mgmt_show(struct kobject *kobj, struct kobj_attribute *
 			  "       echo \"del_attribute <attribute> <value>\" >mgmt\n" : "",
 			  tgtt->tgt_optional_attributes ?
 			  "       echo \"add_target_attribute target_name <attribute> <value>\" >mgmt\n"
-			  "       echo \"del_target_attribute target_name <attribute> <value>\" >mgmt\n" : "",
+			  "       echo \"del_target_attribute target_name <attribute> <value>\" >mgmt\n"
+			  : "",
 			  tgtt->mgmt_cmd_help ? tgtt->mgmt_cmd_help : "",
 			  tgtt->mgmt_cmd_help ? "\n" : "",
 			  tgtt->add_target_parameters ?
@@ -980,7 +1046,7 @@ static struct kobj_attribute scst_tgtt_mgmt =
 static ssize_t scst_tgtt_dif_capable_show(struct kobject *kobj, struct kobj_attribute *attr,
 					  char *buf)
 {
-	struct scst_tgt_template *tgtt;
+	const struct scst_tgt_template *tgtt;
 	ssize_t ret = 0;
 
 	TRACE_ENTRY();
@@ -1115,7 +1181,7 @@ void scst_kobject_put_and_wait(struct kobject *kobj, const char *category,
 #endif
 			       )
 {
-	char *name;
+	const char *name;
 
 	TRACE_ENTRY();
 
@@ -1206,7 +1272,7 @@ static int scst_parse_add_repl_param(struct scst_acg *acg,
 	while (1) {
 		unsigned long val;
 		char *param = scst_get_next_token_str(&pp);
-		char *p, *pp;
+		char *p, *value;
 
 		if (!param)
 			break;
@@ -1219,8 +1285,8 @@ static int scst_parse_add_repl_param(struct scst_acg *acg,
 			goto out;
 		}
 
-		pp = scst_get_next_lexem(&param);
-		if (*pp == '\0') {
+		value = scst_get_next_lexem(&param);
+		if (*value == '\0') {
 			PRINT_ERROR("Parameter %s value missed for device %s",
 				    p, dev->virt_name);
 			res = -EINVAL;
@@ -1234,10 +1300,10 @@ static int scst_parse_add_repl_param(struct scst_acg *acg,
 			goto out;
 		}
 
-		res = kstrtoul(pp, 0, &val);
+		res = kstrtoul(value, 0, &val);
 		if (res != 0) {
 			PRINT_ERROR("kstrtoul() for %s failed: %d (device %s)",
-				    pp, res, dev->virt_name);
+				    value, res, dev->virt_name);
 			goto out;
 		}
 
@@ -1304,7 +1370,8 @@ static int __scst_process_luns_mgmt_store(char *buffer, struct scst_tgt *tgt, st
 		goto out;
 
 	/* Check if tgt and acg not already freed while we were coming here */
-	if (scst_check_tgt_acg_ptrs(tgt, acg) != 0)
+	res = scst_check_tgt_acg_ptrs(tgt, acg);
+	if (res != 0)
 		goto out_unlock;
 
 	if (action != SCST_LUN_ACTION_CLEAR && action != SCST_LUN_ACTION_DEL) {
@@ -1399,12 +1466,22 @@ static int __scst_process_luns_mgmt_store(char *buffer, struct scst_tgt *tgt, st
 		}
 		PRINT_INFO("Removed all devices from group %s",
 			   acg->acg_name);
-		list_for_each_entry_safe(acg_dev, acg_dev_tmp,
-					 &acg->acg_dev_list,
-					 acg_dev_list_entry) {
+		/*
+		 * scst_acg_del_lun() drops scst_mutex, so the remaining LUNs
+		 * can be unlinked meanwhile; restart from the list head every
+		 * iteration, as scst_dev_del_all_luns() does. The ACG itself
+		 * can go away too, so recheck it after every deletion.
+		 */
+		while (!list_empty(&acg->acg_dev_list)) {
+			acg_dev = list_first_entry(&acg->acg_dev_list,
+						   struct scst_acg_dev,
+						   acg_dev_list_entry);
 			res = scst_acg_del_lun(acg, acg_dev->lun,
-					       list_is_last(&acg_dev->acg_dev_list_entry,
-							    &acg->acg_dev_list));
+					       list_is_singular(&acg->acg_dev_list));
+			if (res != 0)
+				goto out_unlock;
+
+			res = scst_check_tgt_acg_ptrs(tgt, acg);
 			if (res != 0)
 				goto out_unlock;
 		}
@@ -1512,7 +1589,7 @@ static ssize_t scst_luns_mgmt_store(struct kobject *kobj,
 static struct kobj_attribute scst_luns_mgmt =
 	__ATTR(mgmt, 0644, scst_luns_mgmt_show, scst_luns_mgmt_store);
 
-static ssize_t __scst_acg_addr_method_show(struct scst_acg *acg, char *buf)
+static ssize_t __scst_acg_addr_method_show(const struct scst_acg *acg, char *buf)
 {
 	ssize_t ret;
 
@@ -1560,8 +1637,8 @@ static ssize_t __scst_acg_addr_method_store(struct scst_acg *acg, const char *bu
 static ssize_t scst_tgt_addr_method_show(struct kobject *kobj, struct kobj_attribute *attr,
 					 char *buf)
 {
-	struct scst_acg *acg;
-	struct scst_tgt *tgt;
+	const struct scst_acg *acg;
+	const struct scst_tgt *tgt;
 
 	tgt = container_of(kobj, struct scst_tgt, tgt_kobj);
 	acg = tgt->default_acg;
@@ -1633,7 +1710,8 @@ static int __scst_acg_process_io_grouping_type_store(struct scst_tgt *tgt, struc
 		goto out_resume;
 
 	/* Check if tgt and acg not already freed while we were coming here */
-	if (scst_check_tgt_acg_ptrs(tgt, acg) != 0)
+	res = scst_check_tgt_acg_ptrs(tgt, acg);
+	if (res != 0)
 		goto out_unlock;
 
 	acg->acg_io_grouping_type = io_grouping_type;
@@ -1676,7 +1754,8 @@ static ssize_t __scst_acg_io_grouping_type_store(struct scst_acg *acg, const cha
 			min_t(int, strlen(SCST_IO_GROUPING_AUTO_STR), count)) == 0) {
 		io_grouping_type = SCST_IO_GROUPING_AUTO;
 	} else if (strncasecmp(buf, SCST_IO_GROUPING_THIS_GROUP_ONLY_STR,
-			       min_t(int, strlen(SCST_IO_GROUPING_THIS_GROUP_ONLY_STR), count)) == 0) {
+			       min_t(int, strlen(SCST_IO_GROUPING_THIS_GROUP_ONLY_STR),
+				     count)) == 0) {
 		io_grouping_type = SCST_IO_GROUPING_THIS_GROUP_ONLY;
 	} else if (strncasecmp(buf, SCST_IO_GROUPING_NEVER_STR,
 			       min_t(int, strlen(SCST_IO_GROUPING_NEVER_STR), count)) == 0) {
@@ -1746,20 +1825,19 @@ static struct kobj_attribute scst_tgt_io_grouping_type =
 	__ATTR(io_grouping_type, 0644, scst_tgt_io_grouping_type_show,
 	       scst_tgt_io_grouping_type_store);
 
-static ssize_t __scst_acg_black_hole_show(struct scst_acg *acg, char *buf)
+static ssize_t __scst_acg_black_hole_show(const struct scst_acg *acg, char *buf)
 {
-	int t = acg->acg_black_hole_type;
+	int t = READ_ONCE(acg->acg_black_hole_type);
 
 	return sysfs_emit(buf, "%d\n", t);
 }
 
-static ssize_t __scst_acg_black_hole_store(struct scst_acg *acg, const char *buf, size_t count)
+SCST_KUNIT_VISIBLE
+ssize_t __scst_acg_black_hole_store(struct scst_acg *acg, const char *buf, size_t count)
 {
 	int res = 0;
 	int prev, t;
 	struct scst_session *sess;
-
-	prev = acg->acg_black_hole_type;
 
 	if (!buf || count == 0) {
 		res = 0;
@@ -1767,6 +1845,7 @@ static ssize_t __scst_acg_black_hole_store(struct scst_acg *acg, const char *buf
 	}
 
 	mutex_lock(&scst_mutex);
+	prev = READ_ONCE(acg->acg_black_hole_type);
 
 	BUILD_BUG_ON((SCST_ACG_BLACK_HOLE_NONE != 0) ||
 		     (SCST_ACG_BLACK_HOLE_CMD != 1) ||
@@ -1775,19 +1854,19 @@ static ssize_t __scst_acg_black_hole_store(struct scst_acg *acg, const char *buf
 		     (SCST_ACG_BLACK_HOLE_DATA_MCMD != 4));
 	switch (buf[0]) {
 	case '0':
-		acg->acg_black_hole_type = SCST_ACG_BLACK_HOLE_NONE;
+		WRITE_ONCE(acg->acg_black_hole_type, SCST_ACG_BLACK_HOLE_NONE);
 		break;
 	case '1':
-		acg->acg_black_hole_type = SCST_ACG_BLACK_HOLE_CMD;
+		WRITE_ONCE(acg->acg_black_hole_type, SCST_ACG_BLACK_HOLE_CMD);
 		break;
 	case '2':
-		acg->acg_black_hole_type = SCST_ACG_BLACK_HOLE_ALL;
+		WRITE_ONCE(acg->acg_black_hole_type, SCST_ACG_BLACK_HOLE_ALL);
 		break;
 	case '3':
-		acg->acg_black_hole_type = SCST_ACG_BLACK_HOLE_DATA_CMD;
+		WRITE_ONCE(acg->acg_black_hole_type, SCST_ACG_BLACK_HOLE_DATA_CMD);
 		break;
 	case '4':
-		acg->acg_black_hole_type = SCST_ACG_BLACK_HOLE_DATA_MCMD;
+		WRITE_ONCE(acg->acg_black_hole_type, SCST_ACG_BLACK_HOLE_DATA_MCMD);
 		break;
 	default:
 		PRINT_ERROR("%s: Requested action not understood: %s",
@@ -1796,7 +1875,7 @@ static ssize_t __scst_acg_black_hole_store(struct scst_acg *acg, const char *buf
 		goto out_unlock;
 	}
 
-	t = acg->acg_black_hole_type;
+	t = READ_ONCE(acg->acg_black_hole_type);
 
 	if (prev == t)
 		goto out_unlock;
@@ -1804,9 +1883,10 @@ static ssize_t __scst_acg_black_hole_store(struct scst_acg *acg, const char *buf
 	list_for_each_entry(sess, &acg->acg_sess_list, acg_sess_list_entry) {
 		int i;
 
+		WRITE_ONCE(sess->black_hole_type, t);
 		rcu_read_lock();
 		for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-			struct list_head *head = &sess->sess_tgt_dev_list[i];
+			const struct list_head *head = &sess->sess_tgt_dev_list[i];
 			struct scst_tgt_dev *tgt_dev;
 
 			list_for_each_entry_rcu(tgt_dev, head,
@@ -1832,8 +1912,8 @@ out:
 static ssize_t scst_tgt_black_hole_show(struct kobject *kobj, struct kobj_attribute *attr,
 					char *buf)
 {
-	struct scst_acg *acg;
-	struct scst_tgt *tgt;
+	const struct scst_acg *acg;
+	const struct scst_tgt *tgt;
 
 	tgt = container_of(kobj, struct scst_tgt, tgt_kobj);
 	acg = tgt->default_acg;
@@ -1897,7 +1977,8 @@ static int __scst_acg_process_cpu_mask_store(struct scst_tgt *tgt, struct scst_a
 		goto out;
 
 	/* Check if tgt and acg not already freed while we were coming here */
-	if (scst_check_tgt_acg_ptrs(tgt, acg) != 0)
+	res = scst_check_tgt_acg_ptrs(tgt, acg);
+	if (res != 0)
 		goto out_unlock;
 
 	cpumask_copy(&acg->acg_cpu_mask, cpu_mask);
@@ -1908,7 +1989,7 @@ static int __scst_acg_process_cpu_mask_store(struct scst_tgt *tgt, struct scst_a
 		rcu_read_lock();
 		for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
 			struct scst_tgt_dev *tgt_dev;
-			struct list_head *head = &sess->sess_tgt_dev_list[i];
+			const struct list_head *head = &sess->sess_tgt_dev_list[i];
 
 			list_for_each_entry_rcu(tgt_dev, head,
 						sess_tgt_dev_list_entry) {
@@ -2078,7 +2159,8 @@ static int scst_process_ini_group_mgmt_store(char *buffer, struct scst_tgt *tgt)
 		goto out_resume;
 
 	/* Check if our pointer is still alive */
-	if (scst_check_tgt_acg_ptrs(tgt, NULL) != 0)
+	res = scst_check_tgt_acg_ptrs(tgt, NULL);
+	if (res != 0)
 		goto out_unlock;
 
 	p = scst_get_next_lexem(&pp);
@@ -2205,15 +2287,29 @@ static int scst_process_tgt_enable_store(struct scst_tgt *tgt, bool enable)
 
 	TRACE_ENTRY();
 
-	/* Tgt protected by kobject reference */
+	/* Tgt memory protected by kobject reference */
 
 	TRACE_DBG("tgt %s, enable %d", tgt->tgt_name, enable);
+
+	res = scst_tgt_sysfs_work_begin(tgt);
+	if (res != 0) {
+		/*
+		 * Unregistration disables the target anyway, so a concurrent
+		 * disable has effectively succeeded; refuse only an enable.
+		 */
+		if (enable)
+			PRINT_WARNING("Ignoring stale enable of target %s: unregistration in progress",
+				      tgt->tgt_name);
+		else
+			res = 0;
+		goto out_put;
+	}
 
 	if (enable) {
 		if (tgt->rel_tgt_id == 0) {
 			res = gen_relative_target_port_id(&tgt->rel_tgt_id);
 			if (res != 0)
-				goto out_put;
+				goto out_work_end;
 			PRINT_INFO("Using autogenerated relative target id %d for target %s",
 				   tgt->rel_tgt_id, tgt->tgt_name);
 		} else {
@@ -2221,12 +2317,15 @@ static int scst_process_tgt_enable_store(struct scst_tgt *tgt, bool enable)
 				PRINT_ERROR("Relative target id %d is not unique",
 					    tgt->rel_tgt_id);
 				res = -EBADSLT;
-				goto out_put;
+				goto out_work_end;
 			}
 		}
 	}
 
 	res = tgt->tgtt->enable_target(tgt, enable);
+
+out_work_end:
+	scst_tgt_sysfs_work_end(tgt);
 
 out_put:
 	kobject_put(&tgt->tgt_kobj);
@@ -2321,10 +2420,23 @@ static int scst_process_rel_tgt_id_store(struct scst_sysfs_work_item *work)
 
 	TRACE_ENTRY();
 
-	/* tgt protected by kobject_get() */
+	/* tgt memory protected by kobject_get() */
 
 	TRACE_DBG("Trying to set relative target port id %d",
-		  (uint16_t)rel_tgt_id);
+		  (u16)rel_tgt_id);
+
+	/*
+	 * is_target_enabled() calls into the target driver, whose per-target
+	 * data is freed by tgtt->release() during unregistration, so a stale
+	 * queued work must not get past this point (cf.
+	 * scst_process_tgt_enable_store()).
+	 */
+	res = scst_tgt_sysfs_work_begin(tgt);
+	if (res != 0) {
+		PRINT_WARNING("Ignoring stale rel_tgt_id write for target %s: unregistration in progress",
+			      tgt->tgt_name);
+		goto out_put;
+	}
 
 	if (tgt->tgtt->is_target_enabled)
 		enabled = tgt->tgtt->is_target_enabled(tgt);
@@ -2334,9 +2446,9 @@ static int scst_process_rel_tgt_id_store(struct scst_sysfs_work_item *work)
 	if (enabled && rel_tgt_id != tgt->rel_tgt_id) {
 		if (!scst_is_relative_target_port_id_unique(rel_tgt_id, tgt)) {
 			PRINT_ERROR("Relative port id %d is not unique",
-				    (uint16_t)rel_tgt_id);
+				    (u16)rel_tgt_id);
 			res = -EBADSLT;
-			goto out_put;
+			goto out_work_end;
 		}
 	}
 
@@ -2345,13 +2457,16 @@ static int scst_process_rel_tgt_id_store(struct scst_sysfs_work_item *work)
 			goto set;
 
 		PRINT_ERROR("Invalid relative port id %d",
-			    (uint16_t)rel_tgt_id);
+			    (u16)rel_tgt_id);
 		res = -EINVAL;
-		goto out_put;
+		goto out_work_end;
 	}
 
 set:
-	tgt->rel_tgt_id = (uint16_t)rel_tgt_id;
+	tgt->rel_tgt_id = (u16)rel_tgt_id;
+
+out_work_end:
+	scst_tgt_sysfs_work_end(tgt);
 
 out_put:
 	kobject_put(&tgt->tgt_kobj);
@@ -2508,7 +2623,7 @@ static ssize_t scst_tgt_forward_dst_store(struct kobject *kobj, struct kobj_attr
 
 		rcu_read_lock();
 		for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-			struct list_head *head = &sess->sess_tgt_dev_list[i];
+			const struct list_head *head = &sess->sess_tgt_dev_list[i];
 			struct scst_tgt_dev *tgt_dev;
 
 			list_for_each_entry_rcu(tgt_dev, head, sess_tgt_dev_list_entry) {
@@ -2610,7 +2725,7 @@ static ssize_t scst_tgt_aen_disabled_store(struct kobject *kobj, struct kobj_att
 
 		rcu_read_lock();
 		for (i = 0; i < SESS_TGT_DEV_LIST_HASH_SIZE; i++) {
-			struct list_head *head = &sess->sess_tgt_dev_list[i];
+			const struct list_head *head = &sess->sess_tgt_dev_list[i];
 			struct scst_tgt_dev *tgt_dev;
 
 			list_for_each_entry_rcu(tgt_dev, head, sess_tgt_dev_list_entry) {
@@ -2761,7 +2876,7 @@ EXPORT_SYMBOL(scst_create_tgt_attr);
 static ssize_t scst_tgt_dif_capable_show(struct kobject *kobj, struct kobj_attribute *attr,
 					 char *buf)
 {
-	struct scst_tgt *tgt;
+	const struct scst_tgt *tgt;
 	ssize_t ret = 0;
 
 	TRACE_ENTRY();
@@ -2856,13 +2971,23 @@ static struct kobj_attribute scst_tgt_dif_checks_failed_attr =
 	__ATTR(dif_checks_failed, 0644, scst_tgt_dif_checks_failed_show,
 	       scst_tgt_dif_checks_failed_store);
 
+/*
+ * The attr parameter is a structure member or a name token, not an expression;
+ * parentheses would make its member access invalid.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_PRECEDENCE ; See the contract above. */
+/*
+ * attr is a generated identifier token; dir is a constant statistics index
+ * checked at compile time and read in generated callbacks.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_REUSE ; See the contract above. */
 #define SCST_TGT_SYSFS_STAT_ATTR(member_name, attr, dir, result_op)			\
 static int scst_tgt_sysfs_##attr##_show_work_fn(struct scst_sysfs_work_item *work)	\
 {											\
 	struct scst_tgt *tgt = work->tgt;						\
 	struct scst_session *sess;							\
 	int res;									\
-	uint64_t c = 0;									\
+	u64 c = 0;									\
 											\
 	BUILD_BUG_ON((unsigned int)(dir) >= ARRAY_SIZE(sess->io_stats));		\
 											\
@@ -2911,6 +3036,12 @@ out:											\
 static struct kobj_attribute scst_tgt_##attr##_attr =					\
 	__ATTR(attr, 0444, scst_tgt_sysfs_##attr##_show, NULL)
 
+/*
+ * This compile-time bounds assertion deliberately accepts the zero-valued
+ * SCST_DATA_UNKNOWN index; its macro, enumeration and array declaration are
+ * audited.
+ */
+/* cppcheck-suppress unsignedLessThanZero */
 SCST_TGT_SYSFS_STAT_ATTR(cmd_count, unknown_cmd_count, SCST_DATA_UNKNOWN, >> 0);
 SCST_TGT_SYSFS_STAT_ATTR(cmd_count, write_cmd_count, SCST_DATA_WRITE, >> 0);
 SCST_TGT_SYSFS_STAT_ATTR(io_byte_count, write_io_count_kb, SCST_DATA_WRITE, >> 10);
@@ -2953,6 +3084,7 @@ static struct attribute *scst_tgt_attrs[] = {
 ATTRIBUTE_GROUPS(scst_tgt);
 #endif
 
+/* checkpatch-suppress CONST_STRUCT ; Older kernels require mutable registration objects. */
 static struct kobj_type tgt_ktype = {
 	.sysfs_ops	= &scst_sysfs_ops,
 	.release	= scst_tgt_release,
@@ -3056,9 +3188,7 @@ out_nomem:
 	res = -ENOMEM;
 
 out_err:
-	mutex_unlock(&scst_mutex);
-	scst_tgt_sysfs_del(tgt);
-	mutex_lock(&scst_mutex);
+	scst_tgt_sysfs_abort(tgt);
 	goto out;
 }
 
@@ -3215,8 +3345,9 @@ static ssize_t scst_dev_sysfs_pr_file_name_store(struct kobject *kobj, struct ko
 		PRINT_ERROR("Unable to kasprintf() PR file name");
 		goto out;
 	}
-	p = pr_file_name;
-	strsep(&p, "\n"); /* strip trailing whitespace */
+	p = strchr(pr_file_name, '\n');
+	if (p)
+		*p = '\0';
 	if (pr_file_name[0] == '\0') {
 		kfree(pr_file_name);
 		pr_file_name = kasprintf(GFP_KERNEL, "%s/%s", SCST_PR_DIR,
@@ -3368,7 +3499,7 @@ static struct kobj_attribute dev_pr_state_attr =
 	       scst_dev_sysfs_pr_state_store);
 
 static int scst_process_dev_sysfs_threads_data_store(struct scst_device *dev, int threads_num,
-						     enum scst_dev_type_threads_pool_type threads_pool_type)
+						     enum scst_dev_type_threads_pool_type pool_type)
 {
 	int res = 0;
 	int oldtn = dev->threads_num;
@@ -3377,7 +3508,7 @@ static int scst_process_dev_sysfs_threads_data_store(struct scst_device *dev, in
 	TRACE_ENTRY();
 
 	TRACE_DBG("dev %p, threads_num %d, threads_pool_type %d",
-		  dev, threads_num, threads_pool_type);
+		  dev, threads_num, pool_type);
 
 	res = scst_suspend_activity(SCST_SUSPEND_TIMEOUT_USER);
 	if (res != 0)
@@ -3394,7 +3525,7 @@ static int scst_process_dev_sysfs_threads_data_store(struct scst_device *dev, in
 	scst_stop_dev_threads(dev);
 
 	dev->threads_num = threads_num;
-	dev->threads_pool_type = threads_pool_type;
+	dev->threads_pool_type = pool_type;
 
 	res = scst_create_dev_threads(dev);
 	if (res != 0)
@@ -3424,7 +3555,7 @@ static int scst_dev_sysfs_threads_data_store_work_fn(struct scst_sysfs_work_item
 }
 
 static ssize_t scst_dev_sysfs_check_threads_data(struct scst_device *dev, int threads_num,
-						 enum scst_dev_type_threads_pool_type threads_pool_type,
+						 enum scst_dev_type_threads_pool_type pool_type,
 						 bool *stop)
 {
 	int res = 0;
@@ -3440,7 +3571,7 @@ static ssize_t scst_dev_sysfs_check_threads_data(struct scst_device *dev, int th
 		goto out;
 	}
 
-	if (threads_num == dev->threads_num && threads_pool_type == dev->threads_pool_type) {
+	if (threads_num == dev->threads_num && pool_type == dev->threads_pool_type) {
 		*stop = true;
 		goto out;
 	}
@@ -3522,7 +3653,7 @@ static struct kobj_attribute dev_threads_num_attr =
 static ssize_t scst_dev_sysfs_threads_pool_type_show(struct kobject *kobj,
 						     struct kobj_attribute *attr, char *buf)
 {
-	struct scst_device *dev;
+	const struct scst_device *dev;
 	ssize_t ret;
 
 	TRACE_ENTRY();
@@ -3745,7 +3876,12 @@ static ssize_t scst_dev_block_show(struct kobject *kobj, struct kobj_attribute *
 	return ret;
 }
 
-static void scst_sysfs_ext_blocking_done(struct scst_device *dev, uint8_t *data, int len)
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=data */
+static void scst_sysfs_ext_blocking_done(struct scst_device *dev, u8 *data, int len)
 {
 	scst_event_queue_ext_blocking_done(dev, data, len);
 }
@@ -3979,6 +4115,7 @@ out:
 	TRACE_EXIT();
 }
 
+/* checkpatch-suppress CONST_STRUCT ; Older kernels require mutable registration objects. */
 static struct kobj_type scst_dev_ktype = {
 	.sysfs_ops = &scst_sysfs_ops,
 	.release = scst_sysfs_dev_release,
@@ -4078,7 +4215,7 @@ void scst_dev_sysfs_del(struct scst_device *dev)
 
 static ssize_t scst_dev_dif_mode_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	struct scst_device *dev;
+	const struct scst_device *dev;
 	ssize_t ret = 0;
 
 	TRACE_ENTRY();
@@ -4359,6 +4496,7 @@ static void scst_sysfs_tgt_dev_release(struct kobject *kobj)
 	TRACE_EXIT();
 }
 
+/* checkpatch-suppress CONST_STRUCT ; Older kernels require mutable registration objects. */
 static struct kobj_type scst_tgt_dev_ktype = {
 	.sysfs_ops = &scst_sysfs_ops,
 	.release = scst_sysfs_tgt_dev_release,
@@ -4450,11 +4588,11 @@ static ssize_t scst_sess_latency_show(struct kobject *kobj, struct kobj_attribut
 	int i, j, k;
 	long sz;
 	struct scst_lat_stat_entry *d;
-	uint64_t avg, stddev;
+	u64 avg, stddev;
 #ifdef SCST_MEASURE_CLOCK_CYCLES
-	uint64_t min, max, sumc = 0, sumsqc = 0;
+	u64 min, max, sumc = 0, sumsqc = 0;
 #else
-	uint64_t sum = 0, sumsq = 0;
+	u64 sum = 0, sumsq = 0;
 #endif
 	unsigned int count = 0, numst = 0;
 	u64 d_min_div_10, d_max_div_10, avg_div_10, stddev_div_10;
@@ -4605,7 +4743,7 @@ static int scst_sysfs_sess_get_active_commands(struct scst_session *sess)
 
 	rcu_read_lock();
 	for (t = SESS_TGT_DEV_LIST_HASH_SIZE - 1; t >= 0; t--) {
-		struct list_head *head = &sess->sess_tgt_dev_list[t];
+		const struct list_head *head = &sess->sess_tgt_dev_list[t];
 		struct scst_tgt_dev *tgt_dev;
 
 		list_for_each_entry_rcu(tgt_dev, head, sess_tgt_dev_list_entry)
@@ -4667,7 +4805,7 @@ static int scst_sysfs_sess_get_dif_checks_failed_work_fn(struct scst_sysfs_work_
 
 	rcu_read_lock();
 	for (t = SESS_TGT_DEV_LIST_HASH_SIZE - 1; t >= 0; t--) {
-		struct list_head *head = &sess->sess_tgt_dev_list[t];
+		const struct list_head *head = &sess->sess_tgt_dev_list[t];
 		struct scst_tgt_dev *tgt_dev;
 
 		list_for_each_entry_rcu(tgt_dev, head, sess_tgt_dev_list_entry) {
@@ -4742,7 +4880,7 @@ static int scst_sess_zero_dif_checks_failed(struct scst_sysfs_work_item *work)
 
 	rcu_read_lock();
 	for (t = SESS_TGT_DEV_LIST_HASH_SIZE - 1; t >= 0; t--) {
-		struct list_head *head = &sess->sess_tgt_dev_list[t];
+		const struct list_head *head = &sess->sess_tgt_dev_list[t];
 		struct scst_tgt_dev *tgt_dev;
 
 		list_for_each_entry_rcu(tgt_dev, head,
@@ -4815,12 +4953,17 @@ static ssize_t scst_sess_sysfs_initiator_name_show(struct kobject *kobj,
 static struct kobj_attribute session_initiator_name_attr =
 	__ATTR(initiator_name, 0444, scst_sess_sysfs_initiator_name_show, NULL);
 
+/*
+ * dir is a constant statistics index shared by generated show/store callbacks
+ * and compile-time bounds checks.
+ */
+/* checkpatch-suppress-macro MACRO_ARG_REUSE ; See the contract above. */
 #define SCST_SESS_SYSFS_STAT_ATTR(name, exported_name, dir, kb)					\
 static ssize_t scst_sess_sysfs_##exported_name##_show(struct kobject *kobj,			\
 						      struct kobj_attribute *attr, char *buf)	\
 {												\
 	struct scst_session *sess;								\
-	uint64_t v;										\
+	u64 v;										\
 												\
 	BUILD_BUG_ON(SCST_DATA_UNKNOWN != 0);							\
 	BUILD_BUG_ON(SCST_DATA_WRITE != 1);							\
@@ -4828,7 +4971,7 @@ static ssize_t scst_sess_sysfs_##exported_name##_show(struct kobject *kobj,			\
 	BUILD_BUG_ON(SCST_DATA_BIDI != 3);							\
 	BUILD_BUG_ON(SCST_DATA_NONE != 4);							\
 												\
-	BUILD_BUG_ON(dir >= SCST_DATA_DIR_MAX);							\
+	BUILD_BUG_ON((dir) >= SCST_DATA_DIR_MAX);						\
 												\
 	sess = container_of(kobj, struct scst_session, sess_kobj);				\
 	v = sess->io_stats[dir].name;								\
@@ -4844,7 +4987,7 @@ static ssize_t scst_sess_sysfs_##exported_name##_store(struct kobject *kobj,			\
 	struct scst_session *sess;								\
 	sess = container_of(kobj, struct scst_session, sess_kobj);				\
 	spin_lock_irq(&sess->sess_list_lock);							\
-	BUILD_BUG_ON(dir >= SCST_DATA_DIR_MAX);							\
+	BUILD_BUG_ON((dir) >= SCST_DATA_DIR_MAX);						\
 	sess->io_stats[dir].cmd_count = 0;							\
 	sess->io_stats[dir].io_byte_count = 0;							\
 	sess->io_stats[dir].unaligned_cmd_count = 0;						\
@@ -4923,6 +5066,7 @@ static void scst_sysfs_session_release(struct kobject *kobj)
 	TRACE_EXIT();
 }
 
+/* checkpatch-suppress CONST_STRUCT ; Older kernels require mutable registration objects. */
 static struct kobj_type scst_session_ktype = {
 	.sysfs_ops = &scst_sysfs_ops,
 	.release = scst_sysfs_session_release,
@@ -4933,6 +5077,11 @@ static struct kobj_type scst_session_ktype = {
 #endif
 };
 
+/*
+ * This macro supplies four separate latency-attribute array elements, not a
+ * comma expression.
+ */
+/* checkpatch-suppress-macro COMPLEX_MACRO ; See the contract above. */
 #define SCST_LAT_ATTRS(size)		\
 	&sess_lat_attr_n##size.attr,	\
 	&sess_lat_attr_r##size.attr,	\
@@ -5020,6 +5169,8 @@ static int scst_create_sess_luns_link(struct scst_session *sess)
 
 int scst_recreate_sess_luns_link(struct scst_session *sess)
 {
+	SCST_KUNIT_REDIRECT(scst_recreate_sess_luns_link, sess);
+
 	sysfs_remove_link(&sess->sess_kobj, "luns");
 	return scst_create_sess_luns_link(sess);
 }
@@ -5143,7 +5294,7 @@ static void scst_acg_dev_release(struct kobject *kobj)
 static ssize_t scst_lun_rd_only_show(struct kobject *kobj, struct kobj_attribute *attr,
 				     char *buf)
 {
-	struct scst_acg_dev *acg_dev;
+	const struct scst_acg_dev *acg_dev;
 
 	acg_dev = container_of(kobj, struct scst_acg_dev, acg_dev_kobj);
 
@@ -5165,6 +5316,7 @@ static struct attribute *acg_dev_attrs[] = {
 ATTRIBUTE_GROUPS(acg_dev);
 #endif
 
+/* checkpatch-suppress CONST_STRUCT ; Older kernels require mutable registration objects. */
 static struct kobj_type acg_dev_ktype = {
 	.sysfs_ops = &scst_sysfs_ops,
 	.release = scst_acg_dev_release,
@@ -5219,7 +5371,7 @@ int scst_acg_dev_sysfs_create(struct scst_acg_dev *acg_dev, struct kobject *pare
 	kobject_get(&acg_dev->dev->dev_kobj);
 
 	snprintf(acg_dev->acg_dev_link_name, sizeof(acg_dev->acg_dev_link_name),
-		 "export%u", acg_dev->dev->dev_exported_lun_num++);
+		 "export%u", (unsigned int)acg_dev->dev->dev_exported_lun_num++);
 
 	res = sysfs_create_link(acg_dev->dev->dev_exp_kobj, &acg_dev->acg_dev_kobj,
 				acg_dev->acg_dev_link_name);
@@ -5261,6 +5413,7 @@ static void scst_acg_release(struct kobject *kobj)
 	TRACE_EXIT();
 }
 
+/* checkpatch-suppress CONST_STRUCT ; Older kernels require mutable registration objects. */
 static struct kobj_type acg_ktype = {
 	.sysfs_ops = &scst_sysfs_ops,
 	.release = scst_acg_release,
@@ -5320,7 +5473,8 @@ static int scst_process_acg_ini_mgmt_store(char *buffer, struct scst_tgt *tgt,
 		goto out_resume;
 
 	/* Check if tgt and acg not already freed while we were coming here */
-	if (scst_check_tgt_acg_ptrs(tgt, acg) != 0)
+	res = scst_check_tgt_acg_ptrs(tgt, acg);
+	if (res != 0)
 		goto out_unlock;
 
 	switch (action) {
@@ -5454,7 +5608,7 @@ static struct kobj_attribute scst_acg_luns_mgmt =
 static ssize_t scst_acg_addr_method_show(struct kobject *kobj, struct kobj_attribute *attr,
 					 char *buf)
 {
-	struct scst_acg *acg;
+	const struct scst_acg *acg;
 
 	acg = container_of(kobj, struct scst_acg, acg_kobj);
 
@@ -5518,7 +5672,7 @@ static struct kobj_attribute scst_acg_io_grouping_type =
 static ssize_t scst_acg_black_hole_show(struct kobject *kobj, struct kobj_attribute *attr,
 					char *buf)
 {
-	struct scst_acg *acg;
+	const struct scst_acg *acg;
 
 	acg = container_of(kobj, struct scst_acg, acg_kobj);
 
@@ -5861,6 +6015,7 @@ static struct attribute *scst_devt_def_attrs[] = {
 ATTRIBUTE_GROUPS(scst_devt_def);
 #endif
 
+/* checkpatch-suppress CONST_STRUCT ; Older kernels require mutable registration objects. */
 static struct kobj_type scst_devt_ktype = {
 	.sysfs_ops = &scst_sysfs_ops,
 	.release = scst_devt_release,
@@ -5871,7 +6026,7 @@ static struct kobj_type scst_devt_ktype = {
 #endif
 };
 
-static char *scst_dev_params(struct scst_dev_type *devt)
+static char *scst_dev_params(const struct scst_dev_type *devt)
 {
 	char *p, *r;
 	const char *const *q;
@@ -5898,13 +6053,11 @@ static ssize_t scst_devt_mgmt_show(struct kobject *kobj, struct kobj_attribute *
 	static const char help[] =
 		"Usage: echo \"add_device device_name [parameters]\" >mgmt\n"
 		"       echo \"del_device device_name\" >mgmt\n"
-		"%s%s"
-		"%s"
-		"\n"
+		"%s%s%s\n"
 		"where parameters are one or more param_name=value pairs separated by ';'\n\n"
 		"%s%s%s%s%s%s%s%s%s\n";
 	struct scst_dev_type *devt;
-	char *p;
+	const char *p;
 	int res;
 
 	devt = container_of(kobj, struct scst_dev_type, devt_kobj);
@@ -5915,7 +6068,8 @@ static ssize_t scst_devt_mgmt_show(struct kobject *kobj, struct kobj_attribute *
 			 "       echo \"del_attribute <attribute> <value>\" >mgmt\n" : "",
 			 devt->dev_optional_attributes ?
 			 "       echo \"add_device_attribute device_name <attribute> <value>\" >mgmt\n"
-			 "       echo \"del_device_attribute device_name <attribute> <value>\" >mgmt\n" : "",
+			 "       echo \"del_device_attribute device_name <attribute> <value>\" >mgmt\n"
+			 : "",
 			 devt->mgmt_cmd_help ? devt->mgmt_cmd_help : "",
 			 devt->mgmt_cmd_help ? "\n" : "",
 			 p ?: "",
@@ -6057,7 +6211,8 @@ static ssize_t scst_devt_pass_through_mgmt_show(struct kobject *kobj, struct kob
 static int scst_process_devt_pass_through_mgmt_store(char *buffer, struct scst_dev_type *devt)
 {
 	int res = 0;
-	char *pp, *action, *devstr;
+	char *pp, *action;
+	const char *devstr;
 	unsigned int host, channel, id;
 	u64 lun;
 	struct scst_device *d, *dev = NULL;
@@ -6077,7 +6232,6 @@ static int scst_process_devt_pass_through_mgmt_store(char *buffer, struct scst_d
 
 	if (*scst_get_next_lexem(&pp) != '\0') {
 		PRINT_ERROR("%s", "Too many parameters");
-		res = -EINVAL;
 		goto out_syntax_err;
 	}
 
@@ -6301,7 +6455,8 @@ static ssize_t scst_dg_devs_mgmt_show(struct kobject *kobj, struct kobj_attribut
 static int scst_dg_devs_mgmt_store_work_fn(struct scst_sysfs_work_item *w)
 {
 	struct scst_dev_group *dg;
-	char *cmd, *p, *pp, *dev_name;
+	char *cmd, *p, *pp;
+	const char *dev_name;
 	int res;
 
 	TRACE_ENTRY();
@@ -6586,7 +6741,7 @@ static ssize_t scst_tg_state_show(struct kobject *kobj,
 				  struct kobj_attribute *attr,
 				  char *buf)
 {
-	struct scst_target_group *tg;
+	const struct scst_target_group *tg;
 	const char *n;
 
 	tg = container_of(kobj, struct scst_target_group, kobj);
@@ -6676,7 +6831,8 @@ static ssize_t scst_tg_mgmt_show(struct kobject *kobj,
 static int scst_tg_mgmt_store_work_fn(struct scst_sysfs_work_item *w)
 {
 	struct scst_target_group *tg;
-	char *cmd, *p, *pp, *target_name;
+	char *cmd, *p, *pp;
+	const char *target_name;
 	int res;
 
 	TRACE_ENTRY();
@@ -6798,7 +6954,8 @@ static ssize_t scst_dg_tgs_mgmt_show(struct kobject *kobj, struct kobj_attribute
 static int scst_dg_tgs_mgmt_store_work_fn(struct scst_sysfs_work_item *w)
 {
 	struct scst_dev_group *dg;
-	char *cmd, *p, *pp, *dev_name;
+	char *cmd, *p, *pp;
+	const char *dev_name;
 	int res;
 
 	TRACE_ENTRY();
@@ -6940,7 +7097,8 @@ static ssize_t scst_device_groups_mgmt_store(struct kobject *kobj,
 					     const char *buf, size_t count)
 {
 	int res;
-	char *p, *pp, *input, *group_name;
+	char *p, *pp, *input;
+	const char *group_name;
 
 	TRACE_ENTRY();
 
@@ -7169,6 +7327,11 @@ out:
 	return res;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=work */
 static int scst_threads_store_work_fn(struct scst_sysfs_work_item *work)
 {
 	return scst_process_threads_store(work->new_threads_num);
@@ -7707,6 +7870,7 @@ static void scst_sysfs_root_release(struct kobject *kobj)
 	complete_all(&scst_sysfs_root_release_completion);
 }
 
+/* checkpatch-suppress CONST_STRUCT ; Older kernels require mutable registration objects. */
 static struct kobj_type scst_sysfs_root_ktype = {
 	.sysfs_ops = &scst_sysfs_ops,
 	.release = scst_sysfs_root_release,
@@ -7725,10 +7889,10 @@ static DEFINE_MUTEX(scst_sysfs_user_info_mutex);
 
 /* All protected by scst_sysfs_user_info_mutex */
 static LIST_HEAD(scst_sysfs_user_info_list);
-static uint32_t scst_sysfs_info_cur_cookie;
+static u32 scst_sysfs_info_cur_cookie;
 
 /* scst_sysfs_user_info_mutex supposed to be held */
-static struct scst_sysfs_user_info *scst_sysfs_user_find_info(uint32_t cookie)
+static struct scst_sysfs_user_info *scst_sysfs_user_find_info(u32 cookie)
 {
 	struct scst_sysfs_user_info *info, *res = NULL;
 
@@ -7753,7 +7917,7 @@ static struct scst_sysfs_user_info *scst_sysfs_user_find_info(uint32_t cookie)
  *
  * Returns found entry or NULL.
  */
-struct scst_sysfs_user_info *scst_sysfs_user_get_info(uint32_t cookie)
+struct scst_sysfs_user_info *scst_sysfs_user_get_info(u32 cookie)
 {
 	struct scst_sysfs_user_info *res = NULL;
 

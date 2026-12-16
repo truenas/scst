@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  scst_disk.c
  *
@@ -55,9 +56,9 @@ struct disk_dh_priv {
 static int disk_attach(struct scst_device *dev)
 {
 	int res, rc;
-	uint8_t cmd[10];
+	u8 cmd[10];
 	const int buffer_size = 512;
-	uint8_t *buffer = NULL;
+	u8 *buffer = NULL;
 	int retries;
 	unsigned char sense_buffer[SCSI_SENSE_BUFFERSIZE];
 
@@ -105,7 +106,7 @@ static int disk_attach(struct scst_device *dev)
 		}
 	}
 	if (rc == 0) {
-		uint32_t sector_size = get_unaligned_be32(&buffer[4]);
+		u32 sector_size = get_unaligned_be32(&buffer[4]);
 
 		if (sector_size == 0)
 			dev->block_shift = DISK_DEF_BLOCK_SHIFT;
@@ -158,7 +159,7 @@ static int disk_attach(struct scst_device *dev)
 		}
 	}
 	if (rc == 0) {
-		int32_t serial_length = get_unaligned_be16(&buffer[2]);
+		s32 serial_length = get_unaligned_be16(&buffer[2]);
 
 		/*
 		 * Store serial in a disk_dh_priv struct on dh_priv.
@@ -269,10 +270,15 @@ static void disk_write_pr_dump(struct scst_device *dev)
 	ssize_t written;
 	loff_t pos = 0;
 
-	f = filp_open(priv->pr_dump_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	f = scst_filp_open(priv->pr_dump_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 	if (IS_ERR(f)) {
+		/*
+		 * Keep numeric error output on supported kernels without the %pe formatter.
+		 */
+		/* coccinelle-suppress-begin ptr_err_to_pe ; See the contract above. */
 		PRINT_ERROR("%s: failed to open PR dump file %s: %ld",
 			    dev->virt_name, priv->pr_dump_path, PTR_ERR(f));
+		/* coccinelle-suppress-end ptr_err_to_pe */
 		return;
 	}
 
@@ -286,7 +292,7 @@ static void disk_write_pr_dump(struct scst_device *dev)
 		PRINT_ERROR("%s: short write to PR dump file %s: %zd/%zd",
 			    dev->virt_name, priv->pr_dump_path, written,
 			    priv->pr_dump_len);
-		rc = kern_path(priv->pr_dump_path, 0, &fpath);
+		rc = scst_kern_path(priv->pr_dump_path, 0, &fpath);
 		if (!rc)
 			scst_vfs_unlink_and_put(&fpath);
 		else
@@ -306,7 +312,7 @@ static void disk_pre_unregister(struct scst_device *dev)
 
 static void disk_detach(struct scst_device *dev)
 {
-	struct disk_dh_priv *priv = dev->dh_priv;
+	const struct disk_dh_priv *priv = dev->dh_priv;
 
 	if (!priv)
 		return;
@@ -324,7 +330,7 @@ static void disk_detach(struct scst_device *dev)
 
 static int disk_parse(struct scst_cmd *cmd)
 {
-	struct scst_tgt *tgt = cmd->tgt;
+	const struct scst_tgt *tgt = cmd->tgt;
 	int res = SCST_CMD_STATE_DEFAULT, rc;
 
 	rc = scst_sbc_generic_parse(cmd);
@@ -350,6 +356,8 @@ out:
 	return res;
 }
 
+/* scst_block_generic_dev_done requires this mutable command callback type. */
+/* cppcheck-suppress constParameterCallback symbolName=cmd */
 static void disk_set_block_shift(struct scst_cmd *cmd, int block_shift)
 {
 	struct scst_device *dev = cmd->dev;
@@ -417,7 +425,7 @@ struct disk_work {
 	struct completion disk_work_cmpl;
 	int result;
 	unsigned int left;
-	int64_t save_lba;
+	s64 save_lba;
 	int save_len;
 	struct scatterlist *save_sg;
 	int save_sg_cnt;
@@ -460,7 +468,7 @@ out_complete:
 /* Executes command and split CDB, if necessary */
 static enum scst_exec_res disk_exec(struct scst_cmd *cmd)
 {
-	struct scst_tgt *tgt = cmd->tgt;
+	const struct scst_tgt *tgt = cmd->tgt;
 	enum scst_exec_res res;
 	int rc;
 	struct disk_work work;
@@ -494,7 +502,7 @@ static enum scst_exec_res disk_exec(struct scst_cmd *cmd)
 	 * If we are passing thru a INQUIRY VPD=0x83 (device identification) then
 	 * we will call scst_replace_port_info on success in scst_pass_through_cmd_done.
 	 * This will run in interrupt context, so we should not perform operations that
-	 * involve mutexes.  Call scst_lookup_tg_id here intead and save the output.
+	 * involve mutexes.  Call scst_lookup_tg_id here instead and save the output.
 	 */
 	if (unlikely(scst_cmd_inquired_dev_ident(cmd)))
 		cmd->tg_id = scst_lookup_tg_id(dev, tgt);

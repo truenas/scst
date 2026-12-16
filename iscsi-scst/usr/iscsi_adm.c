@@ -1,4 +1,11 @@
 /*
+ * The existing GPL notice does not name a version; do not invent an only/or-
+ * later version grant. Defer SPDX conversion pending provenance/maintainer
+ * resolution; this exception covers only the missing tag in this exact existing
+ * source.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
+/*
  *  iscsi_adm - manage iSCSI-SCST Target software.
  *
  *  Copyright (C) 2004 - 2005 FUJITA Tomonori <tomof@acm.org>
@@ -32,12 +39,18 @@
 #include "iscsid.h"
 #include "iscsi_adm.h"
 
+/*
+ * Userspace/shared protocol constants cannot depend on the kernel BIT macro;
+ * preserve the original int or unsigned-int width.
+ */
+/* checkpatch-suppress-begin BIT_MACRO ; See the contract above. */
 #define	SET_TARGET	(1 << 0)
 #define	SET_SESSION	(1 << 1)
 #define	SET_CONNECTION	(1 << 2)
 #define	SET_USER	(1 << 4)
+/* checkpatch-suppress-end BIT_MACRO */
 
-typedef int (user_handle_fn_t)(struct iscsi_adm_req *req, char *user, char *pass);
+typedef int (user_handle_fn_t)(struct iscsi_adm_req *req, const char *user, const char *pass);
 
 enum iscsi_adm_op {
 	OP_NEW,
@@ -48,7 +61,7 @@ enum iscsi_adm_op {
 
 static const char program_name[] = "iscsi-scst-adm";
 
-static struct option const long_options[] = {
+static const struct option long_options[] = {
 	{"op", required_argument, NULL, 'o'},
 	{"tid", required_argument, NULL, 't'},
 	{"sid", required_argument, NULL, 's'},
@@ -62,62 +75,61 @@ static struct option const long_options[] = {
 
 static void usage(int status)
 {
-	if (status != 0)
+	if (status != 0) {
 		fprintf(stderr, "Try `%s --help' for more information.\n", program_name);
-	else {
+	} else {
 		printf("Usage: %s [OPTION]\n", program_name);
-		printf("\
-iSCSI-SCST Target Administration Utility.\n\
-\n\
-  --op new --tid=[id] --params Name=[name]\n\
-                        add a new target with [id]. [id] must not be zero.\n\
-  --op delete --tid=[id]\n\
-                        delete specific target with [id]. The target must\n\
-                        have no active sessions.\n\
-  --op show --tid=[id]\n\
-                        show target parameters of target with [id].\n\
-  --op show --tid=[id] --sid=[sid]\n\
-                        show iSCSI parameters in effect for session [sid]. If\n\
-                        [sid] is \"0\" (zero), the configured parameters\n\
-                        will be displayed.\n\
-  --op show --tid=[id] --user\n\
-                        show list of Discovery (--tid omitted / id=0 (zero))\n\
-                        or target CHAP accounts.\n\
-  --op show --tid=[id] --user --params=[user]=[name]\n\
-                        show CHAP account information. [user] can be\n\
-                        \"IncomingUser\" or \"OutgoingUser\". If --tid is\n\
-                        omitted / id=0 (zero), [user] is treated as Discovery\n\
-                        user.\n\
-  --op delete --tid=[id] --sid=[sid] --cid=[cid]\n\
-                        delete specific connection with [cid] in a session\n\
-                        with [sid] that the target with [id] has.\n\
-                        If the session has no connections after\n\
-                        the operation, the session will be deleted\n\
-                        automatically.\n\
-  --op update --tid=[id] --params=key1=value1,key2=value2,...\n\
-                        change iSCSI target parameters of specific\n\
-                        target with [id]. You can use parameters in iscsi-scstd.conf\n\
-                        as a key.\n\
-  --op new --tid=[id] --user --params=[user]=[name],Password=[pass]\n\
-                        add a new account with [pass] for specific target.\n\
-                        [user] could be [IncomingUser] or [OutgoingUser].\n\
-                        If you don't specify a target (omit --tid option),\n\
-                        you add a new account for discovery sessions.\n\
-  --op delete --tid=[id] --user --params=[user]=[name]\n\
-                        delete specific account having [name] of specific\n\
-                        target. [user] could be [IncomingUser] or\n\
-                        [OutgoingUser].\n\
-                        If you don't specify a target (omit --tid option),\n\
-                        you delete the account for discovery sessions.\n\
-  --version             display version and exit\n\
-  --help                display this help and exit\n\
-\n\
-Report bugs to <scst-devel@lists.sourceforge.net>.\n");
+		printf("iSCSI-SCST Target Administration Utility.\n"
+		       "\n"
+		       "  --op new --tid=[id] --params Name=[name]\n"
+		       "                        add a new target with [id]. [id] must not be zero.\n"
+		       "  --op delete --tid=[id]\n"
+		       "                        delete specific target with [id]. The target must\n"
+		       "                        have no active sessions.\n"
+		       "  --op show --tid=[id]\n"
+		       "                        show target parameters of target with [id].\n"
+		       "  --op show --tid=[id] --sid=[sid]\n"
+		       "                        show iSCSI parameters in effect for session [sid]. If\n"
+		       "                        [sid] is \"0\" (zero), the configured parameters\n"
+		       "                        will be displayed.\n"
+		       "  --op show --tid=[id] --user\n"
+		       "                        show list of Discovery (--tid omitted / id=0 (zero))\n"
+		       "                        or target CHAP accounts.\n"
+		       "  --op show --tid=[id] --user --params=[user]=[name]\n"
+		       "                        show CHAP account information. [user] can be\n"
+		       "                        \"IncomingUser\" or \"OutgoingUser\". If --tid is\n"
+		       "                        omitted / id=0 (zero), [user] is treated as Discovery\n"
+		       "                        user.\n"
+		       "  --op delete --tid=[id] --sid=[sid] --cid=[cid]\n"
+		       "                        delete specific connection with [cid] in a session\n"
+		       "                        with [sid] that the target with [id] has.\n"
+		       "                        If the session has no connections after\n"
+		       "                        the operation, the session will be deleted\n"
+		       "                        automatically.\n"
+		       "  --op update --tid=[id] --params=key1=value1,key2=value2,...\n"
+		       "                        change iSCSI target parameters of specific\n"
+		       "                        target with [id]. You can use parameters in iscsi-scstd.conf\n"
+		       "                        as a key.\n"
+		       "  --op new --tid=[id] --user --params=[user]=[name],Password=[pass]\n"
+		       "                        add a new account with [pass] for specific target.\n"
+		       "                        [user] could be [IncomingUser] or [OutgoingUser].\n"
+		       "                        If you don't specify a target (omit --tid option),\n"
+		       "                        you add a new account for discovery sessions.\n"
+		       "  --op delete --tid=[id] --user --params=[user]=[name]\n"
+		       "                        delete specific account having [name] of specific\n"
+		       "                        target. [user] could be [IncomingUser] or\n"
+		       "                        [OutgoingUser].\n"
+		       "                        If you don't specify a target (omit --tid option),\n"
+		       "                        you delete the account for discovery sessions.\n"
+		       "  --version             display version and exit\n"
+		       "  --help                display this help and exit\n"
+		       "\n"
+		       "Report bugs to <scst-devel@lists.sourceforge.net>.\n");
 	}
 	exit(status == 0 ? 0 : -1);
 }
 
-static int str_to_op(char *str)
+static int str_to_op(const char *str)
 {
 	int op;
 
@@ -135,7 +147,7 @@ static int str_to_op(char *str)
 	return op;
 }
 
-static int iscsid_request_send(int fd, struct iscsi_adm_req *req)
+static int iscsid_request_send(int fd, const struct iscsi_adm_req *req)
 {
 	int err, ret;
 
@@ -145,16 +157,17 @@ static int iscsid_request_send(int fd, struct iscsi_adm_req *req)
 
 	if (ret != sizeof(*req)) {
 		err = (ret < 0) ? -errno : -EIO;
-		fprintf(stderr, "%s failed: written %d, to write %d, "
-			"error: %s\n", __func__, ret, err, strerror(-err));
-	} else
+		fprintf(stderr, "%s failed: written %d, to write %d, error: %s\n",
+			__func__, ret, err, strerror(-err));
+	} else {
 		err = 0;
+	}
 
 	return err;
 }
 
 static int iscsid_response_recv(int fd, struct iscsi_adm_req *req, void *rsp_data,
-			      int rsp_data_sz)
+				int rsp_data_sz)
 {
 	int err, ret;
 	struct iovec iov[2];
@@ -173,15 +186,16 @@ static int iscsid_response_recv(int fd, struct iscsi_adm_req *req, void *rsp_dat
 		err = (ret < 0) ? -errno : -EIO;
 		fprintf(stderr, "readv failed: read %d instead of %d (%s)\n",
 			ret, (int)(sizeof(rsp) + sizeof(*req)), strerror(-err));
-	} else
+	} else {
 		err = rsp.err;
+	}
 
 	if (!err && rsp_data_sz && rsp_data) {
 		ret = read(fd, rsp_data, rsp_data_sz);
 		if (ret != rsp_data_sz) {
 			err = (ret < 0) ? -errno : -EIO;
 			fprintf(stderr, "read failed: read %d instead of %d (%s)\n",
-				 ret, (int)rsp_data_sz, strerror(-err));
+				ret, (int)rsp_data_sz, strerror(-err));
 		}
 	}
 
@@ -202,9 +216,9 @@ static int iscsid_connect(void)
 
 	memset(&addr, 0, sizeof(addr));
 	addr.sun_family = AF_LOCAL;
-	memcpy((char *) &addr.sun_path + 1, ISCSI_ADM_NAMESPACE, strlen(ISCSI_ADM_NAMESPACE));
+	memcpy((char *)&addr.sun_path + 1, ISCSI_ADM_NAMESPACE, strlen(ISCSI_ADM_NAMESPACE));
 
-	if (connect(fd, (struct sockaddr *) &addr, sizeof(addr))) {
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr))) {
 		close(fd);
 		fd = -errno;
 		fprintf(stderr, "Unable to connect to iscsid: %s\n",
@@ -217,16 +231,18 @@ out:
 }
 
 static int iscsid_request(struct iscsi_adm_req *req, void *rsp_data,
-			int rsp_data_sz)
+			  int rsp_data_sz)
 {
-	int fd = -1, err = -EIO;
+	int fd, err;
 
-	if ((fd = iscsid_connect()) < 0) {
+	fd = iscsid_connect();
+	if (fd < 0) {
 		err = fd;
 		goto out_close;
 	}
 
-	if ((err = iscsid_request_send(fd, req)) < 0)
+	err = iscsid_request_send(fd, req);
+	if (err < 0)
 		goto out_report;
 
 	err = iscsid_response_recv(fd, req, rsp_data, rsp_data_sz);
@@ -245,11 +261,11 @@ out_close:
 	return err;
 }
 
-static void show_iscsi_params(int type, struct iscsi_param *param)
+static void show_iscsi_params(int type, const struct iscsi_param *param)
 {
-	int i, nr, len;
-	char buf[1024], *p;
-	struct iscsi_key *keys;
+	int i, nr;
+	char buf[1024];
+	const struct iscsi_key *keys;
 
 	if (type == key_session) {
 		nr = session_key_last;
@@ -260,8 +276,11 @@ static void show_iscsi_params(int type, struct iscsi_param *param)
 	}
 
 	for (i = 0; i < nr; i++) {
+		int len;
+		char *p;
+
 		memset(buf, 0, sizeof(buf));
-		strlcpy(buf, keys[i].name, sizeof(buf));
+		iscsi_strscpy(buf, keys[i].name, sizeof(buf));
 		len = strlen(buf);
 		p = buf + len;
 		*p++ = '=';
@@ -280,11 +299,13 @@ static int parse_trgt_params(struct msg_trgt *msg, char *params)
 
 		if (!*p)
 			continue;
-		if (!(q = strchr(p, '=')))
+		q = strchr(p, '=');
+		if (!q)
 			continue;
 		*q++ = '\0';
 
-		if (!((idx = params_index_by_name(p, target_keys)) < 0)) {
+		idx = params_index_by_name(p, target_keys);
+		if (idx >= 0) {
 			if (params_str_to_val(target_keys, idx, q, &val)) {
 				fprintf(stderr,
 					"Invalid %s value \"%s\".\n",
@@ -299,7 +320,8 @@ static int parse_trgt_params(struct msg_trgt *msg, char *params)
 			continue;
 		}
 
-		if (!((idx = params_index_by_name(p, session_keys)) < 0)) {
+		idx = params_index_by_name(p, session_keys);
+		if (idx >= 0) {
 			if (params_str_to_val(session_keys, idx, q, &val)) {
 				fprintf(stderr,
 					"Invalid %s value \"%s\".\n",
@@ -334,9 +356,9 @@ static int trgt_handle(int op, u32 set, u32 tid, char *params)
 	switch (op) {
 	case OP_NEW:
 	{
-		char *p = params;
+		char *p = params ? strchr(params, '=') : NULL;
 
-		if (!params || !(p = strchr(params, '='))) {
+		if (!p) {
 			fprintf(stderr, "Target name required\n");
 			err = -EINVAL;
 			goto out;
@@ -348,7 +370,7 @@ static int trgt_handle(int op, u32 set, u32 tid, char *params)
 			goto out;
 		}
 		req.rcmnd = C_TRGT_NEW;
-		strlcpy(req.u.trgt.name, p, sizeof(req.u.trgt.name));
+		iscsi_strscpy(req.u.trgt.name, p, sizeof(req.u.trgt.name));
 		break;
 	}
 	case OP_DELETE:
@@ -356,7 +378,8 @@ static int trgt_handle(int op, u32 set, u32 tid, char *params)
 		break;
 	case OP_UPDATE:
 		req.rcmnd = C_TRGT_UPDATE;
-		if ((err = parse_trgt_params(&req.u.trgt, params)) < 0)
+		err = parse_trgt_params(&req.u.trgt, params);
+		if (err < 0)
 			goto out;
 		break;
 	case OP_SHOW:
@@ -414,7 +437,8 @@ static int parse_user_params(char *params, u32 *auth_dir, char **user,
 		if (!*p)
 			continue;
 
-		if (!(q = strchr(p, '=')))
+		q = strchr(p, '=');
+		if (!q)
 			continue;
 		*q++ = '\0';
 		if (isspace(*q))
@@ -447,7 +471,7 @@ static int parse_user_params(char *params, u32 *auth_dir, char **user,
 	return 0;
 }
 
-static void show_account(int auth_dir, char *user, char *pass)
+static void show_account(int auth_dir, const char *user, const char *pass)
 {
 	char buf[(ISCSI_NAME_LEN  + 1) * 2] = {0};
 
@@ -459,12 +483,12 @@ static void show_account(int auth_dir, char *user, char *pass)
 	       "Incoming" : "Outgoing", buf);
 }
 
-static int user_handle_show_user(struct iscsi_adm_req *req, char *user)
+static int user_handle_show_user(struct iscsi_adm_req *req, const char *user)
 {
 	int err;
 
 	req->rcmnd = C_ACCT_SHOW;
-	strlcpy(req->u.acnt.u.user.name, user, sizeof(req->u.acnt.u.user.name));
+	iscsi_strscpy(req->u.acnt.u.user.name, user, sizeof(req->u.acnt.u.user.name));
 
 	err = iscsid_request(req, NULL, 0);
 	if (!err)
@@ -527,7 +551,7 @@ static int user_handle_show_list(struct iscsi_adm_req *req)
 	return err;
 }
 
-static int user_handle_show(struct iscsi_adm_req *req, char *user, char *pass)
+static int user_handle_show(struct iscsi_adm_req *req, const char *user, const char *pass)
 {
 	if (pass)
 		fprintf(stderr, "Ignoring specified password\n");
@@ -538,7 +562,7 @@ static int user_handle_show(struct iscsi_adm_req *req, char *user, char *pass)
 		return user_handle_show_list(req);
 }
 
-static int user_handle_new(struct iscsi_adm_req *req, char *user, char *pass)
+static int user_handle_new(struct iscsi_adm_req *req, const char *user, const char *pass)
 {
 	if (!user || !pass) {
 		fprintf(stderr, "Username and password must be specified\n");
@@ -547,13 +571,13 @@ static int user_handle_new(struct iscsi_adm_req *req, char *user, char *pass)
 
 	req->rcmnd = C_ACCT_NEW;
 
-	strlcpy(req->u.acnt.u.user.name, user, sizeof(req->u.acnt.u.user.name));
-	strlcpy(req->u.acnt.u.user.pass, pass, sizeof(req->u.acnt.u.user.pass));
+	iscsi_strscpy(req->u.acnt.u.user.name, user, sizeof(req->u.acnt.u.user.name));
+	iscsi_strscpy(req->u.acnt.u.user.pass, pass, sizeof(req->u.acnt.u.user.pass));
 
 	return iscsid_request(req, NULL, 0);
 }
 
-static int user_handle_del(struct iscsi_adm_req *req, char *user, char *pass)
+static int user_handle_del(struct iscsi_adm_req *req, const char *user, const char *pass)
 {
 	if (!user) {
 		fprintf(stderr, "Username must be specified\n");
@@ -565,7 +589,7 @@ static int user_handle_del(struct iscsi_adm_req *req, char *user, char *pass)
 
 	req->rcmnd = C_ACCT_DEL;
 
-	strlcpy(req->u.acnt.u.user.name, user, sizeof(req->u.acnt.u.user.name));
+	iscsi_strscpy(req->u.acnt.u.user.name, user, sizeof(req->u.acnt.u.user.name));
 
 	return iscsid_request(req, NULL, 0);
 }
@@ -592,8 +616,8 @@ static int user_handle(int op, u32 set, u32 tid, char *params)
 	if (err)
 		goto out;
 
-	if ((op >= sizeof(user_handle_fn)/sizeof(user_handle_fn[0])) ||
-	    ((fn = user_handle_fn[op]) == NULL)) {
+	fn = op < ARRAY_SIZE(user_handle_fn) ? user_handle_fn[op] : NULL;
+	if (!fn) {
 		fprintf(stderr, "Unsupported\n");
 		goto out;
 	}

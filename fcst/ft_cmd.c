@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2010 Cisco Systems, Inc.
  *
@@ -143,6 +144,12 @@ static void ft_cmd_done(struct ft_cmd *fcmd)
 /*
  * Free command - callback from SCST.
  */
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=cmd */
+/* cppcheck-suppress constParameterPointer symbolName=cmd */
 void ft_cmd_free(struct scst_cmd *cmd)
 {
 	struct ft_cmd *fcmd = scst_cmd_get_tgt_priv(cmd);
@@ -341,6 +348,12 @@ void ft_cmd_timeout(struct scst_cmd *cmd)
 /*
  * Send TX_RDY (transfer ready).
  */
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=cmd */
+/* cppcheck-suppress constParameterPointer symbolName=cmd */
 int ft_send_xfer_rdy(struct scst_cmd *cmd)
 {
 	struct ft_cmd *fcmd;
@@ -406,7 +419,11 @@ static void ft_send_resp_status(struct fc_frame *rx_fp, u32 status,
 	struct fcp_resp_rsp_info *info;
 	struct fc_lport *lport;
 
+	if (fr_len(rx_fp) < sizeof(*fh))
+		return;
 	fh = fc_frame_header_get(rx_fp);
+	if (!fh)
+		return;
 	FT_IO_DBG("FCP error response: did %x oxid %x status %x code %x\n",
 		  ntoh24(fh->fh_s_id), ntohs(fh->fh_ox_id), status, code);
 	lport = fr_dev(rx_fp);

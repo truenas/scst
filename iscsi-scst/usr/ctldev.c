@@ -1,4 +1,8 @@
 /*
+ * Retain the original licensing text; SPDX conversion requires a separate license audit.
+ */
+/* checkpatch-suppress-file SPDX_LICENSE_TAG ; See the contract above. */
+/*
  *  Copyright (C) 2004 - 2005 FUJITA Tomonori <tomof@acm.org>
  *  Copyright (C) 2007 - 2018 Vladislav Bolkhovitin
  *  Copyright (C) 2007 - 2018 Western Digital Corporation
@@ -45,12 +49,12 @@ int kernel_open(void)
 	err = ioctl(ctlfd, REGISTER_USERD, &reg);
 	if (err != 0) {
 		err = -errno;
-		log_error("Unable to register: %s. Incompatible version of the "
-			"kernel module?\n", strerror(errno));
+		log_error("Unable to register: %s. Incompatible version of the kernel module?\n",
+			  strerror(errno));
 		goto out_close;
 	} else {
 		log_debug(0, "max_data_seg_len %d, max_queued_cmds %d",
-			reg.max_data_seg_len, reg.max_queued_cmds);
+			  reg.max_data_seg_len, reg.max_queued_cmds);
 		iscsi_init_params.max_data_seg_len = reg.max_data_seg_len;
 		iscsi_init_params.max_queued_cmds = reg.max_queued_cmds;
 	}
@@ -74,8 +78,8 @@ int kernel_target_create(struct target *target, u32 *tid, u32 cookie)
 	struct iscsi_kern_attr *kern_attrs;
 
 	memset(&info, 0, sizeof(info));
-	strlcpy(info.name, target->name, sizeof(info.name));
-	info.tid = (tid != NULL) ? *tid : 0;
+	iscsi_strscpy(info.name, target->name, sizeof(info.name));
+	info.tid = tid ? *tid : 0;
 	info.cookie = cookie;
 
 	/*
@@ -104,7 +108,7 @@ int kernel_target_create(struct target *target, u32 *tid, u32 cookie)
 	}
 
 	kern_attrs = calloc(info.attrs_num, sizeof(*kern_attrs));
-	if (kern_attrs == NULL) {
+	if (!kern_attrs) {
 		err = -ENOMEM;
 		goto out;
 	}
@@ -113,65 +117,66 @@ int kernel_target_create(struct target *target, u32 *tid, u32 cookie)
 	i = 0;
 
 	kern_attrs[i].mode = 0644;
-	strlcpy(kern_attrs[i].name, ISCSI_PER_PORTAL_ACL_ATTR_NAME,
-		sizeof(ISCSI_PER_PORTAL_ACL_ATTR_NAME));
+	iscsi_strscpy(kern_attrs[i].name, ISCSI_PER_PORTAL_ACL_ATTR_NAME,
+		      sizeof(ISCSI_PER_PORTAL_ACL_ATTR_NAME));
 	i++;
 
 	kern_attrs[i].mode = 0644;
-	strlcpy(kern_attrs[i].name, ISCSI_TARGET_REDIRECTION_ATTR_NAME,
-		sizeof(ISCSI_TARGET_REDIRECTION_ATTR_NAME));
+	iscsi_strscpy(kern_attrs[i].name, ISCSI_TARGET_REDIRECTION_ATTR_NAME,
+		      sizeof(ISCSI_TARGET_REDIRECTION_ATTR_NAME));
 	i++;
 
 	kern_attrs[i].mode = 0644;
-	strlcpy(kern_attrs[i].name, ISCSI_TARGET_ALIAS_ATTR_NAME,
-		sizeof(ISCSI_TARGET_ALIAS_ATTR_NAME));
+	iscsi_strscpy(kern_attrs[i].name, ISCSI_TARGET_ALIAS_ATTR_NAME,
+		      sizeof(ISCSI_TARGET_ALIAS_ATTR_NAME));
 	i++;
 
 	for (j = 0; j < session_key_last; j++) {
 		if (!session_keys[j].show_in_sysfs)
 			continue;
 		kern_attrs[i].mode = 0644;
-		strlcpy(kern_attrs[i].name, session_keys[j].name,
-			sizeof(kern_attrs[i].name));
+		iscsi_strscpy(kern_attrs[i].name, session_keys[j].name,
+			      sizeof(kern_attrs[i].name));
 		i++;
 	}
 	for (j = 0; j < target_key_last; j++) {
 		if (!target_keys[j].show_in_sysfs)
 			continue;
 		kern_attrs[i].mode = 0644;
-		strlcpy(kern_attrs[i].name, target_keys[j].name,
-			sizeof(kern_attrs[i].name));
+		iscsi_strscpy(kern_attrs[i].name, target_keys[j].name,
+			      sizeof(kern_attrs[i].name));
 		i++;
 	}
 	list_for_each_entry(user, &target->target_in_accounts, ulist) {
 		kern_attrs[i].mode = user->sysfs_mode;
-		strlcpy(kern_attrs[i].name, user->sysfs_name,
-			sizeof(kern_attrs[i].name));
+		iscsi_strscpy(kern_attrs[i].name, user->sysfs_name,
+			      sizeof(kern_attrs[i].name));
 		i++;
 	}
 	list_for_each_entry(user, &target->target_out_accounts, ulist) {
 		kern_attrs[i].mode = user->sysfs_mode;
-		strlcpy(kern_attrs[i].name, user->sysfs_name,
-			sizeof(kern_attrs[i].name));
+		iscsi_strscpy(kern_attrs[i].name, user->sysfs_name,
+			      sizeof(kern_attrs[i].name));
 		i++;
 	}
 	list_for_each_entry(portal, &target->allowed_portals, ulist) {
 		kern_attrs[i].mode = portal->sysfs_mode;
-		strlcpy(kern_attrs[i].name, portal->sysfs_name,
-			sizeof(kern_attrs[i].name));
+		iscsi_strscpy(kern_attrs[i].name, portal->sysfs_name,
+			      sizeof(kern_attrs[i].name));
 		i++;
 	}
 
 	log_debug(1, "Adding target %s (attrs_num %d)", target->name,
-		info.attrs_num);
+		  info.attrs_num);
 
-	if ((err = ioctl(ctrl_fd, ADD_TARGET, &info)) < 0) {
+	err = ioctl(ctrl_fd, ADD_TARGET, &info);
+	if (err < 0) {
 		err = -errno;
 		log_error("Can't create target %s: %s\n", target->name,
-			strerror(errno));
+			  strerror(errno));
 	} else {
 		target->tid = err;
-		if (tid != NULL)
+		if (tid)
 			*tid = err;
 		err = 0;
 	}
@@ -200,20 +205,19 @@ int kernel_target_destroy(u32 tid, u32 cookie)
 	return res;
 }
 
-
-int kernel_attr_add(struct target *target, const char *name, u32 mode,
-	u32 cookie)
+int kernel_attr_add(const struct target *target, const char *name, u32 mode,
+		    u32 cookie)
 {
 	struct iscsi_kern_attr_info info;
 	int res;
 
 	memset(&info, 0, sizeof(info));
-	if (target != NULL)
+	if (target)
 		info.tid = target->tid;
 	info.cookie = cookie;
 
 	info.attr.mode = mode;
-	strlcpy(info.attr.name, name, sizeof(info.attr.name));
+	iscsi_strscpy(info.attr.name, name, sizeof(info.attr.name));
 
 	res = ioctl(ctrl_fd, ISCSI_ATTR_ADD, &info);
 	if (res < 0)
@@ -222,17 +226,17 @@ int kernel_attr_add(struct target *target, const char *name, u32 mode,
 	return res;
 }
 
-int kernel_attr_del(struct target *target, const char *name, u32 cookie)
+int kernel_attr_del(const struct target *target, const char *name, u32 cookie)
 {
 	struct iscsi_kern_attr_info info;
 	int res;
 
 	memset(&info, 0, sizeof(info));
-	if (target != NULL)
+	if (target)
 		info.tid = target->tid;
 	info.cookie = cookie;
 
-	strlcpy(info.attr.name, name, sizeof(info.attr.name));
+	iscsi_strscpy(info.attr.name, name, sizeof(info.attr.name));
 
 	res = ioctl(ctrl_fd, ISCSI_ATTR_DEL, &info);
 	if (res < 0)
@@ -241,16 +245,15 @@ int kernel_attr_del(struct target *target, const char *name, u32 cookie)
 	return res;
 }
 
-int kernel_user_add(struct target *target, struct iscsi_attr *user, u32 cookie)
+int kernel_user_add(const struct target *target, const struct iscsi_attr *user, u32 cookie)
 {
 	return kernel_attr_add(target, user->sysfs_name, 0600, cookie);
 }
 
-int kernel_user_del(struct target *target, struct iscsi_attr *user, u32 cookie)
+int kernel_user_del(const struct target *target, const struct iscsi_attr *user, u32 cookie)
 {
 	return kernel_attr_del(target, user->sysfs_name, cookie);
 }
-
 
 int kernel_initiator_allowed(u32 tid, const char *full_initiator_name)
 {
@@ -259,12 +262,14 @@ int kernel_initiator_allowed(u32 tid, const char *full_initiator_name)
 
 	memset(&info, 0, sizeof(info));
 	info.tid = tid;
-	strlcpy(info.full_initiator_name, full_initiator_name, sizeof(info.full_initiator_name));
+	iscsi_strscpy(info.full_initiator_name, full_initiator_name,
+		      sizeof(info.full_initiator_name));
 
-	if ((err = ioctl(ctrl_fd, ISCSI_INITIATOR_ALLOWED, &info)) < 0) {
+	err = ioctl(ctrl_fd, ISCSI_INITIATOR_ALLOWED, &info);
+	if (err < 0) {
 		err = -errno;
-		log_error("Can't find out initiator %s permissions (%s, "
-			  "tid %u", full_initiator_name, strerror(errno), tid);
+		log_error("Can't find out initiator %s permissions (%s, tid %u",
+			  full_initiator_name, strerror(errno), tid);
 	}
 
 	return err;
@@ -279,7 +284,8 @@ int kernel_conn_destroy(u32 tid, u64 sid, u32 cid)
 	info.sid = sid;
 	info.cid = cid;
 
-	if ((err = ioctl(ctrl_fd, DEL_CONN, &info)) < 0) {
+	err = ioctl(ctrl_fd, DEL_CONN, &info);
+	if (err < 0) {
 		err = -errno;
 		log_debug(2, "Can't destroy conn (%s, tid %u, sid 0x%"
 			  PRIx64 ", cid %u\n", strerror(errno), tid, sid, cid);
@@ -294,7 +300,7 @@ int kernel_params_get(u32 tid, u64 sid, int type, struct iscsi_param *params)
 	struct iscsi_kern_params_info info;
 
 	if (sid == 0) {
-		log_error("kernel_params_get(): sid must be not %d", 0);
+		log_error("%s(): sid must be not %d", __func__, 0);
 		err = -EINVAL;
 		goto out;
 	}
@@ -304,7 +310,8 @@ int kernel_params_get(u32 tid, u64 sid, int type, struct iscsi_param *params)
 	info.sid = sid;
 	info.params_type = type;
 
-	if ((err = ioctl(ctrl_fd, ISCSI_PARAM_GET, &info)) < 0) {
+	err = ioctl(ctrl_fd, ISCSI_PARAM_GET, &info);
+	if (err < 0) {
 		err = -errno;
 		log_debug(1, "Can't get session params for session 0x%" PRIx64
 			" (tid %u, err %d): %s\n", sid, tid, err, strerror(errno));
@@ -322,13 +329,13 @@ out:
 }
 
 int kernel_params_set(u32 tid, u64 sid, int type, u32 partial,
-	const struct iscsi_param *params)
+		      const struct iscsi_param *params)
 {
 	int i, err;
 	struct iscsi_kern_params_info info;
 
 	if (sid == 0) {
-		log_error("kernel_params_set(): sid must be not %d", 0);
+		log_error("%s(): sid must be not %d", __func__, 0);
 		err = -EINVAL;
 		goto out;
 	}
@@ -346,7 +353,8 @@ int kernel_params_set(u32 tid, u64 sid, int type, u32 partial,
 		for (i = 0; i < target_key_last; i++)
 			info.target_params[i] = params[i].val;
 
-	if ((err = ioctl(ctrl_fd, ISCSI_PARAM_SET, &info)) < 0) {
+	err = ioctl(ctrl_fd, ISCSI_PARAM_SET, &info);
+	if (err < 0) {
 		err = -errno;
 		log_error("Can't set session params for session 0x%" PRIx64
 			" (tid %u, type %d, partial %d, err %d): %s\n", sid,
@@ -364,7 +372,7 @@ int kernel_session_create(struct connection *conn)
 	struct target *target;
 
 	target = target_find_by_id(conn->tid);
-	if (target == NULL) {
+	if (!target) {
 		log_error("Target %d not found", conn->tid);
 		res = -EINVAL;
 		goto out;
@@ -375,11 +383,10 @@ int kernel_session_create(struct connection *conn)
 	info.tid = conn->tid;
 	info.sid = conn->sess->sid.id64;
 	info.exp_cmd_sn = conn->exp_cmd_sn;
-	strlcpy(info.initiator_name, conn->sess->initiator, sizeof(info.initiator_name));
-
+	iscsi_strscpy(info.initiator_name, conn->sess->initiator, sizeof(info.initiator_name));
 
 	iscsi_make_full_initiator_name(target->per_portal_acl,
-		conn->sess->initiator, conn->target_portal,
+				       conn->sess->initiator, conn->target_portal,
 		info.full_initiator_name, sizeof(info.full_initiator_name));
 
 	for (i = 0; i < session_key_last; i++)
@@ -391,8 +398,9 @@ int kernel_session_create(struct connection *conn)
 	res = ioctl(ctrl_fd, ADD_SESSION, &info);
 	if (res < 0) {
 		res = -errno;
-		log_error("Can't create sess 0x%" PRIx64 " (tid %d, "
-			"initiator %s): %s\n", conn->sess->sid.id64, conn->tid,
+		log_error("Can't create sess 0x%" PRIx64 " (tid %d, initiator %s): %s\n",
+			  conn->sess->sid.id64,
+			  conn->tid,
 			conn->sess->initiator, strerror(errno));
 	}
 
@@ -414,14 +422,14 @@ int kernel_session_destroy(u32 tid, u64 sid)
 	if (res < 0) {
 		res = -errno;
 		log_debug(2, "Can't destroy sess 0x%" PRIx64 " (tid %d): %s\n",
-			sid, tid, strerror(errno));
+			  sid, tid, strerror(errno));
 	}
 
 	return res;
 }
 
 int kernel_conn_create(u32 tid, u64 sid, u32 cid, u32 stat_sn, u32 exp_stat_sn,
-	int fd)
+		       int fd)
 {
 	struct iscsi_kern_conn_info info;
 	int res;
@@ -439,7 +447,7 @@ int kernel_conn_create(u32 tid, u64 sid, u32 cid, u32 stat_sn, u32 exp_stat_sn,
 	if (res < 0) {
 		res = -errno;
 		log_error("Can't create conn %x (sess 0x%" PRIx64 ", tid %d): %s\n",
-			cid, sid, tid, strerror(errno));
+			  cid, sid, tid, strerror(errno));
 	}
 
 	return res;

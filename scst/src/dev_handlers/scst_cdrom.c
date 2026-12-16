@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  scst_cdrom.c
  *
@@ -35,10 +36,10 @@
 
 #define CDROM_DEF_BLOCK_SHIFT	11
 
-static int cdrom_attach(struct scst_device *);
-static void cdrom_detach(struct scst_device *);
-static int cdrom_parse(struct scst_cmd *);
-static int cdrom_done(struct scst_cmd *);
+static int cdrom_attach(struct scst_device *dev);
+static void cdrom_detach(struct scst_device *dev);
+static int cdrom_parse(struct scst_cmd *cmd);
+static int cdrom_done(struct scst_cmd *cmd);
 
 static struct scst_dev_type cdrom_devtype = {
 	.name =			CDROM_NAME,
@@ -59,9 +60,9 @@ static struct scst_dev_type cdrom_devtype = {
 static int cdrom_attach(struct scst_device *dev)
 {
 	int res, rc;
-	uint8_t cmd[10];
+	u8 cmd[10];
 	const int buffer_size = 512;
-	uint8_t *buffer = NULL;
+	u8 *buffer = NULL;
 	int retries;
 	unsigned char sense_buffer[SCSI_SENSE_BUFFERSIZE];
 
@@ -112,7 +113,7 @@ static int cdrom_attach(struct scst_device *dev)
 	}
 
 	if (rc == 0) {
-		uint32_t sector_size = get_unaligned_be32(&buffer[4]);
+		u32 sector_size = get_unaligned_be32(&buffer[4]);
 
 		if (sector_size == 0)
 			dev->block_shift = CDROM_DEF_BLOCK_SHIFT;
@@ -150,6 +151,11 @@ out:
 	return res;
 }
 
+/*
+ * The registered callback retains the mutable parameter type required by its
+ * interface.
+ */
+/* cppcheck-suppress constParameterCallback symbolName=dev */
 static void cdrom_detach(struct scst_device *dev)
 {
 	/* Nothing to do */
@@ -170,6 +176,8 @@ out:
 	return res;
 }
 
+/* scst_block_generic_dev_done requires this mutable command callback type. */
+/* cppcheck-suppress constParameterCallback symbolName=cmd */
 static void cdrom_set_block_shift(struct scst_cmd *cmd, int block_shift)
 {
 	struct scst_device *dev = cmd->dev;

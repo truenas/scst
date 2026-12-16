@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  *  scst_pres.c
  *
@@ -53,7 +54,7 @@
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0) &&		\
 	(!defined(RHEL_RELEASE_CODE) ||				\
-	 RHEL_RELEASE_CODE -0 < RHEL_RELEASE_VERSION(9, 1))
+	 RHEL_RELEASE_CODE - 0 < RHEL_RELEASE_VERSION(9, 1))
 #include <stdarg.h>
 #else
 #include <linux/stdarg.h>
@@ -68,23 +69,17 @@
 
 #define FILE_BUFFER_SIZE	512
 
-#ifndef isblank
-#define isblank(c)		((c) == ' ' || (c) == '\t')
-#endif
-
-#if defined(CONFIG_LOCKDEP)
-#define scst_assert_pr_mutex_held(dev)						\
-do {										\
-	if ((dev)->dev_list_entry.next && !list_empty(&(dev)->dev_list_entry))	\
-		lockdep_assert_held(&(dev)->dev_pr_mutex);			\
-} while (0)
-#else
+/* Lockdep configurations pass the device's mutex to the kernel lock checker. */
+/* cppcheck-suppress constParameterPointer symbolName=dev */
 static inline void scst_assert_pr_mutex_held(struct scst_device *dev)
 {
-}
+#if defined(CONFIG_LOCKDEP)
+	if (dev->dev_list_entry.next && !list_empty(&dev->dev_list_entry))
+		lockdep_assert_held(&dev->dev_pr_mutex);
 #endif
+}
 
-uint32_t scst_tid_size(const uint8_t *tid)
+u32 scst_tid_size(const u8 *tid)
 {
 	sBUG_ON(!tid);
 
@@ -95,10 +90,10 @@ uint32_t scst_tid_size(const uint8_t *tid)
 }
 
 /* Secures transport ID by setting 0 in the last byte of ASCII transport IDs */
-static bool tid_secure(uint8_t *tid, unsigned int buf_size)
+static bool tid_secure(u8 *tid, unsigned int buf_size)
 {
 	if ((tid[0] & 0x0f) == SCSI_TRANSPORTID_PROTOCOLID_ISCSI) {
-		const uint32_t size = scst_tid_size(tid);
+		const u32 size = scst_tid_size(tid);
 
 		if (size > buf_size)
 			return false;
@@ -109,7 +104,7 @@ static bool tid_secure(uint8_t *tid, unsigned int buf_size)
 }
 
 /* Returns false if tid's are not equal, true otherwise */
-bool tid_equal(const uint8_t *tid_a, const uint8_t *tid_b)
+bool tid_equal(const u8 *tid_a, const u8 *tid_b)
 {
 	int len;
 
@@ -122,10 +117,10 @@ bool tid_equal(const uint8_t *tid_a, const uint8_t *tid_b)
 	}
 
 	if ((tid_a[0] & 0x0f) == SCSI_TRANSPORTID_PROTOCOLID_ISCSI) {
-		const uint8_t tid_a_fmt = tid_a[0] & 0xc0;
-		const uint8_t tid_b_fmt = tid_b[0] & 0xc0;
-		uint32_t tid_a_len, tid_a_max = scst_tid_size(tid_a) - 4;
-		uint32_t tid_b_len, tid_b_max = scst_tid_size(tid_b) - 4;
+		const u8 tid_a_fmt = tid_a[0] & 0xc0;
+		const u8 tid_b_fmt = tid_b[0] & 0xc0;
+		u32 tid_a_len, tid_a_max = scst_tid_size(tid_a) - 4;
+		u32 tid_b_len, tid_b_max = scst_tid_size(tid_b) - 4;
 		int i;
 
 		tid_a += 4;
@@ -135,7 +130,7 @@ bool tid_equal(const uint8_t *tid_a, const uint8_t *tid_b)
 			tid_a_len = strnlen(tid_a, tid_a_max);
 		} else if (tid_a_fmt == 0x40) {
 			if (tid_a_fmt != tid_b_fmt) {
-				uint8_t *p = strnchr(tid_a, tid_a_max, ',');
+				const u8 *p = strnchr(tid_a, tid_a_max, ',');
 
 				if (!p)
 					goto out_error;
@@ -153,7 +148,7 @@ bool tid_equal(const uint8_t *tid_a, const uint8_t *tid_b)
 			tid_b_len = strnlen(tid_b, tid_b_max);
 		} else if (tid_b_fmt == 0x40) {
 			if (tid_a_fmt != tid_b_fmt) {
-				uint8_t *p = strnchr(tid_b, tid_b_max, ',');
+				const u8 *p = strnchr(tid_b, tid_b_max, ',');
 
 				if (!p)
 					goto out_error;
@@ -189,8 +184,8 @@ out_error:
 }
 
 /* Must be called under dev_pr_mutex */
-void scst_pr_set_holder(struct scst_device *dev, struct scst_dev_registrant *holder, uint8_t scope,
-			uint8_t type)
+void scst_pr_set_holder(struct scst_device *dev, struct scst_dev_registrant *holder, u8 scope,
+			u8 type)
 {
 	scst_assert_pr_mutex_held(dev);
 
@@ -324,8 +319,8 @@ static void scst_pr_find_registrants_list_key(struct scst_device *dev, __be64 ke
 }
 
 /* dev_pr_mutex must be locked */
-struct scst_dev_registrant *scst_pr_find_reg(struct scst_device *dev, const uint8_t *transport_id,
-					     const uint16_t rel_tgt_id)
+struct scst_dev_registrant *scst_pr_find_reg(struct scst_device *dev, const u8 *transport_id,
+					     const u16 rel_tgt_id)
 {
 	struct scst_dev_registrant *reg, *res = NULL;
 
@@ -386,8 +381,8 @@ void scst_pr_clear_holder(struct scst_device *dev)
 
 /* Must be called under dev_pr_mutex */
 struct scst_dev_registrant *scst_pr_add_registrant(struct scst_device *dev,
-						   const uint8_t *transport_id,
-						   const uint16_t rel_tgt_id, __be64 key,
+						   const u8 *transport_id,
+						   const u16 rel_tgt_id, __be64 key,
 						   bool dev_lock_locked)
 {
 	struct scst_dev_registrant *reg;
@@ -516,7 +511,7 @@ static void scst_pr_remove_registrants(struct scst_device *dev)
 void scst_pr_send_ua_reg(struct scst_device *dev, struct scst_dev_registrant *reg,
 			 int key, int asc, int ascq)
 {
-	static uint8_t ua[SCST_STANDARD_SENSE_LEN];
+	static u8 ua[SCST_STANDARD_SENSE_LEN];
 
 	TRACE_ENTRY();
 
@@ -537,8 +532,9 @@ void scst_pr_send_ua_reg(struct scst_device *dev, struct scst_dev_registrant *re
 }
 
 /* Must be called under dev_pr_mutex */
-static void scst_pr_send_ua_all(struct scst_device *dev, struct scst_dev_registrant *exclude_reg,
-				int key, int asc, int ascq)
+static void scst_pr_send_ua_all(struct scst_device *dev,
+				const struct scst_dev_registrant *exclude_reg, int key, int asc,
+				int ascq)
 {
 	struct scst_dev_registrant *reg;
 
@@ -547,7 +543,7 @@ static void scst_pr_send_ua_all(struct scst_device *dev, struct scst_dev_registr
 	scst_assert_pr_mutex_held(dev);
 
 	list_for_each_entry(reg, &dev->dev_registrants_list, dev_registrants_list_entry) {
-		if (reg != exclude_reg)
+		if (!exclude_reg || reg != exclude_reg)
 			scst_pr_send_ua_reg(dev, reg, key, asc, ascq);
 	}
 
@@ -595,7 +591,7 @@ static void scst_pr_abort_reg(struct scst_device *dev, struct scst_cmd *pr_cmd,
 	}
 
 	if (reg->tgt_dev != pr_cmd->tgt_dev && !dev->tas) {
-		uint8_t sense_buffer[SCST_STANDARD_SENSE_LEN];
+		u8 sense_buffer[SCST_STANDARD_SENSE_LEN];
 		int sl;
 
 		sl = scst_set_sense(sense_buffer, sizeof(sense_buffer), dev->d_sense,
@@ -625,10 +621,10 @@ static int scst_pr_do_load_device_file(struct scst_device *dev, const char *file
 	struct file *file = NULL;
 	char *buf = NULL;
 	loff_t file_size, pos, data_size;
-	uint64_t sign, version;
-	uint8_t pr_is_set, aptpl;
+	u64 sign, version;
+	u8 pr_is_set, aptpl;
 	__be64 key;
-	uint16_t rel_tgt_id;
+	u16 rel_tgt_id;
 
 	TRACE_ENTRY();
 
@@ -644,7 +640,7 @@ static int scst_pr_do_load_device_file(struct scst_device *dev, const char *file
 		goto out;
 	}
 
-	file = filp_open(file_name, O_RDONLY, 0);
+	file = scst_filp_open(file_name, O_RDONLY, 0);
 	if (IS_ERR(file)) {
 		res = PTR_ERR(file);
 		TRACE_PR("Unable to open file '%s' - error %d", file_name, res);
@@ -690,7 +686,7 @@ static int scst_pr_do_load_device_file(struct scst_device *dev, const char *file
 
 	pos = 0;
 
-	sign = get_unaligned((uint64_t *)&buf[pos]);
+	sign = get_unaligned((u64 *)&buf[pos]);
 	if (sign != SCST_PR_FILE_SIGN) {
 		res = -EINVAL;
 		PRINT_ERROR("Invalid persistent file signature %016llx (expected %016llx)",
@@ -699,7 +695,7 @@ static int scst_pr_do_load_device_file(struct scst_device *dev, const char *file
 	}
 	pos += sizeof(sign);
 
-	version = get_unaligned((uint64_t *)&buf[pos]);
+	version = get_unaligned((u64 *)&buf[pos]);
 	if (version != SCST_PR_FILE_VERSION) {
 		res = -EINVAL;
 		PRINT_ERROR("Invalid persistent file version %016llx (expected %016llx)",
@@ -709,7 +705,7 @@ static int scst_pr_do_load_device_file(struct scst_device *dev, const char *file
 	pos += sizeof(version);
 
 	while (data_size + 1 < file_size) {
-		uint8_t *tid;
+		const u8 *tid;
 
 		data_size++;
 		tid = &buf[data_size];
@@ -740,8 +736,8 @@ static int scst_pr_do_load_device_file(struct scst_device *dev, const char *file
 	pos += sizeof(dev->pr_scope);
 
 	while (pos + 1 < file_size) {
-		uint8_t is_holder;
-		uint8_t *tid;
+		u8 is_holder;
+		const u8 *tid;
 		struct scst_dev_registrant *reg = NULL;
 
 		is_holder = buf[pos++];
@@ -752,7 +748,7 @@ static int scst_pr_do_load_device_file(struct scst_device *dev, const char *file
 		key = get_unaligned((__be64 *)&buf[pos]);
 		pos += sizeof(key);
 
-		rel_tgt_id = get_unaligned((uint16_t *)&buf[pos]);
+		rel_tgt_id = get_unaligned((u16 *)&buf[pos]);
 		pos += sizeof(rel_tgt_id);
 
 		reg = scst_pr_add_registrant(dev, tid, rel_tgt_id, key, false);
@@ -832,9 +828,9 @@ void scst_pr_sync_device_file(struct scst_device *dev)
 	int res = 0;
 	struct file *file;
 	loff_t pos = 0;
-	uint64_t sign;
-	uint64_t version;
-	uint8_t pr_is_set, aptpl;
+	u64 sign;
+	u64 version;
+	u8 pr_is_set, aptpl;
 	struct scst_dev_registrant *reg;
 
 	TRACE_ENTRY();
@@ -848,7 +844,7 @@ void scst_pr_sync_device_file(struct scst_device *dev)
 
 	scst_copy_file(dev->pr_file_name, dev->pr_file_name1);
 
-	file = filp_open(dev->pr_file_name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	file = scst_filp_open(dev->pr_file_name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (IS_ERR(file)) {
 		res = PTR_ERR(file);
 		PRINT_ERROR("Unable to (re)create PR file '%s' - error %d",
@@ -904,8 +900,8 @@ void scst_pr_sync_device_file(struct scst_device *dev)
 	 */
 	list_for_each_entry(reg, &dev->dev_registrants_list,
 			    dev_registrants_list_entry) {
-		uint8_t is_holder = 0;
-		uint32_t size;
+		u8 is_holder = 0;
+		u32 size;
 
 		is_holder = (dev->pr_holder == reg);
 
@@ -974,7 +970,7 @@ write_error_close:
 		struct path path;
 		int rc;
 
-		rc = kern_path(dev->pr_file_name, 0, &path);
+		rc = scst_kern_path(dev->pr_file_name, 0, &path);
 		if (!rc)
 			scst_vfs_unlink_and_put(&path);
 		else
@@ -1000,7 +996,7 @@ int scst_pr_set_file_name(struct scst_device *dev, char **prev,
 {
 	va_list args;
 	char *pr_file_name = NULL, *bkp = NULL;
-	int file_mode, res = -EINVAL;
+	int file_mode, res;
 
 	scst_assert_pr_mutex_held(dev);
 
@@ -1079,9 +1075,12 @@ void scst_pr_cleanup(struct scst_device *dev)
 }
 
 /* Caller must hold scst_mutex and activity must be suspended. */
+/* DLM configurations update the device's cluster operations and registrations. */
+/* cppcheck-suppress-begin constParameterCallback symbolName=dev */
 int scst_pr_set_cluster_mode(struct scst_device *dev, bool cluster_mode,
 			     const char *cl_dev_id)
 {
+	/* cppcheck-suppress-end constParameterCallback symbolName=dev */
 	int res = 0;
 
 #if defined(CONFIG_DLM) || defined(CONFIG_DLM_MODULE) && \
@@ -1151,8 +1150,8 @@ int scst_pr_init_tgt_dev(struct scst_tgt_dev *tgt_dev)
 	int res = 0;
 	struct scst_dev_registrant *reg;
 	struct scst_device *dev = tgt_dev->dev;
-	const uint8_t *transport_id = tgt_dev->sess->transport_id;
-	const uint16_t rel_tgt_id = tgt_dev->sess->tgt->rel_tgt_id;
+	const u8 *transport_id = tgt_dev->sess->transport_id;
+	const u16 rel_tgt_id = tgt_dev->sess->tgt->rel_tgt_id;
 
 	TRACE_ENTRY();
 
@@ -1215,8 +1214,8 @@ void scst_pr_clear_tgt_dev(struct scst_tgt_dev *tgt_dev)
 }
 
 /* Called with dev_pr_mutex locked. Might also be called under scst_mutex2. */
-static int scst_pr_register_with_spec_i_pt(struct scst_cmd *cmd, const uint16_t rel_tgt_id,
-					   uint8_t *buffer, int buffer_size,
+static int scst_pr_register_with_spec_i_pt(struct scst_cmd *cmd, const u16 rel_tgt_id,
+					   u8 *buffer, int buffer_size,
 					   struct list_head *rollback_list)
 {
 	int res = 0;
@@ -1241,8 +1240,8 @@ static int scst_pr_register_with_spec_i_pt(struct scst_cmd *cmd, const uint16_t 
 
 	offset = 0;
 	while (offset < ext_size) {
-		uint8_t *const transport_id = &buffer[28 + offset];
-		const uint32_t tid_size = scst_tid_size(transport_id);
+		u8 *const transport_id = &buffer[28 + offset];
+		const u32 tid_size = scst_tid_size(transport_id);
 
 		if (offset + tid_size > ext_size) {
 			TRACE_PR("Invalid transport_id size %d (max %d)",
@@ -1257,7 +1256,7 @@ static int scst_pr_register_with_spec_i_pt(struct scst_cmd *cmd, const uint16_t 
 
 	offset = 0;
 	while (offset < ext_size) {
-		uint8_t *transport_id = &buffer[28 + offset];
+		u8 *transport_id = &buffer[28 + offset];
 		struct scst_tgt_dev *t;
 
 		TRACE_PR("rel_tgt_id %d, transport_id %s",
@@ -1332,7 +1331,7 @@ out:
 static void scst_pr_unregister(struct scst_device *dev, struct scst_dev_registrant *reg)
 {
 	bool is_holder;
-	uint8_t pr_type;
+	u8 pr_type;
 
 	TRACE_ENTRY();
 
@@ -1360,10 +1359,10 @@ static void scst_pr_unregister(struct scst_device *dev, struct scst_dev_registra
 }
 
 /* Called with dev_pr_mutex locked, no IRQ */
-static void scst_pr_unregister_all_tg_pt(struct scst_device *dev, const uint8_t *transport_id)
+static void scst_pr_unregister_all_tg_pt(struct scst_device *dev, const u8 *transport_id)
 {
 	struct scst_tgt_template *tgtt;
-	uint8_t proto_id = transport_id[0] & 0x0f;
+	u8 proto_id = transport_id[0] & 0x0f;
 
 	TRACE_ENTRY();
 
@@ -1401,8 +1400,8 @@ static void scst_pr_unregister_all_tg_pt(struct scst_device *dev, const uint8_t 
 }
 
 /* Called with dev_pr_mutex locked. Might also be called under scst_mutex2. */
-static int scst_pr_register_on_tgt_id(struct scst_cmd *cmd, const uint16_t rel_tgt_id,
-				      uint8_t *buffer, int buffer_size, bool spec_i_pt,
+static int scst_pr_register_on_tgt_id(struct scst_cmd *cmd, const u16 rel_tgt_id,
+				      u8 *buffer, int buffer_size, bool spec_i_pt,
 				      struct list_head *rollback_list)
 {
 	int res;
@@ -1447,7 +1446,7 @@ out:
 }
 
 /* Add registrants for remote ports. Called with dev_pr_mutex locked, no IRQ. */
-static int scst_register_remote_ports(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size,
+static int scst_register_remote_ports(struct scst_cmd *cmd, u8 *buffer, int buffer_size,
 				      bool spec_i_pt, struct list_head *rollback_list)
 {
 	struct scst_dev_group *dg;
@@ -1484,12 +1483,12 @@ out_unlock:
 }
 
 /* Register all target ports. Called with dev_pr_mutex locked, no IRQ. */
-static int scst_pr_register_all_tg_pt(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size,
+static int scst_pr_register_all_tg_pt(struct scst_cmd *cmd, u8 *buffer, int buffer_size,
 				      bool spec_i_pt, struct list_head *rollback_list)
 {
 	int res = 0;
 	struct scst_tgt_template *tgtt;
-	uint8_t proto_id = cmd->sess->transport_id[0] & 0x0f;
+	u8 proto_id = cmd->sess->transport_id[0] & 0x0f;
 
 	TRACE_ENTRY();
 
@@ -1539,7 +1538,7 @@ out_unlock:
 }
 
 /* Called with dev_pr_mutex locked, no IRQ */
-static int __scst_pr_register(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size,
+static int __scst_pr_register(struct scst_cmd *cmd, u8 *buffer, int buffer_size,
 			      bool spec_i_pt, bool all_tg_pt)
 {
 	int res;
@@ -1583,7 +1582,7 @@ out_rollback:
 }
 
 /* Called with dev_pr_mutex locked, no IRQ */
-void scst_pr_register(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size)
+void scst_pr_register(struct scst_cmd *cmd, u8 *buffer, int buffer_size)
 {
 	int aptpl, spec_i_pt, all_tg_pt;
 	__be64 key, action_key;
@@ -1665,7 +1664,7 @@ out:
 }
 
 /* Called with dev_pr_mutex locked, no IRQ */
-void scst_pr_register_and_ignore(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size)
+void scst_pr_register_and_ignore(struct scst_cmd *cmd, u8 *buffer, int buffer_size)
 {
 	int aptpl, all_tg_pt;
 	__be64 action_key;
@@ -1726,7 +1725,7 @@ out:
 }
 
 /* Called with dev_pr_mutex locked, no IRQ */
-void scst_pr_register_and_move(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size)
+void scst_pr_register_and_move(struct scst_cmd *cmd, u8 *buffer, int buffer_size)
 {
 	int aptpl;
 	int unreg;
@@ -1734,11 +1733,11 @@ void scst_pr_register_and_move(struct scst_cmd *cmd, uint8_t *buffer, int buffer
 	__be64 key, action_key;
 	struct scst_device *dev = cmd->dev;
 	struct scst_tgt_dev *tgt_dev = cmd->tgt_dev;
-	struct scst_session *sess = cmd->sess;
+	const struct scst_session *sess = cmd->sess;
 	struct scst_dev_registrant *reg, *reg_move;
-	const uint8_t *transport_id = NULL;
-	uint8_t *transport_id_move = NULL;
-	uint16_t rel_tgt_id_move;
+	const u8 *transport_id = NULL;
+	u8 *transport_id_move = NULL;
+	u16 rel_tgt_id_move;
 
 	TRACE_ENTRY();
 
@@ -1799,7 +1798,7 @@ void scst_pr_register_and_move(struct scst_cmd *cmd, uint8_t *buffer, int buffer
 	}
 
 	transport_id = sess->transport_id;
-	transport_id_move = (uint8_t *)&buffer[24];
+	transport_id_move = (u8 *)&buffer[24];
 	rel_tgt_id_move = get_unaligned_be16(&buffer[18]);
 
 	if ((scst_tid_size(transport_id_move) + 24) > buffer_size) {
@@ -1866,9 +1865,9 @@ out:
 }
 
 /* Called with dev_pr_mutex locked, no IRQ */
-void scst_pr_reserve(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size)
+void scst_pr_reserve(struct scst_cmd *cmd, u8 *buffer, int buffer_size)
 {
-	uint8_t scope, type;
+	u8 scope, type;
 	__be64 key;
 	struct scst_device *dev = cmd->dev;
 	struct scst_tgt_dev *tgt_dev = cmd->tgt_dev;
@@ -1890,7 +1889,7 @@ void scst_pr_reserve(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size)
 
 	if (!scst_pr_type_valid(type)) {
 		TRACE_PR("Invalid reservation type %d", type);
-		scst_set_invalid_field_in_cdb(cmd, 2, SCST_INVAL_FIELD_BIT_OFFS_VALID | 0);
+		scst_set_invalid_field_in_cdb(cmd, 2, SCST_INVAL_FIELD_BIT_OFFS_VALID);
 		goto out;
 	}
 
@@ -1944,14 +1943,14 @@ out:
 }
 
 /* Called with dev_pr_mutex locked, no IRQ */
-void scst_pr_release(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size)
+void scst_pr_release(struct scst_cmd *cmd, u8 *buffer, int buffer_size)
 {
 	int scope, type;
 	__be64 key;
 	struct scst_device *dev = cmd->dev;
 	struct scst_tgt_dev *tgt_dev = cmd->tgt_dev;
 	struct scst_dev_registrant *reg;
-	uint8_t cur_pr_type;
+	u8 cur_pr_type;
 
 	TRACE_ENTRY();
 
@@ -2016,7 +2015,7 @@ out:
 }
 
 /* Called with dev_pr_mutex locked, no IRQ */
-void scst_pr_clear(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size)
+void scst_pr_clear(struct scst_cmd *cmd, u8 *buffer, int buffer_size)
 {
 	__be64 key;
 	struct scst_device *dev = cmd->dev;
@@ -2062,7 +2061,7 @@ out:
 	TRACE_EXIT();
 }
 
-static void scst_pr_do_preempt(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size, bool abort)
+static void scst_pr_do_preempt(struct scst_cmd *cmd, u8 *buffer, int buffer_size, bool abort)
 {
 	__be64 key, action_key;
 	int scope, type;
@@ -2086,11 +2085,12 @@ static void scst_pr_do_preempt(struct scst_cmd *cmd, uint8_t *buffer, int buffer
 	scope = cmd->cdb[2] >> 4;
 	type = cmd->cdb[2] & 0x0f;
 
-	if (!scst_pr_type_valid(type)) {
-		TRACE_PR("Invalid reservation type %d", type);
-		scst_set_invalid_field_in_cdb(cmd, 1, SCST_INVAL_FIELD_BIT_OFFS_VALID | 0);
-		goto out;
-	}
+	/*
+	 * TYPE is validated only on the paths that establish a reservation.
+	 * When PREEMPT merely removes registrations (no reservation is held, or
+	 * the service action key does not identify the holder), SPC-4 ignores
+	 * TYPE, so a reserved value must not fail the command.
+	 */
 
 	reg = tgt_dev->registrant;
 
@@ -2115,11 +2115,15 @@ static void scst_pr_do_preempt(struct scst_cmd *cmd, uint8_t *buffer, int buffer
 		list_for_each_entry_safe(r, rt, &preempt_list, aux_list_entry) {
 			if (abort)
 				scst_pr_abort_reg(dev, cmd, r);
-			if (r != reg) {
+			/* Only the unit attention is skipped for the caller. */
+			if (r != reg)
 				scst_pr_send_ua_reg(dev, r,
+						    /*
+						     * checkpatch-suppress LONG_LINE ; Keep the
+						     * complete symbolic sense name.
+						     */
 						    SCST_LOAD_SENSE(scst_sense_registrations_preempted));
-				scst_pr_remove_registrant(dev, r);
-			}
+			scst_pr_remove_registrant(dev, r);
 		}
 		goto done;
 	}
@@ -2127,12 +2131,22 @@ static void scst_pr_do_preempt(struct scst_cmd *cmd, uint8_t *buffer, int buffer
 	if (dev->pr_type == TYPE_WRITE_EXCLUSIVE_ALL_REG ||
 	    dev->pr_type == TYPE_EXCLUSIVE_ACCESS_ALL_REG) {
 		if (action_key == 0) {
+			if (!scst_pr_type_valid(type)) {
+				TRACE_PR("Invalid reservation type %d", type);
+				scst_set_invalid_field_in_cdb(cmd, 2,
+							      SCST_INVAL_FIELD_BIT_OFFS_VALID);
+				goto out;
+			}
 			scst_pr_find_registrants_list_all(dev, reg, &preempt_list);
 			list_for_each_entry_safe(r, rt, &preempt_list, aux_list_entry) {
 				sBUG_ON(r == reg);
 				if (abort)
 					scst_pr_abort_reg(dev, cmd, r);
 				scst_pr_send_ua_reg(dev, r,
+						    /*
+						     * checkpatch-suppress LONG_LINE ; Keep the
+						     * complete symbolic sense name.
+						     */
 						    SCST_LOAD_SENSE(scst_sense_registrations_preempted));
 				scst_pr_remove_registrant(dev, r);
 			}
@@ -2144,11 +2158,15 @@ static void scst_pr_do_preempt(struct scst_cmd *cmd, uint8_t *buffer, int buffer
 			list_for_each_entry_safe(r, rt, &preempt_list, aux_list_entry) {
 				if (abort)
 					scst_pr_abort_reg(dev, cmd, r);
-				if (r != reg) {
+				/* Only the unit attention is skipped for the caller. */
+				if (r != reg)
 					scst_pr_send_ua_reg(dev, r,
+							    /*
+							     * checkpatch-suppress LONG_LINE ; Keep
+							     * the complete symbolic sense name.
+							     */
 							    SCST_LOAD_SENSE(scst_sense_registrations_preempted));
-					scst_pr_remove_registrant(dev, r);
-				}
+				scst_pr_remove_registrant(dev, r);
 			}
 		}
 		goto done;
@@ -2167,11 +2185,22 @@ static void scst_pr_do_preempt(struct scst_cmd *cmd, uint8_t *buffer, int buffer
 					scst_pr_abort_reg(dev, cmd, r);
 				if (r != reg)
 					scst_pr_send_ua_reg(dev, r,
+							    /*
+							     * checkpatch-suppress LONG_LINE ; Keep
+							     * the complete symbolic sense name.
+							     */
 							    SCST_LOAD_SENSE(scst_sense_registrations_preempted));
 				scst_pr_remove_registrant(dev, r);
 			}
 			goto done;
 		}
+	}
+
+	/* Reservation transfer: TYPE is applied here, so it must be valid. */
+	if (!scst_pr_type_valid(type)) {
+		TRACE_PR("Invalid reservation type %d", type);
+		scst_set_invalid_field_in_cdb(cmd, 2, SCST_INVAL_FIELD_BIT_OFFS_VALID);
+		goto out;
 	}
 
 	scst_pr_find_registrants_list_key(dev, action_key, &preempt_list);
@@ -2192,6 +2221,10 @@ static void scst_pr_do_preempt(struct scst_cmd *cmd, uint8_t *buffer, int buffer
 		list_for_each_entry(r, &dev->dev_registrants_list, dev_registrants_list_entry) {
 			if (r != reg)
 				scst_pr_send_ua_reg(dev, r,
+						    /*
+						     * checkpatch-suppress LONG_LINE ; Keep the
+						     * complete symbolic sense name.
+						     */
 						    SCST_LOAD_SENSE(scst_sense_reservation_released));
 		}
 	}
@@ -2212,7 +2245,7 @@ out_error:
 }
 
 /* Called with dev_pr_mutex locked, no IRQ */
-void scst_pr_preempt(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size)
+void scst_pr_preempt(struct scst_cmd *cmd, u8 *buffer, int buffer_size)
 {
 	TRACE_ENTRY();
 
@@ -2248,13 +2281,13 @@ out:
  * Called with dev_pr_mutex locked, no IRQ. Expects session_list_lock
  * not locked
  */
-void scst_pr_preempt_and_abort(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size)
+void scst_pr_preempt_and_abort(struct scst_cmd *cmd, u8 *buffer, int buffer_size)
 {
 	TRACE_ENTRY();
 
 	scst_assert_pr_mutex_held(cmd->dev);
 
-	cmd->pr_abort_counter = kzalloc(sizeof(*cmd->pr_abort_counter), GFP_KERNEL);
+	cmd->pr_abort_counter = kzalloc_obj(*cmd->pr_abort_counter);
 	if (!cmd->pr_abort_counter) {
 		PRINT_ERROR("Unable to allocate PR abort counter (size %zd)",
 			    sizeof(*cmd->pr_abort_counter));
@@ -2283,10 +2316,10 @@ out:
 bool scst_pr_crh_case(struct scst_cmd *cmd)
 {
 	bool allowed;
-	struct scst_device *dev = cmd->dev;
+	const struct scst_device *dev = cmd->dev;
 	struct scst_tgt_dev *tgt_dev = cmd->tgt_dev;
 	struct scst_dev_registrant *reg;
-	uint8_t type;
+	u8 type;
 
 	TRACE_ENTRY();
 
@@ -2342,9 +2375,9 @@ bool scst_pr_is_cmd_allowed(struct scst_cmd *cmd)
 {
 	bool allowed;
 	struct scst_device *dev = cmd->dev;
-	struct scst_tgt_dev *tgt_dev = cmd->tgt_dev;
-	struct scst_dev_registrant *reg;
-	uint8_t type;
+	const struct scst_tgt_dev *tgt_dev = cmd->tgt_dev;
+	const struct scst_dev_registrant *reg;
+	u8 type;
 
 	TRACE_ENTRY();
 
@@ -2416,7 +2449,7 @@ out_unlock:
 }
 
 /* Called with dev_pr_mutex locked, no IRQ */
-void scst_pr_read_keys(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size)
+void scst_pr_read_keys(struct scst_cmd *cmd, u8 *buffer, int buffer_size)
 {
 	int offset = 0, size, size_max;
 	struct scst_device *dev = cmd->dev;
@@ -2464,10 +2497,10 @@ skip:
 }
 
 /* Called with dev_pr_mutex locked, no IRQ */
-void scst_pr_read_reservation(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size)
+void scst_pr_read_reservation(struct scst_cmd *cmd, u8 *buffer, int buffer_size)
 {
 	struct scst_device *dev = cmd->dev;
-	uint8_t b[24] = { };
+	u8 b[24] = { };
 	int size = 0;
 
 	TRACE_ENTRY();
@@ -2519,7 +2552,7 @@ out:
 }
 
 /* Called with dev_pr_mutex locked, no IRQ */
-void scst_pr_report_caps(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size)
+void scst_pr_report_caps(struct scst_cmd *cmd, u8 *buffer, int buffer_size)
 {
 	int offset = 0;
 	unsigned int crh = 1;
@@ -2560,7 +2593,7 @@ skip:
 }
 
 /* Called with dev_pr_mutex locked, no IRQ */
-void scst_pr_read_full_status(struct scst_cmd *cmd, uint8_t *buffer, int buffer_size)
+void scst_pr_read_full_status(struct scst_cmd *cmd, u8 *buffer, int buffer_size)
 {
 	int offset = 0, size, size_max;
 	struct scst_device *dev = cmd->dev;
@@ -2580,8 +2613,8 @@ void scst_pr_read_full_status(struct scst_cmd *cmd, uint8_t *buffer, int buffer_
 	size_max = buffer_size - 8;
 
 	list_for_each_entry(reg, &dev->dev_registrants_list, dev_registrants_list_entry) {
-		const uint32_t ts = scst_tid_size(reg->transport_id);
-		const uint32_t rec_len = 24 + ts;
+		const u32 ts = scst_tid_size(reg->transport_id);
+		const u32 rec_len = 24 + ts;
 
 		if (size_max - size > rec_len) {
 			memset(&buffer[offset], 0, rec_len);
