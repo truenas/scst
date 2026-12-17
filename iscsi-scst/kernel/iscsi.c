@@ -16,6 +16,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/delay.h>
 #include <linux/hash.h>
 #include <linux/kthread.h>
 #include <linux/scatterlist.h>
@@ -401,6 +402,20 @@ static void iscsi_dec_active_cmds(struct iscsi_cmnd *req)
 #endif
 }
 
+/*
+ * DEBUG ONLY, never upstream: widen the cmnd_done() window for the
+ * "drop the connection reference last" test. dbg_cmnd_done_delay_ms busy-
+ * waits (cmnd_done() can run atomically) after the SCST command is done,
+ * for aborted requests only. dbg_cmnd_done_early_put restores the old
+ * conn_put() placement, so one build shows the bug and the fix.
+ */
+static unsigned int dbg_cmnd_done_delay_ms;
+module_param(dbg_cmnd_done_delay_ms, uint, 0644);
+MODULE_PARM_DESC(dbg_cmnd_done_delay_ms, "DEBUG: busy-wait this long in cmnd_done() for aborted requests");
+static bool dbg_cmnd_done_early_put;
+module_param(dbg_cmnd_done_early_put, bool, 0644);
+MODULE_PARM_DESC(dbg_cmnd_done_early_put, "DEBUG: drop the conn reference early in cmnd_done(), as before the fix");
+
 /* Might be called under some lock and on SIRQ */
 void cmnd_done(struct iscsi_cmnd *cmnd)
 {
@@ -423,12 +438,16 @@ void cmnd_done(struct iscsi_cmnd *cmnd)
 	if (!cmnd->parent_req) {
 		struct iscsi_conn *conn = cmnd->conn;
 		struct iscsi_cmnd *rsp, *t;
+		bool dbg_early_put = READ_ONCE(dbg_cmnd_done_early_put);
 
 		TRACE_DBG("Deleting req %p from conn %p", cmnd, conn);
 
 		spin_lock_bh(&conn->cmd_list_lock);
 		list_del(&cmnd->cmd_list_entry);
 		spin_unlock_bh(&conn->cmd_list_lock);
+
+		if (dbg_early_put)
+			conn_put(conn);
 
 		EXTRACHECKS_BUG_ON(!list_empty(&cmnd->rx_ddigest_cmd_list));
 
@@ -478,6 +497,14 @@ void cmnd_done(struct iscsi_cmnd *cmnd)
 			}
 		}
 
+		if (unlikely(dbg_cmnd_done_delay_ms &&
+			     test_bit(ISCSI_CMD_ABORTED, &cmnd->prelim_compl_flags))) {
+			PRINT_WARNING("cmnd %p dbg: cmnd_done() delay %u ms, conn ref %s",
+				      cmnd, dbg_cmnd_done_delay_ms,
+				      dbg_early_put ? "already dropped" : "held");
+			mdelay(dbg_cmnd_done_delay_ms);
+		}
+
 		if (cmnd->own_sg) {
 			TRACE_DBG("own_sg for req %p", cmnd);
 			if (cmnd->sg != &dummy_sg[0])
@@ -507,7 +534,8 @@ void cmnd_done(struct iscsi_cmnd *cmnd)
 		 * Only now: once the reference is dropped, close_conn() can
 		 * free conn, and with it an isert request's PDU.
 		 */
-		conn_put(conn);
+		if (!dbg_early_put)
+			conn_put(conn);
 	} else {
 		struct iscsi_cmnd *parent = cmnd->parent_req;
 
