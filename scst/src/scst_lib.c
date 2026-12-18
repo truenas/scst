@@ -4743,6 +4743,49 @@ out_free:
 	goto out;
 }
 
+/*
+ * Frees the session's memory once scst_free_session() and every tgt_dev
+ * unlinked by __scst_acg_del_lun() are done with it. The strings are freed
+ * here too, not in scst_free_session(): dev->reserved_by can still point to
+ * this session until its unlinked tgt_dev is freed, and the DLM code prints
+ * dev->reserved_by->initiator_name. Must not touch sess->tgt, which may
+ * already be gone.
+ */
+static void scst_sess_mem_release(struct kref *kref)
+{
+	struct scst_session *sess = container_of(kref, struct scst_session,
+						 mem_ref);
+
+	kfree(sess->transport_id);
+	kvfree(sess->lat_stats);
+	kfree(sess->initiator_name);
+	if (sess->sess_name != sess->initiator_name)
+		kfree(sess->sess_name);
+
+	percpu_ref_exit(&sess->refcnt);
+
+	kmem_cache_free(scst_sess_cachep, sess);
+}
+
+/*
+ * Frees the tgt_devs that __scst_acg_del_lun() unlinked, then drops the
+ * session memory references it took for them.
+ */
+static void scst_free_unlinked_tgt_devs(struct list_head *tgt_dev_list)
+{
+	struct scst_tgt_dev *tgt_dev, *tt;
+	struct scst_session *sess;
+
+	lockdep_assert_held(&scst_mutex);
+
+	list_for_each_entry_safe(tgt_dev, tt, tgt_dev_list,
+				 extra_tgt_dev_list_entry) {
+		sess = tgt_dev->sess;
+		scst_free_tgt_dev(tgt_dev);
+		kref_put(&sess->mem_ref, scst_sess_mem_release);
+	}
+}
+
 /* Delete a LUN without generating a unit attention. */
 static struct scst_acg_dev *__scst_acg_del_lun(struct scst_acg *acg,
 					       u64 lun,
@@ -4778,6 +4821,12 @@ static struct scst_acg_dev *__scst_acg_del_lun(struct scst_acg *acg,
 			scst_del_tgt_dev(tgt_dev);
 			mutex_unlock(&sess->tgt_dev_list_mutex);
 
+			/*
+			 * The session can be freed once scst_mutex is
+			 * dropped, before this tgt_dev is. It is live here:
+			 * scst_free_session() has not unlinked its tgt_devs.
+			 */
+			kref_get(&sess->mem_ref);
 			list_add_tail(&tgt_dev->extra_tgt_dev_list_entry,
 				      tgt_dev_list);
 		}
@@ -4814,7 +4863,6 @@ int scst_acg_del_lun(struct scst_acg *acg, u64 lun,
 {
 	int res = 0;
 	struct scst_acg_dev *acg_dev;
-	struct scst_tgt_dev *tgt_dev, *tt;
 	struct list_head tgt_dev_list;
 
 	TRACE_ENTRY();
@@ -4838,8 +4886,7 @@ int scst_acg_del_lun(struct scst_acg *acg, u64 lun,
 	synchronize_rcu();
 
 	mutex_lock(&scst_mutex);
-	list_for_each_entry_safe(tgt_dev, tt, &tgt_dev_list, extra_tgt_dev_list_entry)
-		scst_free_tgt_dev(tgt_dev);
+	scst_free_unlinked_tgt_devs(&tgt_dev_list);
 
 	scst_free_acg_dev(acg_dev);
 
@@ -4868,15 +4915,11 @@ static DEFINE_SPINLOCK(scst_pending_async_repl_lock);
 
 static void scst_wait_and_free_tgt_devs(struct list_head *tgt_dev_list)
 {
-	struct scst_tgt_dev *tgt_dev, *tt;
-
 	scst_wait_for_tgt_devs(tgt_dev_list);
 	synchronize_rcu();
 
 	mutex_lock(&scst_mutex);
-	list_for_each_entry_safe(tgt_dev, tt, tgt_dev_list,
-				 extra_tgt_dev_list_entry)
-		scst_free_tgt_dev(tgt_dev);
+	scst_free_unlinked_tgt_devs(tgt_dev_list);
 	mutex_unlock(&scst_mutex);
 }
 
@@ -7535,6 +7578,7 @@ struct scst_session *scst_alloc_session(struct scst_tgt *tgt, gfp_t gfp_mask,
 
 	sess->init_phase = SCST_SESS_IPH_INITING;
 	sess->shut_phase = SCST_SESS_SPH_READY;
+	kref_init(&sess->mem_ref);
 	ret = percpu_ref_init(&sess->refcnt, scst_sess_release, 0, gfp_mask);
 	if (ret < 0)
 		goto out_free;
@@ -7626,15 +7670,7 @@ void scst_free_session(struct scst_session *sess)
 	 */
 	mutex_unlock(&scst_mutex);
 
-	kfree(sess->transport_id);
-	kvfree(sess->lat_stats);
-	kfree(sess->initiator_name);
-	if (sess->sess_name != sess->initiator_name)
-		kfree(sess->sess_name);
-
-	percpu_ref_exit(&sess->refcnt);
-
-	kmem_cache_free(scst_sess_cachep, sess);
+	kref_put(&sess->mem_ref, scst_sess_mem_release);
 
 	TRACE_EXIT();
 }
