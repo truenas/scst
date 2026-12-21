@@ -5134,8 +5134,10 @@ static int scst_create_latency_attrs(struct scst_session *sess)
 		goto out;
 
 	res = sysfs_create_files(sess->lat_kobj, scst_sess_lat_attr);
-	if (res < 0)
-		goto out;
+	if (res < 0) {
+		kobject_put(sess->lat_kobj);
+		sess->lat_kobj = NULL;
+	}
 
 out:
 	return res;
@@ -5144,6 +5146,8 @@ out:
 static void scst_remove_latency_attrs(struct scst_session *sess)
 {
 	kobject_del(sess->lat_kobj);
+	kobject_put(sess->lat_kobj);
+	sess->lat_kobj = NULL;
 }
 
 static int scst_create_sess_luns_link(struct scst_session *sess)
