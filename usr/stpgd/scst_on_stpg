@@ -8,4 +8,27 @@
 # with the same names set
 #
 
-echo $SCST_ALUA_STATE >/sys/kernel/scst_tgt/device_groups/$SCST_DEVICE_GROUP/target_groups/$SCST_TARGET_GROUP/state
+state=/sys/kernel/scst_tgt/device_groups/$SCST_DEVICE_GROUP/target_groups/$SCST_TARGET_GROUP/state
+mgmt_res=/sys/kernel/scst_tgt/last_sysfs_mgmt_res
+EAGAIN="Resource temporarily unavailable"
+
+# A write that fails with EAGAIN has been queued and may still succeed. Poll
+# last_sysfs_mgmt_res for its result, as described in scst/README.
+if err="$(LC_ALL=C; (echo "$SCST_ALUA_STATE" >"$state") 2>&1)"; then
+	exit 0
+elif [ "${err/*: }" != "$EAGAIN" ]; then
+	echo "$err" >&2
+	exit 1
+fi
+
+while true; do
+	if res="$(LC_ALL=C cat "$mgmt_res" 2>&1)"; then
+		[ "$res" = 0 ] && exit 0
+		echo "Setting ALUA state failed: $res" >&2
+		exit 1
+	elif [ "${res/*: }" != "$EAGAIN" ]; then
+		echo "$res" >&2
+		exit 1
+	fi
+	sleep 1
+done
