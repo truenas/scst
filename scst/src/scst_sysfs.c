@@ -76,6 +76,32 @@ static struct lockdep_map scst_tg_dep_map =
 
 static DECLARE_COMPLETION(scst_sysfs_root_release_completion);
 
+/*
+ * DEBUG ONLY: make every Nth session registration fail in
+ * scst_sess_sysfs_create() at dbg_sess_sysfs_fail_point:
+ * 1 = after the luns link, 2 = latency files, 3 = kobject_init_and_add().
+ */
+static unsigned int dbg_sess_sysfs_fail_every;
+module_param(dbg_sess_sysfs_fail_every, uint, 0644);
+MODULE_PARM_DESC(dbg_sess_sysfs_fail_every, "DEBUG: fail every Nth session sysfs creation (0 = off)");
+static unsigned int dbg_sess_sysfs_fail_point = 2;
+module_param(dbg_sess_sysfs_fail_point, uint, 0644);
+MODULE_PARM_DESC(dbg_sess_sysfs_fail_point, "DEBUG: 1 = luns link, 2 = latency files, 3 = kobject add");
+static atomic_t dbg_sess_sysfs_count = ATOMIC_INIT(0);
+
+static bool scst_dbg_sess_sysfs_fail(struct scst_session *sess, unsigned int point)
+{
+	unsigned int every = READ_ONCE(dbg_sess_sysfs_fail_every);
+
+	if (!every || READ_ONCE(dbg_sess_sysfs_fail_point) != point)
+		return false;
+	if (atomic_inc_return(&dbg_sess_sysfs_count) % every != 0)
+		return false;
+	PRINT_INFO("DEBUG: injecting session sysfs failure at point %u for %s",
+		   point, sess->sess_name);
+	return true;
+}
+
 static struct kobject *scst_targets_kobj;
 static struct kobject *scst_devices_kobj;
 static struct kobject *scst_handlers_kobj;
@@ -5134,6 +5160,8 @@ static int scst_create_latency_attrs(struct scst_session *sess)
 		goto out;
 
 	res = sysfs_create_files(sess->lat_kobj, scst_sess_lat_attr);
+	if (res == 0 && scst_dbg_sess_sysfs_fail(sess, 2))
+		res = -ENOMEM;
 	if (res < 0) {
 		kobject_del(sess->lat_kobj);
 		kobject_put(sess->lat_kobj);
@@ -5191,8 +5219,14 @@ int scst_sess_sysfs_create(struct scst_session *sess)
 	name = sess->sess_name;
 	TRACE_DBG("Adding session %s to sysfs", name);
 
-	res = kobject_init_and_add(&sess->sess_kobj, &scst_session_ktype, sess->tgt->tgt_sess_kobj,
-				   "%s", name);
+	if (scst_dbg_sess_sysfs_fail(sess, 3)) {
+		/* As if kobject_add() failed: initialized, not in sysfs */
+		kobject_init(&sess->sess_kobj, &scst_session_ktype);
+		res = -ENOMEM;
+	} else {
+		res = kobject_init_and_add(&sess->sess_kobj, &scst_session_ktype,
+					   sess->tgt->tgt_sess_kobj, "%s", name);
+	}
 	/*
 	 * Even if adding failed, the kobject holds a reference that
 	 * scst_sess_sysfs_del() must drop. It does so outside scst_mutex and
@@ -5235,6 +5269,8 @@ int scst_sess_sysfs_create(struct scst_session *sess)
 	}
 
 	res = scst_create_sess_luns_link(sess);
+	if (res == 0 && scst_dbg_sess_sysfs_fail(sess, 1))
+		res = -ENOMEM;
 	if (res != 0) {
 		PRINT_ERROR("Can't add LUN links for session %s", name);
 		goto out_del;
