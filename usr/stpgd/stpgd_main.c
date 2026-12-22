@@ -198,16 +198,17 @@ out:
 }
 
 /* Returns 0, if the pid is still running, >0 if it was exited or <0 error code */
-static int wait_until_finished(pid_t pid, unsigned long deadline, int *status, int child)
+static int wait_until_finished(pid_t pid, unsigned long timeout, int *status, int child)
 {
+	struct timespec now, end, nap;
 	int res;
-	time_t start, end;
-	double elapsed;
 
 	TRACE_ENTRY();
 
-	time(&start);
-	do {
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	end.tv_sec += timeout;
+	while (true) {
+		clock_gettime(CLOCK_MONOTONIC, &now);
 		res = waitpid(pid, status, WNOHANG);
 		if (res != 0) {
 			if (res < 0) {
@@ -218,10 +219,25 @@ static int wait_until_finished(pid_t pid, unsigned long deadline, int *status, i
 			}
 			break;
 		}
-		nanosleep(&(const struct timespec){ .tv_nsec = 100000000 }, NULL);
-		time(&end);
-		elapsed = difftime(end, start);
-	} while (elapsed < deadline);
+		/*
+		 * The clock was read before waitpid(), so a timeout is only
+		 * reported after a waitpid() call made at or after the
+		 * deadline.
+		 */
+		nap.tv_sec = end.tv_sec - now.tv_sec;
+		nap.tv_nsec = end.tv_nsec - now.tv_nsec;
+		if (nap.tv_nsec < 0) {
+			nap.tv_sec--;
+			nap.tv_nsec += 1000000000;
+		}
+		if (nap.tv_sec < 0)
+			break;
+		if (nap.tv_sec > 0 || nap.tv_nsec > 100000000) {
+			nap.tv_sec = 0;
+			nap.tv_nsec = 100000000;
+		}
+		nanosleep(&nap, NULL);
+	}
 
 	TRACE_EXIT_RES(res);
 	return res;
