@@ -569,6 +569,21 @@ static void scst_pr_abort_reg(struct scst_device *dev, struct scst_cmd *pr_cmd,
 		goto out;
 	}
 
+	/*
+	 * Skip a tgt_dev that a LUN delete or replace has unlinked: its
+	 * session may be going away, and the abort below is sent by LUN
+	 * number, which no longer names this tgt_dev. It would find no LUN,
+	 * or abort this initiator's commands on the replacement device. The
+	 * flag is set without dev_pr_mutex, so this narrows the window for
+	 * reaching a session being unregistered rather than closing it.
+	 */
+	if (test_bit(SCST_TGT_DEV_UNLINKED, &reg->tgt_dev->tgt_dev_flags)) {
+		TRACE_PR("Registrant %s/%d (%p, key 0x%016llx): tgt_dev %p unlinked, not aborting",
+			 debug_transport_id_to_initiator_name(reg->transport_id),
+			 reg->rel_tgt_id, reg, be64_to_cpu(reg->key), reg->tgt_dev);
+		goto out;
+	}
+
 	sess = reg->tgt_dev->sess;
 
 	TRACE_PR("Aborting %d commands for %s/%d (reg %p, key 0x%016llx, tgt_dev %p, sess %p)",
